@@ -1,0 +1,83 @@
+name: bluebird-tower
+services:
+  gateway:
+    image: caddy:2-alpine
+    ports: ['127.0.0.1:${BLUEBIRD_PORT:-19090}:80']
+    volumes: ['./deploy/huoke.Caddyfile:/etc/caddy/Caddyfile:ro']
+    depends_on: [tower, huoke]
+  tower:
+    build:
+      context: .
+      dockerfile: deploy/Tower.Dockerfile
+    environment:
+      SPRING_PROFILES_ACTIVE: demo
+      SERVER_ADDRESS: 0.0.0.0
+      POOLGUARD_ADMIN_PASSWORD: '${TOWER_DEMO_PASSWORD:?required}'
+  huoke-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: huoke
+      POSTGRES_USER: huoke
+      POSTGRES_PASSWORD: '${HUOKE_DB_PASSWORD:?required}'
+    volumes: ['huoke_db:/var/lib/postgresql/data']
+    healthcheck:
+      test: [CMD, pg_isready, -U, huoke, -d, huoke]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+  huoke-redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, 'yes']
+    volumes: ['huoke_redis:/data']
+  huoke-init:
+    image: '${HUOKE_MODULE_IMAGE:-bluebird-huoke:local}'
+    pull_policy: never
+    environment: &huoke-env
+      DATABASE_URL: 'postgresql+psycopg://huoke:${HUOKE_DB_PASSWORD:?required}@huoke-db:5432/huoke'
+      REDIS_URL: 'redis://huoke-redis:6379/0'
+      OPERATOR_TOKEN: '${HUOKE_OPERATOR_TOKEN:?required}'
+      REVIEWER_TOKEN: '${HUOKE_REVIEWER_TOKEN:?required}'
+      SESSION_COOKIE_PATH: /huoke/
+      REAL_SEND_ENABLED: 'false'
+      SOURCE_ENABLED: 'false'
+      SECRET_STORE_PATH: /app/secrets
+    command: [python, -m, app.db]
+    depends_on:
+      huoke-db: {condition: service_healthy}
+  huoke:
+    image: '${HUOKE_MODULE_IMAGE:-bluebird-huoke:local}'
+    build:
+      context: ./modules/huoke
+      args: {HUOKE_UI_BASE: /huoke/}
+    environment: *huoke-env
+    volumes: ['huoke_secrets:/app/secrets']
+    depends_on:
+      huoke-init: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  huoke-worker:
+    profiles: [huoke-jobs]
+    image: '${HUOKE_MODULE_IMAGE:-bluebird-huoke:local}'
+    pull_policy: never
+    environment: *huoke-env
+    volumes: ['huoke_secrets:/app/secrets']
+    command: [celery, -A, app.tasks.celery, worker, --loglevel=warning, --concurrency=1]
+    depends_on:
+      huoke: {condition: service_healthy}
+      huoke-redis: {condition: service_started}
+  huoke-beat:
+    profiles: [huoke-jobs]
+    image: '${HUOKE_MODULE_IMAGE:-bluebird-huoke:local}'
+    pull_policy: never
+    environment: *huoke-env
+    volumes: ['huoke_beat:/var/lib/huoke/beat']
+    command: [celery, -A, app.tasks.celery, beat, --loglevel=warning, --schedule=/var/lib/huoke/beat/celerybeat-schedule]
+    depends_on: [huoke-worker]
+volumes:
+  huoke_db:
+  huoke_redis:
+  huoke_secrets:
+  huoke_beat:

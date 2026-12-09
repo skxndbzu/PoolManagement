@@ -1,0 +1,9 @@
+**
+!backend/
+!backend/**
+backend/target/
+!index.html
+!app.js
+!styles.css
+!deploy/
+!deploy/Tower.Dockerfile

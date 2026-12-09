@@ -1,0 +1,28 @@
+# 青鸟获客模块
+
+青鸟塔台仓库是获客代码的维护入口。Java 塔台保留原有号池功能；获客源码和测试位于 `modules/huoke/`，运行在独立 Python 进程，不与塔台共用数据库。导入来源为 `skxndbzu/huoke` 的 `c9d16e445dc3a9117f5b64850ccee3528645496a`，导入前与旧 staging 的后端和前端及测试源码对照。
+
+## 本地验收
+
+此 Compose **仅用于隔离预览**。塔台用 demo 数据，获客用独立的新 PostgreSQL 和 Redis 卷，网关只绑定 `127.0.0.1`。需要 Docker Compose v2 和 OpenSSL。在仓库根目录执行：
+
+```bash
+export TOWER_DEMO_PASSWORD=$(openssl rand -hex 24)
+export HUOKE_DB_PASSWORD=$(openssl rand -hex 24)
+export HUOKE_OPERATOR_TOKEN=$(openssl rand -hex 24)
+export HUOKE_REVIEWER_TOKEN=$(openssl rand -hex 24)
+docker compose -f compose.huoke.yml up --build -d --wait
+REVIEWER_TOKEN="$HUOKE_REVIEWER_TOKEN" bash tests/test-huoke-module.sh
+```
+
+访问 `http://127.0.0.1:19090/`，塔台账号 `admin`，密码是本次生成的 `TOWER_DEMO_PASSWORD`。从导航进入「获客工作台」，路径 `/huoke/`。预览可以用对应的临时获客 token 登录；正式环境仍应保留获客现有的独立运维／所有者审核鉴权，不把塔台管理员自动升级为审核员。登录 Cookie 限制在 `/huoke/` 路径。单独启动 Java 不包含获客代理，完整预览用上述 Compose。
+
+默认不启动获客 worker 或 beat，并强制关闭真实发送及定时来源采集。只有在隔离试验中才选择 `--profile huoke-jobs` 验证后台。该项目内所有容器共享一个发布入口，但不共用业务表或会话。停止预览使用 `docker compose -f compose.huoke.yml down`，不带 `--volumes` 可保留预览数据。
+
+## 上线前的检查
+
+1. 先把 8090 线上运行的塔台完整源码同步到可维护的 Git 基线，再将入口和代理接入该版本。公开 `main` 不能直接替换线上服务。
+2. 独立备份并在隔离环境还原获客 PostgreSQL、私密配置和相关卷；核对线索、审核、队列、暂停状态及数据行数。不把生产资料复制到 GitHub。给获客子路径保留正确的公开 Host 和 HTTPS scheme；实测密码登录、Cookie、登出、越权和回滚；同域下两应用都属于可信前端。
+3. 先用既有塔台功能和备份恢复数据进行演练，再单独切换入口。保留真实发送关闭，不同时运行两套 worker/beat；如仍需外部只读采集器，单独核对 `/huoke/api` 新入口和授权。旧 `huoke` 仓库、服务器和数据保留作回退，不因源码导入而删除或关闭。
+
+`modules/huoke/docs/deployment.md` 记录的是旧独立部署，不是本集成的上线命令。

@@ -1,0 +1,10 @@
+:80 {
+	@module path /huoke
+	redir @module /huoke/ 308
+	handle_path /huoke/* {
+		reverse_proxy huoke:8000
+	}
+	handle {
+		reverse_proxy tower:8090
+	}
+}
