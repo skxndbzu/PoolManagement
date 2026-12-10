@@ -136,6 +136,7 @@ function nextRunTime() { return state.nextRunAt ? time(state.nextRunAt) : '保�
 function nextRunRelative() { return state.mode === 'DEMO' ? '演示模式：自动巡检默认关闭' : '繁忙时等待当前批次结束'; }
 
 function render() {
+  if (state.loggedIn && state.currentView === 'huoke' && document.querySelector('iframe[title="获客工作台"]')) return;
   document.querySelector('#app').innerHTML = state.loggedIn ? dashboardTemplate() : loginTemplate();
   bindEvents();
 }
@@ -152,9 +153,13 @@ function loginTemplate() {
   </main>`;
 }
 
+function acquisitionView() {
+  return `<iframe title="获客工作台" src="/huoke/embed" style="display:block;width:100%;height:max(540px,calc(100dvh - 108px));border:0"></iframe>`;
+}
+
 function dashboardTemplate() {
   const active = state.currentView;
-  return `<main class="app-shell"><aside class="sidebar"><div class="brand-mark"><span class="brand-symbol">P</span><span>PoolGuard</span></div><div class="workspace-label">CONTROL CENTER</div><nav>${[['overview','概览','grid'],['accounts','账号池','users'],['checks','检测策略','pulse'],['history','检测记录','clock'],['settings','系统设置','sliders']].map(([key, label, iconName]) => `<button class="nav-item ${active === key ? 'active' : ''}" data-view="${key}">${icon(iconName)}<span>${label}</span>${key === 'accounts' ? `<b class="nav-count">${state.accounts.length}</b>` : ''}</button>`).join('')}</nav><div class="sidebar-bottom"><button id="logout" class="nav-item logout">${icon('logout')}<span>退出登录</span></button></div></aside><section class="main-content"><header class="topbar"><div><p class="breadcrumb">PoolGuard <span>/</span> ${active === 'overview' ? '总览' : active === 'accounts' ? '账号池' : active === 'checks' ? '检测策略' : active === 'history' ? '检测记录' : '系统设置'}</p><h1>${active === 'overview' ? '号池管控台' : active === 'accounts' ? '账号池' : active === 'checks' ? '检测策略' : active === 'history' ? '检测记录' : '系统设置'}</h1></div><div class="top-actions"><div class="avatar">AD</div><div class="top-user"><strong>Admin</strong><span>超级管理员</span></div></div></header>${state.mode === 'DEMO' ? '<div class="mode-banner">演示模式：账号、回答和禁用动作均为模拟；数据在服务重启后重置。</div>' : ''}${active === 'overview' ? overviewView() : active === 'accounts' ? accountsView() : active === 'checks' ? checksView() : active === 'history' ? historyView() : settingsView()}</section></main>`;
+  return `<main class="app-shell"><aside class="sidebar"><div class="brand-mark"><span class="brand-symbol">P</span><span>PoolGuard</span></div><div class="workspace-label">CONTROL CENTER</div><nav>${[['overview','概览','grid'],['accounts','账号池','users'],['checks','检测策略','pulse'],['history','检测记录','clock'],['huoke','获客工作台','users'],['settings','系统设置','sliders']].map(([key, label, iconName]) => `<button class="nav-item ${active === key ? 'active' : ''}" data-view="${key}">${icon(iconName)}<span>${label}</span>${key === 'accounts' ? `<b class="nav-count">${state.accounts.length}</b>` : ''}</button>`).join('')}</nav><div class="sidebar-bottom"><button id="logout" class="nav-item logout">${icon('logout')}<span>退出登录</span></button></div></aside><section class="main-content"><header class="topbar"><div><p class="breadcrumb">PoolGuard <span>/</span> ${active === 'overview' ? '总览' : active === 'accounts' ? '账号池' : active === 'checks' ? '检测策略' : active === 'history' ? '检测记录' : active === 'huoke' ? '获客工作台' : '系统设置'}</p><h1>${active === 'overview' ? '号池管控台' : active === 'accounts' ? '账号池' : active === 'checks' ? '检测策略' : active === 'history' ? '检测记录' : active === 'huoke' ? '获客工作台' : '系统设置'}</h1></div><div class="top-actions"><div class="avatar">AD</div><div class="top-user"><strong>Admin</strong><span>超级管理员</span></div></div></header>${state.mode === 'DEMO' ? '<div class="mode-banner">演示模式：账号、回答和禁用动作均为模拟；数据在服务重启后重置。</div>' : ''}${active === 'overview' ? overviewView() : active === 'accounts' ? accountsView() : active === 'checks' ? checksView() : active === 'history' ? historyView() : active === 'huoke' ? acquisitionView() : settingsView()}</section></main>`;
 }
 
 function overviewView() {
