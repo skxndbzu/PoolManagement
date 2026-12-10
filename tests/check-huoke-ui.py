@@ -74,5 +74,13 @@ with sync_playwright() as p:
         page.get_by_role('button', name='效果统计').click()
         expect(page.get_by_role('heading', name='渠道质量与转化')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
+    # Isolate the email-detail action styles without submitting a suppression.
+    page.locator('.workbench').evaluate('''app => {
+        const fixture = document.createElement('div');
+        fixture.innerHTML = '<button class="text danger-text">加入拒收名单</button><button class="text">生成邮件草稿</button>';
+        app.append(fixture);
+    }''')
+    expect(page.get_by_role('button', name='加入拒收名单')).to_have_css('color', 'rgb(189, 93, 84)')
+    expect(page.get_by_role('button', name='生成邮件草稿')).to_have_css('color', 'rgb(103, 69, 219)')
     assert not errors and not writes, (errors, writes)
     print('Chromium: workspace navigation, lead queue/filter, review, sources/logs, settings and responsive layout passed (fixtures)')

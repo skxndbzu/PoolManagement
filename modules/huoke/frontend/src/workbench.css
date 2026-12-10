@@ -108,7 +108,7 @@
 }
 .review-controls p { margin: 3px 0 0; }
 .workbench :focus-visible, .login :focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 2px; }
-.workbench a, .workbench .text, .login a { color: var(--wb-accent); }
+.workbench a, .workbench .text:not(.danger-text), .login a { color: var(--wb-accent); }
 :where(.workbench, .login) button:where(:not([class])) { background: var(--wb-accent); }
 .workbench .secondary, .login .secondary { border-color: var(--wb-border); color: #354766; }
 .workbench :is(input, textarea, select), .login input { border-color: var(--wb-border); color: var(--wb-ink); }
