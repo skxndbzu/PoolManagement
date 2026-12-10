@@ -4,7 +4,9 @@ set -euo pipefail
 url=${1:-http://127.0.0.1:19090}
 [[ "$url" =~ ^http://127\.0\.0\.1:[0-9]+$ ]] || exit 2
 : "${REVIEWER_TOKEN:?set the disposable test reviewer token}"
-curl -fsS "$url/app.js" | python3 -c 'import sys; assert "/huoke/" in sys.stdin.read(), "tower must link to the acquisition module"'
+curl -fsS "$url/app.js" | python3 -c 'import sys; body=sys.stdin.read(); assert "acquisitionView()" in body and "/huoke/embed" in body and "href=\"/huoke/\"" not in body'
+curl -fsS -D - -o /dev/null "$url/huoke/embed" | grep -Fi "frame-ancestors 'self'" >/dev/null
+curl -fsS -D - -o /dev/null "$url/huoke/" | grep -Fi "frame-ancestors 'none'" >/dev/null
 curl -fsS "$url/actuator/health" >/dev/null
 curl -fsS "$url/huoke/healthz" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and d["real_send_enabled"] is False'
 page=$(curl -fsS "$url/huoke/")

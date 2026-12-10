@@ -15,7 +15,7 @@ docker compose -f compose.huoke.yml up --build -d --wait
 REVIEWER_TOKEN="$HUOKE_REVIEWER_TOKEN" bash tests/test-huoke-module.sh
 ```
 
-访问 `http://127.0.0.1:19090/`，塔台账号 `admin`，密码是本次生成的 `TOWER_DEMO_PASSWORD`。从导航进入「获客工作台」，路径 `/huoke/`。预览可以用对应的临时获客 token 登录；正式环境仍应保留获客现有的独立运维／所有者审核鉴权，不把塔台管理员自动升级为审核员。登录 Cookie 限制在 `/huoke/` 路径。单独启动 Java 不包含获客代理，完整预览用上述 Compose。
+访问 `http://127.0.0.1:19090/`，塔台账号 `admin`，密码是本次生成的 `TOWER_DEMO_PASSWORD`。从侧栏选择「获客工作台」可在塔台内容区打开，不离开塔台。仅 `/huoke/embed` 允许同源嵌入，独立入口 `/huoke/` 保持禁止嵌入。预览可以用对应的临时获客 token 登录；正式环境仍保留获客独立运维／所有者审核鉴权，不把塔台管理员自动升级为审核员。登录 Cookie 限制在 `/huoke/` 路径。单独启动 Java 不包含获客代理，完整预览用上述 Compose。
 
 默认不启动获客 worker 或 beat，并强制关闭真实发送及定时来源采集。只有在隔离试验中才选择 `--profile huoke-jobs` 验证后台。该项目内所有容器共享一个发布入口，但不共用业务表或会话。停止预览使用 `docker compose -f compose.huoke.yml down`，不带 `--volumes` 可保留预览数据。
 
@@ -26,3 +26,5 @@ REVIEWER_TOKEN="$HUOKE_REVIEWER_TOKEN" bash tests/test-huoke-module.sh
 3. 先用既有塔台功能和备份恢复数据进行演练，再单独切换入口。保留真实发送关闭，不同时运行两套 worker/beat；如仍需外部只读采集器，单独核对 `/huoke/api` 新入口和授权。旧 `huoke` 仓库、服务器和数据保留作回退，不因源码导入而删除或关闭。
 
 `modules/huoke/docs/deployment.md` 记录的是旧独立部署，不是本集成的上线命令。
+
+当前线上塔台仍运行包含资金功能的既有 JAR；`deploy/render-live-huoke-navigation.py` 根据该版本的未修改 `app.js` 和上一版 Nginx 配置生成侧栏升级配置，不替换 JAR。更新旧 JAR 后应重新验证匹配点及嵌入 CSP，不应盲用此过渡脚本。

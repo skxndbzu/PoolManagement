@@ -139,21 +139,22 @@ function App() {
     refresh().catch(() => {});
   }, []);
   const owner = overview?.role === "reviewer";
-  const towerLink = import.meta.env.BASE_URL === "/huoke/" ? (
+  const embedded = location.pathname === `${import.meta.env.BASE_URL}embed`;
+  const towerLink = import.meta.env.BASE_URL === "/huoke/" && !embedded ? (
     <a href="/">← 返回青鸟塔台</a>
   ) : null;
   if (!overview)
     return (
-      <main className="login">
+      <main className={embedded ? "login embedded-login" : "login"}>
         {towerLink}
-        <div className="brand-mark">青</div>
-        <p className="eyebrow">BLUEBIRD / ACQUISITION</p>
-        <h1>
+        {!embedded && <div className="brand-mark">青</div>}
+        {!embedded && <p className="eyebrow">BLUEBIRD / ACQUISITION</p>}
+        {embedded ? <h2>登录获客工作台</h2> : <h1>
           让每次联系
           <br />
           都有据可依。
-        </h1>
-        <p>从真实需求开始，逐条审核，再建立有价值的对话。</p>
+        </h1>}
+        <p>{embedded ? '获客工作台保留独立登录和审核权限。' : '从真实需求开始，逐条审核，再建立有价值的对话。'}</p>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -281,7 +282,7 @@ function App() {
         <div className="side-bottom">
           <span className="dot" />
           小规模验证阶段
-          <p>{towerLink}</p>
+          {towerLink && <p>{towerLink}</p>}
           <p>
             真实需求优先
             <br />
