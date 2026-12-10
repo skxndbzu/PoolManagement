@@ -4,6 +4,8 @@ services:
     image: caddy:2-alpine
     ports: ['127.0.0.1:${BLUEBIRD_PORT:-19090}:80']
     volumes: ['./deploy/huoke.Caddyfile:/etc/caddy/Caddyfile:ro']
+    environment:
+      HUOKE_GATEWAY_SECRET: '${HUOKE_GATEWAY_SECRET:?required}'
     depends_on: [tower, huoke]
   tower:
     build:
@@ -40,9 +42,9 @@ services:
     environment: &huoke-env
       DATABASE_URL: 'postgresql+psycopg://huoke:${HUOKE_DB_PASSWORD:?required}@huoke-db:5432/huoke'
       REDIS_URL: 'redis://huoke-redis:6379/0'
-      OPERATOR_TOKEN: '${HUOKE_OPERATOR_TOKEN:?required}'
-      REVIEWER_TOKEN: '${HUOKE_REVIEWER_TOKEN:?required}'
-      SESSION_COOKIE_PATH: /huoke/
+      TOWER_AUTH_MODE: 'true'
+      TOWER_GATEWAY_SECRET: '${HUOKE_GATEWAY_SECRET:?required}'
+      TOWER_REVIEWER_USERNAME: '${HUOKE_TOWER_REVIEWER_USERNAME:-}'
       REAL_SEND_ENABLED: 'false'
       SOURCE_ENABLED: 'false'
       SECRET_STORE_PATH: /app/secrets

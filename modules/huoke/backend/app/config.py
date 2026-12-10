@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     redis_url: str = 'redis://localhost:6379/0'
     operator_token: str = ''
     reviewer_token: str = ''
+    tower_auth_mode: bool = False
+    tower_gateway_secret: str = ''
+    tower_reviewer_username: str = ''
     session_cookie_path: str = '/'
     real_send_enabled: bool = False
     smtp_host: str = ''

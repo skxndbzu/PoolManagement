@@ -17,7 +17,7 @@ const pages = {
   leads: { title: "线索库", description: "查找线索、核对原文与联系方式，记录跟进。" },
   review: { title: "消息审核", description: "逐条核对联系人和草稿，跟踪提交结果。群聊由你手动跟进。" },
   channels: { title: "采集渠道", description: "查看平台接入方式、采集配置与实际运行结果。" },
-  settings: { title: "工作台设置", description: "管理独立账号、分析模型、预算和获客统计。" },
+  settings: { title: "工作台设置", description: "查看权限，管理分析模型、预算和获客统计。" },
 };
 type Page = keyof typeof pages;
 const channelSections = [["sources", "公开来源"], ["social", "社交与导入"], ["runs", "运行记录"], ["audit", "审计事件"]];
@@ -52,6 +52,7 @@ const link = (url: string, label = "查看原文 ↗") =>
   );
 
 function App() {
+  const [towerAuth, setTowerAuth] = useState<boolean | null>(null);
   const [loginMode, setLoginMode] = useState("password");
   const [username, setUsername] = useState("");
   const [passwordConfigured, setPasswordConfigured] = useState(false);
@@ -82,14 +83,20 @@ function App() {
     method = "POST",
     authToken = token,
   ) {
+    if (towerAuth) authToken = sessionStorage.getItem("poolguard-token") || "";
     const r = await fetch(`${import.meta.env.BASE_URL}api${path}`, {
       method: body === undefined ? "GET" : method,
+      ...(towerAuth ? { redirect: "error" as const, credentials: "omit" as const } : {}),
       headers: {
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         "Content-Type": "application/json",
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    if (towerAuth && r.status === 401) {
+      setOverview(null);
+      throw Error("塔台会话已失效，请从塔台重新登录。");
+    }
     const data = await r.json();
     if (!r.ok)
       throw Error(
@@ -148,6 +155,21 @@ function App() {
     return () => clearInterval(interval);
   }, [token, !!overview]);
   useEffect(() => {
+    fetch(`${import.meta.env.BASE_URL}api/auth/mode`, {credentials: "omit", redirect: "error"})
+      .then(async (r) => {
+        if (!r.ok) throw Error("工作台暂不可用，请刷新重试。");
+        const data = await r.json();
+        if (typeof data.tower !== "boolean") throw Error("工作台鉴权配置无效。");
+        setTowerAuth(data.tower);
+      })
+      .catch((e) => setError(e.message));
+  }, []);
+  useEffect(() => {
+    if (towerAuth === null) return;
+    if (towerAuth) {
+      refresh().catch((e) => setError(e.message));
+      return;
+    }
     api("/auth/status")
       .then((d) => {
         setPasswordConfigured(d.password_configured);
@@ -155,12 +177,18 @@ function App() {
       })
       .catch(() => {});
     refresh().catch(() => {});
-  }, []);
+  }, [towerAuth]);
   const owner = overview?.role === "reviewer";
   const embedded = location.pathname === `${import.meta.env.BASE_URL}embed`;
   const towerLink = import.meta.env.BASE_URL === "/huoke/" && !embedded ? (
     <a href="/">← 返回青鸟塔台</a>
   ) : null;
+  if (!overview && towerAuth !== false)
+    return <main className="login embedded-login">
+      <h2>获客工作台</h2>
+      <p role="status">{error || "正在验证塔台会话…"}</p>
+      {error && <a href="/?from=huoke" target="_top">返回青鸟塔台</a>}
+    </main>;
   if (!overview)
     return (
       <main className={embedded ? "login embedded-login" : "login"}>
@@ -270,12 +298,12 @@ function App() {
             </button>
           ))}
         </nav>
-        <button className="text workbench-exit" onClick={() => {
+        {!towerAuth && <button className="text workbench-exit" onClick={() => {
           api("/auth/logout", {}).finally(() => {
             setToken("");
             setOverview(null);
           });
-        }}>退出<span className="sr-only">工作台</span></button>
+        }}>退出<span className="sr-only">工作台</span></button>}
       </header>
       <main className="workbench-content" aria-labelledby="workbench-heading">
         <div className="page-heading workbench-heading">
@@ -882,7 +910,10 @@ function App() {
           )}
           {page === "settings" && section === "model" && <ModelSettings api={api} owner={owner} />}
           {page === "settings" && section === "account" && (
-              <OwnerAccount
+              towerAuth ? <section className="panel"><h2>账号与权限</h2>
+                <p>由青鸟塔台统一登录和退出。</p>
+                <p>当前权限：{owner ? "所有者审核" : "运维权限"}</p>
+              </section> : <OwnerAccount
                 api={api}
                 owner={owner}
                 onLogout={() => {
