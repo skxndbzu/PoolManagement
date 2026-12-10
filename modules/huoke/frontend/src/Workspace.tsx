@@ -358,14 +358,15 @@ export function Today({
   return (
     <>
       {error && <p role="alert" className="error">{error}</p>}
-      <section className="panel task-panel">
-        <div className="section-title"><h2>待处理</h2><small>点击进入对应线索队列</small></div>
+      <section className="task-panel" aria-labelledby="task-heading">
+        <div className="section-title"><h2 id="task-heading">待处理</h2><small>点击进入对应线索队列</small></div>
         <ul className="task-list">
           {tasks.map(([key, title, desc]) => <li key={key}>
             <button onClick={() => openQueue(key)} aria-label={title}>
-              <span><strong>{title}</strong><small>{desc}</small></span>
-              <span className="task-count" aria-label="条数">{data?.counts[key] ?? "—"}</span>
+              <strong>{title}</strong>
               <span className="task-arrow" aria-hidden="true">→</span>
+              <span className="task-count"><span className="sr-only">条数：</span>{data?.counts[key] ?? "—"}</span>
+              <small>{desc}</small>
             </button>
           </li>)}
         </ul>

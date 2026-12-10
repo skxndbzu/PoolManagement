@@ -13,6 +13,11 @@ services:
       SPRING_PROFILES_ACTIVE: demo
       SERVER_ADDRESS: 0.0.0.0
       POOLGUARD_ADMIN_PASSWORD: '${TOWER_DEMO_PASSWORD:?required}'
+    healthcheck:
+      test: [CMD, curl, -fsS, --max-time, '3', 'http://127.0.0.1:8090/actuator/health']
+      interval: 3s
+      timeout: 4s
+      retries: 30
   huoke-db:
     image: postgres:17
     environment:

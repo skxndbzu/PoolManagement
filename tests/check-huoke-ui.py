@@ -45,6 +45,11 @@ with sync_playwright() as p:
         page.set_viewport_size({'width': width, 'height': 820})
         nav.get_by_role('button', name='今日待办').click()
         expect(page.get_by_text('待核实线索', exact=True)).to_be_visible()
+        expect(page.locator('.task-list button')).to_have_count(4)
+        assert page.locator('.task-list').evaluate('(list) => getComputedStyle(list).gridTemplateColumns.split(" ").length') == (4 if width == 1100 else 2)
+        assert page.locator('.workbench').evaluate('(app) => getComputedStyle(app).backgroundColor') == 'rgb(244, 246, 250)'
+        expect(page.locator('.task-list button').first).to_have_css('background-color', 'rgb(255, 255, 255)')
+        expect(nav.get_by_role('button', name='今日待办')).to_have_css('background-color', 'rgb(238, 234, 255)')
         if width == 1100 and os.environ.get('HUOKE_UI_SCREENSHOT'):
             page.screenshot(path=os.environ['HUOKE_UI_SCREENSHOT'])
         page.get_by_role('button', name='待核实线索').click()
