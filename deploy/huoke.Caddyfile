@@ -4,12 +4,43 @@
 	handle /huoke/embed {
 		rewrite * /
 		reverse_proxy huoke:8000 {
+			header_up -Authorization
+			header_up -X-Huoke-Gateway
+			header_up -X-Tower-Identity
 			header_down Content-Security-Policy "frame-ancestors 'none'" "frame-ancestors 'self'"
 			header_down X-Frame-Options SAMEORIGIN
 		}
 	}
+	handle /huoke/api/auth/* {
+		uri strip_prefix /huoke
+		reverse_proxy huoke:8000 {
+			header_up -Authorization
+			header_up -X-Huoke-Gateway
+			header_up -X-Tower-Identity
+		}
+	}
+	handle /huoke/api/* {
+		route {
+			request_header -X-Tower-Identity
+			request_header -X-Huoke-Gateway
+			forward_auth tower:8090 {
+				uri /api/auth/session
+				copy_headers X-Tower-Identity
+			}
+			uri strip_prefix /huoke
+			reverse_proxy huoke:8000 {
+				header_up -Authorization
+				header_up -Cookie
+				header_up X-Huoke-Gateway {env.HUOKE_GATEWAY_SECRET}
+			}
+		}
+	}
 	handle_path /huoke/* {
-		reverse_proxy huoke:8000
+		reverse_proxy huoke:8000 {
+			header_up -Authorization
+			header_up -X-Huoke-Gateway
+			header_up -X-Tower-Identity
+		}
 	}
 	handle {
 		reverse_proxy tower:8090

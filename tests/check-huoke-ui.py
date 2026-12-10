@@ -14,7 +14,7 @@ DATA = {
     '/overview': {'role': 'reviewer', 'paused': True, 'real_send_enabled': False,
                   'cost': {'estimated_usd': 0, 'unresolved_reserved_usd': 0},
                   'product': {'unknown': []}, 'integrations': {}},
-    '/auth/status': {'password_configured': True}, '/leads': [], '/messages': [],
+    '/auth/mode': {'tower': True}, '/leads': [], '/messages': [],
     '/activity': {'runs': [], 'events': []}, '/workspace/metrics': METRICS,
     '/workspace/leads': {'items': [], 'total': 0, 'sources': []},
     '/workspace/market-policy': {'threshold': 70},

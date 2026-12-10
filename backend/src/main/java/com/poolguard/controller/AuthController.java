@@ -4,6 +4,10 @@ import com.poolguard.dto.AuthDtos;
 import com.poolguard.service.AuthService;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -29,5 +33,14 @@ public class AuthController {
     @PostMapping("/login")
     public AuthDtos.LoginResponse login(@Valid @RequestBody AuthDtos.LoginRequest request) {
         return authService.login(request);
+    }
+
+    @GetMapping("/session")
+    public ResponseEntity<Void> session(HttpServletRequest request) {
+        if (!request.isUserInRole("ADMIN")) {
+            return ResponseEntity.status(403).cacheControl(CacheControl.noStore()).build();
+        }
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore())
+            .header("X-Tower-Identity", request.getUserPrincipal().getName()).build();
     }
 }

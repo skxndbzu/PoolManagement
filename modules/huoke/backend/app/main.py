@@ -19,7 +19,9 @@ from .smtp_check import smtp_status
 @asynccontextmanager
 async def lifespan(app):
     cfg = settings()
-    if not cfg.operator_token or not cfg.reviewer_token or cfg.operator_token == cfg.reviewer_token:
+    if cfg.tower_auth_mode and len(cfg.tower_gateway_secret) < 32:
+        raise RuntimeError('必须设置独立的塔台网关密钥')
+    if not cfg.tower_auth_mode and (not cfg.operator_token or not cfg.reviewer_token or cfg.operator_token == cfg.reviewer_token):
         raise RuntimeError('必须配置不同的运维和人工审核令牌')
     yield
 
@@ -38,6 +40,13 @@ async def validation_error(request, exc):
 def role(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(auth)):
     token = credentials.credentials if credentials else ''
     cfg = settings()
+    if cfg.tower_auth_mode:
+        identity = request.headers.get('X-Tower-Identity', '')
+        proof = request.headers.get('X-Huoke-Gateway', '')
+        if (token or not identity or not cfg.tower_gateway_secret or
+                not secrets.compare_digest(proof.encode(), cfg.tower_gateway_secret.encode())):
+            raise HTTPException(401, '请先登录青鸟塔台')
+        return 'reviewer' if identity == cfg.tower_reviewer_username else 'operator'
     if token and cfg.reviewer_token and secrets.compare_digest(token, cfg.reviewer_token):
         return 'reviewer'
     if token and cfg.operator_token and secrets.compare_digest(token, cfg.operator_token):
@@ -73,7 +82,12 @@ def message_view(s, m):
 
 @app.middleware('http')
 async def headers(request, call_next):
-    response = await call_next(request)
+    if request.method == 'GET' and request.url.path == '/api/auth/mode':
+        response = JSONResponse({'tower': settings().tower_auth_mode})
+    elif settings().tower_auth_mode and request.url.path.startswith('/api/auth/'):
+        response = JSONResponse(status_code=404, content={'detail': '获客工作台使用塔台登录'})
+    else:
+        response = await call_next(request)
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
