@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
+import "./workbench.css";
 import {
   Today,
   CustomerWorkspace,
@@ -11,6 +12,16 @@ import { OwnerAccount, ModelSettings } from "./Settings";
 import { SocialChannels } from "./SocialChannels";
 
 type Row = Record<string, any>;
+const pages = {
+  today: { title: "今日待办", description: "核实新需求，处理待回复和到期跟进。" },
+  leads: { title: "线索库", description: "查找线索、核对原文与联系方式，记录跟进。" },
+  review: { title: "消息审核", description: "逐条核对联系人和草稿，跟踪提交结果。群聊由你手动跟进。" },
+  channels: { title: "采集渠道", description: "查看平台接入方式、采集配置与实际运行结果。" },
+  settings: { title: "工作台设置", description: "管理独立账号、分析模型、预算和获客统计。" },
+};
+type Page = keyof typeof pages;
+const channelSections = [["sources", "公开来源"], ["social", "社交与导入"], ["runs", "运行记录"], ["audit", "审计事件"]];
+const settingSections = [["account", "账号与权限"], ["model", "分析模型"], ["cost", "成本与限额"], ["metrics", "效果统计"]];
 const names: Row = {
   pending_review: "待审核",
   approved: "已确认",
@@ -47,16 +58,15 @@ function App() {
   const [bucket, setBucket] = useState("");
   const [token, setToken] = useState(""),
     [entry, setEntry] = useState(""),
-    [page, setPage] = useState("今日工作台");
+    [page, setPage] = useState<Page>("today");
+  const [section, setSection] = useState("sources");
   const [overview, setOverview] = useState<Row | null>(null),
-    [leads, setLeads] = useState<Row[]>([]),
     [messages, setMessages] = useState<Row[]>([]),
     [activity, setActivity] = useState<Row>({ events: [], runs: [] });
   const [error, setError] = useState(""),
     [note, setNote] = useState(""),
     [busy, setBusy] = useState(false),
-    [selected, setSelected] = useState<Row | null>(null),
-    [search, setSearch] = useState("");
+    [selected, setSelected] = useState<Row | null>(null);
   const [edit, setEdit] = useState<Row | null>(null),
     [contact, setContact] = useState({
       address: "",
@@ -90,14 +100,12 @@ function App() {
     return data;
   }
   async function refresh(authToken = token) {
-    const [o, l, m, a] = await Promise.all([
+    const [o, m, a] = await Promise.all([
       api("/overview", undefined, "GET", authToken),
-      api("/leads", undefined, "GET", authToken),
       api("/messages", undefined, "GET", authToken),
       api("/activity", undefined, "GET", authToken),
     ]);
     setOverview(o);
-    setLeads(l);
     setMessages(m);
     setActivity(a);
   }
@@ -122,6 +130,16 @@ function App() {
     setTakeover(l.human_takeover);
     setEdit(null);
   }
+  const navigate = (p: Page) => {
+    setPage(p);
+    setSection(p === "settings" ? "account" : "sources");
+    setError("");
+    setNote("");
+    setSelected(null);
+    setEdit(null);
+    setReview(null);
+    window.scrollTo(0, 0);
+  };
   useEffect(() => {
     if (!overview) return;
     const interval = setInterval(() => {
@@ -168,7 +186,7 @@ function App() {
               .then(() => {
                 setToken(loginMode === "token" ? entry : "");
                 setEntry("");
-                setPage("今日工作台");
+                navigate("today");
                 setSelected(null);
                 setError("");
               })
@@ -205,7 +223,7 @@ function App() {
           )}
           {!passwordConfigured && (
             <p className="muted">
-              首次使用请用审核令牌登录，再到“成本与配置”设置账号密码。
+              首次使用请用审核令牌登录，再到“工作台设置 → 账号与权限”设置账号密码。
             </p>
           )}
           <label>
@@ -235,119 +253,58 @@ function App() {
         <small>令牌仅保存在页面内存；账号登录使用 12 小时会话</small>
       </main>
     );
-  const navigate = (p: string) => {
-    setPage(p);
-    setSelected(null);
-    setEdit(null);
-    setReview(null);
-    window.scrollTo(0, 0);
-  };
+  const current = pages[page];
+  const sections = page === "channels" ? channelSections : page === "settings" ? settingSections : null;
+  const pendingReviews = messages.filter((m) => m.status === "pending_review").length;
   return (
-    <div className="shell">
-      <aside>
-        <div className="logo">
-          <b>青</b>
-          <div>
-            青鸟获客<small>BLUEBIRD WORKSPACE</small>
-          </div>
-        </div>
-        <div className="workspace">
-          试运行空间 <span>01</span>
-        </div>
-        <nav>
-          {["今日工作台", "客户池", "消息审核", "渠道与任务", "成本与配置"].map(
-            (p, i) => (
-              <button
-                key={p}
-                className={page === p ? "active" : ""}
-                onClick={() => {
-                  setBucket("");
-                  navigate(p);
-                }}
-              >
-                <span>{["◈", "◎", "▤", "⇄", "◷"][i]}</span>
-                {p}
-                {p === "消息审核" && (
-                  <em>
-                    {
-                      messages.filter((m) => m.status === "pending_review")
-                        .length
-                    }
-                  </em>
-                )}
-              </button>
-            ),
-          )}
-        </nav>
-        <div className="side-bottom">
-          <span className="dot" />
-          小规模验证阶段
-          {towerLink && <p>{towerLink}</p>}
-          <p>
-            真实需求优先
-            <br />
-            发送由你决定
-          </p>
-          <button
-            className="quiet"
-            onClick={() => {
-              api("/auth/logout", {}).finally(() => {
-                setToken("");
-                setOverview(null);
-              });
-            }}
-          >
-            退出工作台 ↗
-          </button>
-        </div>
-      </aside>
-      <div className="main">
-        <header>
-          <span>
-            获客空间 <i>/</i> {page}
-          </span>
-          <div>
-            {badge(owner ? "所有者审核" : "运维查看")}
-            <span className="muted">北京时间 · 15 秒刷新</span>
-          </div>
-        </header>
-        <main>
-          <div className="page-heading">
-            <div>
-              <p className="eyebrow">ACQUISITION OPERATIONS</p>
-              <h1>{page}</h1>
-              <p className="muted">
-                {page === "今日工作台"
-                  ? "把注意力留给有证据的需求。"
-                  : page === "消息审核"
-                    ? "完整内容、明确对象、逐条确认。"
-                    : "以实际记录为准，持续验证获客效果。"}
-              </p>
-            </div>
-            <button
-              className={overview.paused ? "secondary" : "danger"}
-              disabled={busy || (!owner && overview.paused)}
-              onClick={() =>
-                act(() => api("/control/pause", { paused: !overview.paused }))
-              }
-            >
-              {overview.paused ? "恢复已审核队列" : "暂停全部发送"}
+    <div className="workbench">
+      <header className="workbench-bar">
+        {!embedded && <div className="workbench-brand">青鸟获客 {towerLink}</div>}
+        <nav className="workbench-nav" aria-label="获客工作台">
+          {(Object.keys(pages) as Page[]).map((key) => (
+            <button key={key} aria-current={page === key ? "page" : undefined} onClick={() => {
+              setBucket("");
+              navigate(key);
+            }}>
+              {pages[key].title}{key === "review" && pendingReviews > 0 && <span className="nav-count">{pendingReviews}</span>}
             </button>
+          ))}
+        </nav>
+        <button className="text workbench-exit" onClick={() => {
+          api("/auth/logout", {}).finally(() => {
+            setToken("");
+            setOverview(null);
+          });
+        }}>退出<span className="sr-only">工作台</span></button>
+      </header>
+      <main className="workbench-content" aria-labelledby="workbench-heading">
+        <div className="page-heading workbench-heading">
+          <div>
+            <h1 id="workbench-heading">{current.title}</h1>
+            <p className="muted">{current.description}</p>
           </div>
-          <div className="notice">
-            <span>◉</span>
-            <div>
-              <strong>
-                {overview.real_send_enabled
-                  ? "真实发送已配置"
-                  : "当前为测试环境，真实发送关闭"}
-              </strong>
-              <p>
-                {overview.paused ? "全局队列暂停。" : "队列运行中。"}{" "}
-                模拟结果单独标记；SMTP 接受不代表送达。
-              </p>
-            </div>
+          <span className="workbench-role">{owner ? "所有者审核" : "运维权限"}</span>
+        </div>
+        {sections && <nav className="section-nav" aria-label="页面分区">
+          {sections.map(([key, title]) => (
+            <button key={key} aria-current={section === key ? "true" : undefined} onClick={() => {
+              setSection(key);
+              setError("");
+              setNote("");
+            }}>{title}</button>
+          ))}
+        </nav>}
+        {page === "review" && <div className="review-controls">
+          <div>
+            <strong>{overview.real_send_enabled ? "真实邮件已启用" : "真实发送关闭"} · {overview.paused ? "队列已暂停" : "队列未暂停"}</strong>
+            <p className="muted">逐条确认；模拟不外发，邮件提交不等于送达。</p>
           </div>
+          <button className={overview.paused ? "secondary" : "danger"}
+            disabled={busy || (!owner && overview.paused)}
+            onClick={() => act(() => api("/control/pause", { paused: !overview.paused }))}>
+            {overview.paused ? "恢复已审核队列" : "暂停全部发送"}
+          </button>
+        </div>}
           {error && (
             <div className="error" role="alert">
               {error}
@@ -358,17 +315,17 @@ function App() {
               {note}
             </div>
           )}
-          {page === "今日工作台" && (
+          {page === "today" && (
             <Today
               api={api}
               realSending={overview.real_send_enabled}
               openQueue={(b) => {
                 setBucket(b);
-                navigate("客户池");
+                navigate("leads");
               }}
             />
           )}
-          {page === "客户池" && !selected && (
+          {page === "leads" && !selected && (
             <CustomerWorkspace
               api={api}
               owner={owner}
@@ -379,15 +336,15 @@ function App() {
                 const draft = await api(`/leads/${leadId}/draft`, payload);
                 const lead = await api(`/leads/${leadId}`);
                 await refresh();
-                navigate("消息审核");
+                navigate("review");
                 setReview({ ...draft, lead, contact: lead.contacts.find((c: Row) => c.id === draft.contact_id) });
               }}
             />
           )}
-          {page === "客户池" && selected && (
+          {page === "leads" && selected && (
             <>
               <button className="text" onClick={() => setSelected(null)}>
-                ← 返回客户池
+                ← 返回线索库
               </button>
               <div className="columns detail">
                 <section className="panel">
@@ -493,7 +450,7 @@ function App() {
                                 contact_id: c.id,
                                 channel: "simulation",
                               });
-                              navigate("消息审核");
+                              navigate("review");
                             }, "已生成模拟渠道草稿")
                           }
                         >
@@ -508,7 +465,7 @@ function App() {
                                 contact_id: c.id,
                                 channel: "smtp",
                               });
-                              navigate("消息审核");
+                              navigate("review");
                             }, "已生成邮件草稿，尚未批准")
                           }
                         >
@@ -581,7 +538,7 @@ function App() {
               </div>
             </>
           )}
-          {page === "消息审核" && (
+          {page === "review" && (
             <>
               <section className="panel">
                 <div className="section-title">
@@ -614,7 +571,7 @@ function App() {
                       <dt>发送结果</dt>
                       <dd>{m.result || "尚未发送"}</dd>
                     </dl>
-                    <pre>{m.body}</pre>
+                    <details><summary>预览草稿正文</summary><pre>{m.body}</pre></details>
                     {m.block_reason && (
                       <p className="warning">{m.block_reason}</p>
                     )}
@@ -824,9 +781,9 @@ function App() {
               )}
             </>
           )}
-          {page === "渠道与任务" && (
+          {page === "channels" && section === "social" && <SocialChannels key="social" api={api} owner={owner} group="social" />}
+          {page === "channels" && section === "sources" && (
             <>
-              <SocialChannels api={api} owner={owner} />
               <DiscoverySources api={api} />
               <section className="panel">
                 <div className="section-title">
@@ -835,7 +792,7 @@ function App() {
                     <h2>Hacker News · Ask</h2>
                   </div>
                   {badge(
-                    activity.runs.some((r: Row) => r.status === "success")
+                    activity.runs.some((r: Row) => r.channel === "hackernews" && r.status === "success")
                       ? "读取已验证"
                       : "读取待验证",
                   )}
@@ -871,8 +828,13 @@ function App() {
                   官方资料 ↗
                 </a>
               </section>
+              <div className="channel-group"><SocialChannels key="public" api={api} owner={owner} group="public" /></div>
+            </>
+          )}
+          {page === "channels" && section === "runs" && (
               <section className="panel">
-                <h2>真实任务记录</h2>
+                <h2>采集运行记录</h2>
+                {activity.runs.length === 0 ? <Empty title="暂无采集运行记录" text="渠道执行后，实际读取和筛选结果会显示在这里。" /> : (
                 <div className="table-wrap">
                   <table>
                     <thead>
@@ -900,9 +862,13 @@ function App() {
                     </tbody>
                   </table>
                 </div>
+                )}
               </section>
+          )}
+          {page === "channels" && section === "audit" && (
               <section className="panel">
                 <h2>审计事件</h2>
+                {activity.events.length === 0 && <Empty title="暂无审计事件" text="配置更新、审核等操作会在这里留下记录。" />}
                 {activity.events.map((e: Row) => (
                   <div className="event" key={e.id}>
                     <span>{date(e.created_at)}</span>
@@ -913,11 +879,9 @@ function App() {
                   </div>
                 ))}
               </section>
-            </>
           )}
-          {page === "成本与配置" && (
-            <>
-              <ModelSettings api={api} owner={owner} />
+          {page === "settings" && section === "model" && <ModelSettings api={api} owner={owner} />}
+          {page === "settings" && section === "account" && (
               <OwnerAccount
                 api={api}
                 owner={owner}
@@ -928,10 +892,9 @@ function App() {
                   setPasswordConfigured(true);
                 }}
               />
-              <Metrics api={api} />
-            </>
           )}
-          {page === "成本与配置" && (
+          {page === "settings" && section === "metrics" && <Metrics api={api} />}
+          {page === "settings" && section === "cost" && (
             <div className="columns">
               <section className="panel">
                 <h2>运行成本与限额</h2>
@@ -998,12 +961,7 @@ function App() {
               </section>
             </div>
           )}
-          <footer>
-            青鸟获客 / 证据驱动的商务联系{" "}
-            <span>试运行 v0.1 · 不确定信息保留为未知</span>
-          </footer>
-        </main>
-      </div>
+      </main>
     </div>
   );
 }

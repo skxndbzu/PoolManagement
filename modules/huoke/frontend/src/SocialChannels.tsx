@@ -53,7 +53,7 @@ function ChannelRun({run, title, onReview, busy}: {run: R, title?: string, onRev
   </div>;
 }
 
-export function SocialChannels({api, owner}: {api: API, owner: boolean}) {
+export function SocialChannels({api, owner, group}: {api: API, owner: boolean, group: 'public' | 'social'}) {
   const [channels, setChannels] = useState<R[]>([]), [edit, setEdit] = useState<R|null>(null),
     [selected, setSelected] = useState<R|null>(null), [busy, setBusy] = useState(false),
     [error, setError] = useState(''), [notice, setNotice] = useState('');
@@ -75,12 +75,16 @@ export function SocialChannels({api, owner}: {api: API, owner: boolean}) {
       return '样本判断已保存';
     });
   } : undefined;
+  const visible = channels.filter(c => {
+    const isPublic = ['github_discussions', 'gitee', 'linuxdo', 'nodeseek', 'v2ex'].includes(c.platform);
+    return isPublic === (group === 'public');
+  });
   return <section aria-label="社交渠道接入">
-    <h2>国内社交渠道</h2>
-    <p>先按关键词、需求规则和缓存去重，再进入现有 AI 分析队列。此批连接器仅采集；你核实后维护联系，自动发送尚未接通。</p>
+    <h2>{group === 'public' ? '公开订阅与搜索' : '社交平台与授权导入'}</h2>
+    <p className="muted">{group === 'public' ? '读取公开内容，经筛选和去重后才进入线索库。' : '账号型来源需单独接入；授权导入不会自动回复或发私信。'}</p>
     {error && <p role="alert" className="error">{error}</p>}
     {notice && <p role="status" className="success">{notice}</p>}
-    {history && <details className="panel">
+    {history && group === 'public' && <details className="panel">
       <summary>近 30 天样本复核</summary>
       {history.items.length === 0 ? <p>暂无已复核样本。</p> : <>
         <p>按每条原文最近一次判断计数。</p>
@@ -92,14 +96,14 @@ export function SocialChannels({api, owner}: {api: API, owner: boolean}) {
         </li>)}</ul>
       </>}
     </details>}
-    <div className="columns">{channels.map(c=><article className="panel" key={c.platform}>
+    <div className="columns">{visible.map(c=><article className="panel" key={c.platform}>
       <div className="section-title"><h3>{c.name}</h3><span className="badge">{!c.enabled ? '已停用' : c.routes?.length ? '已启用' : labels[c.status] || c.status}</span></div>
       <p>{c.description}</p>
       {c.routes?.length ? <>
         {c.routes.map((route:R) => <ChannelRun key={route.mode} run={route} title={route.mode === 'server_feed' ? '服务器定时读取' : '本地补采（电脑需在线）'} onReview={reviewSample} busy={busy}/>)}
         {c.status === 'imported' && <ChannelRun run={c} title="授权原文导入" onReview={reviewSample} busy={busy}/>}
       </> : <>
-        <p>{c.mode === 'search' ? '服务器每小时搜索' : c.mode === 'executor' ? '需要执行器在线' : '仅授权内容导入'}</p>
+        <p>{c.mode === 'search' ? '服务器定时搜索' : c.mode === 'feed' ? '服务器读取公开订阅' : c.mode === 'executor' ? '需要执行器在线' : '仅授权内容导入'}</p>
         <ChannelRun run={c} onReview={reviewSample} busy={busy}/>
       </>}
       <div className="actions">

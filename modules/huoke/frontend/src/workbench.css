@@ -1,0 +1,101 @@
+.workbench {
+  --wb-accent: #176d70;
+  --wb-border: #dae4e8;
+  --wb-muted: #516873;
+  min-height: 100vh;
+  background: #f5f8fa;
+}
+.workbench-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  gap: 12px;
+  padding: 0 clamp(14px, 3vw, 32px);
+  height: auto;
+  min-height: 56px;
+}
+.workbench-brand { color: #163541; font-size: 15px; font-weight: 700; flex-shrink: 0; }
+.workbench-brand a { font-size: 12px; font-weight: 500; }
+.workbench-nav, .section-nav { display: flex; flex-direction: row; gap: 4px; margin: 0; overflow-x: auto; min-width: 0; }
+.workbench-nav { margin-right: auto; }
+.workbench-nav button, .section-nav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: center;
+  width: auto;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 8px 12px;
+  color: var(--wb-muted);
+  background: transparent;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.workbench-nav button[aria-current], .section-nav button[aria-current] {
+  background: #e4f1f0;
+  color: #135c60;
+}
+.workbench-nav button:hover, .section-nav button:hover { background-color: #edf4f5; }
+.workbench-nav .nav-count { display: inline; font-size: 12px; color: inherit; }
+.workbench .workbench-exit { flex: 0 0 auto; min-height: 44px; margin: 0; padding: 0 8px; color: var(--wb-muted); }
+.workbench-content { max-width: 1180px; padding: 26px clamp(14px, 3vw, 32px) 38px; }
+.workbench-heading { align-items: flex-start; gap: 12px; margin-bottom: 20px; }
+.workbench-heading h1 { font-size: clamp(24px, 3vw, 30px); }
+.workbench .muted, .workbench small { color: var(--wb-muted); }
+.workbench-role { color: var(--wb-muted); white-space: nowrap; padding: 5px 8px; font-size: 12px; border: 1px solid var(--wb-border); border-radius: 5px; }
+.section-nav { margin-bottom: 18px; padding-bottom: 6px; border-bottom: 1px solid var(--wb-border); }
+.workbench .panel { padding: clamp(14px, 2vw, 22px); border-color: var(--wb-border); min-width: 0; }
+.workbench .columns > .panel { margin-top: 0; }
+.workbench .panel h2 { margin-bottom: 12px; }
+.task-panel .section-title { margin-bottom: 4px; gap: 8px; }
+.task-panel .section-title h2 { margin-bottom: 0; }
+.task-list { margin: 0; padding: 0; list-style: none; }
+.task-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 20px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 6px;
+  color: #183740;
+  text-align: left;
+  background: transparent;
+  border-radius: 0;
+}
+.task-list li + li { border-top: 1px solid var(--wb-border); }
+.task-list button:hover { background: #eef6f6; }
+.task-list small { display: block; margin-top: 4px; }
+.task-count { padding: 3px 9px; background: #edf2f5; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.task-arrow { color: var(--wb-accent); justify-self: end; }
+.workbench .workspace-fold { margin-top: 12px; }
+.workbench .workspace-fold.panel { padding-top: 0; padding-bottom: 0; }
+.workspace-fold[open] { padding-bottom: 12px !important; }
+.queue-links { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.compact-stats { grid-template-columns: repeat(auto-fit, minmax(min(100%, 134px), 1fr)); }
+.compact-stats strong { font-size: 19px; }
+.advanced-filters { margin-bottom: 12px; border-block: 1px solid var(--wb-border); }
+.channel-group { margin-top: 22px; }
+.workbench .workbench-nav .nav-count { width: auto; }
+.review-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  background: #eaf1f4;
+  border-radius: 7px;
+}
+.review-controls p { margin: 3px 0 0; }
+.workbench :focus-visible { outline: 2px solid #176d70; outline-offset: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 700px) {
+  .workbench-heading { flex-direction: row; }
+  .workbench-nav button, .section-nav button { padding: 7px 9px; font-size: 13px; }
+  .workbench-bar { flex-wrap: wrap; gap: 0; padding-top: 4px; }
+  .workbench-nav { order: 1; width: 100%; margin: 0; flex-wrap: wrap; }
+  .workbench-brand { flex: 1; }
+  .workbench-exit { margin-left: auto !important; }
+}

@@ -51,7 +51,7 @@ const outreachQueues = {
 const outreachQueueLabels = Object.fromEntries(
   Object.entries(outreachQueues).map(([key, { title }]) => [key, title]),
 );
-const percentage = (n: number, total: number) => total ? `${(100 * n / total).toFixed(2)}%` : "—";
+
 const defaultEmailSubject = "关于你提到的模型 API 需求";
 const draftEmail = (address: string, subject: string, body: string) =>
   "mailto:" + encodeURIComponent(address).replace("%40", "@") +
@@ -341,77 +341,56 @@ export function Today({
     const t = setInterval(load, 15000);
     return () => clearInterval(t);
   }, []);
-  const coverage = data?.outreach;
-  const total = data?.acquisition?.total;
+  const tasks = [
+    ["review", "待核实线索", "查看原文，确认是否有真实需求"],
+    ["contact", "待联系", "需求成立，联系路径已核实"],
+    ["reply", "待回复", "查看手工登记的未处理回复"],
+    ["followup", "到期跟进", "处理已到跟进日期的线索"],
+  ];
+  const secondary = [
+    ["opportunity", "优先调查需求", data?.acquisition?.priority_pending],
+    ["market_review", "地区待核实的选型需求", data?.counts.market_review],
+    ["market", "核实目标市场", data?.counts.market],
+    ["research", "待补联系方式", data?.counts.research],
+    ["high_value", "高价值待补联系方式", data?.counts.high_value],
+    ...Object.entries(outreachQueues).map(([key, { title }]) => [key, title, data?.outreach?.[key]]),
+  ];
   return (
     <>
-      <div className="stats actionable">
-        {[
-          ["review", "值得看看", "核实原文，标记有效需求"],
-          ["market_review", "选型需求待核实地区", "查看已有选型证据、地区仍待确认的线索"],
-          ["research", "待补联系方式", "需求有效，但还没有核实的联系路径"],
-          [
-            "high_value",
-            "高价值待补联系方式",
-            "AI 高匹配、高优先级，缺少邮箱或社交账号",
-          ],
-          ["contact", "待你联系", "需求有效、联系路径已核实"],
-          ["reply", "待你回复", "手工录入的未处理回复"],
-          ["followup", "到期跟进", "按你设置的时间提醒"],
-        ].map(([key, title, desc]) => (
-          <button key={key} onClick={() => openQueue(key)}>
-            <span>{title}</span>
-            <strong>{data?.counts[key] ?? "—"}</strong>
-            <small>{desc} →</small>
-          </button>
-        ))}
-      </div>
-      <section className="panel">
-        <h2>联系客户</h2>
-        {coverage && (
-          <p>
-            {total.toLocaleString("zh-CN")} 条候选中，{coverage.direct} 条留有邮箱、微信或 QQ
-            （{percentage(coverage.direct, total)}），已核实 {coverage.verified_direct} 条。
-            国内候选 {data?.acquisition.domestic} 条，其中 {data?.acquisition.domestic_with_contact} 条留有直接联系方式。
-          </p>
-        )}
-        <div className="stats actionable">
-          {Object.entries(outreachQueues).map(([key, { title, detail }]) => (
-            <button key={key} onClick={() => openQueue(key)}>
-              <span>{title}</span>
-              <strong>{coverage?.[key] ?? "—"}</strong>
-              <small>{detail} →</small>
+      {error && <p role="alert" className="error">{error}</p>}
+      <section className="panel task-panel">
+        <div className="section-title"><h2>待处理</h2><small>点击进入对应线索队列</small></div>
+        <ul className="task-list">
+          {tasks.map(([key, title, desc]) => <li key={key}>
+            <button onClick={() => openQueue(key)} aria-label={title}>
+              <span><strong>{title}</strong><small>{desc}</small></span>
+              <span className="task-count" aria-label="条数">{data?.counts[key] ?? "—"}</span>
+              <span className="task-arrow" aria-hidden="true">→</span>
             </button>
-          ))}
+          </li>)}
+        </ul>
+      </section>
+      <details className="panel workspace-fold">
+        <summary>更多线索队列</summary>
+        <div className="queue-links">
+          {secondary.map(([key, label, count]) => <button className="secondary" key={key} onClick={() => openQueue(key)}>
+            {label} <span className="badge">{count ?? "—"}</span>
+          </button>)}
         </div>
         <p className="muted">
-          {realSending ? "系统邮件逐条确认后由队列发送。" : "服务器真实邮件发送已关闭，可起草和审核。"}
-          {" "}微信、QQ 和邮箱回复可在客户档案手工登记。
+          {realSending ? "邮件须逐条审核后才能发送。" : "真实邮件当前关闭，可起草和审核。"}
+          微信、QQ 与邮箱沟通请手动记录。
         </p>
-      </section>
-      <section className="panel">
-        <h2>获客进展：先看有效需求</h2>
-        <div className="stats">
-          {[["total", "收集的候选"], ["pending", "待市场分析"], ["ai_assessed", "已做市场分析"],
-            ["domestic", "筛选后的国内线索"], ["domestic_accounts", "对应独立平台账号"], ["domestic_with_contact", "国内线索有联系方式"]].map(([key, label]) => (
+      </details>
+      <details className="panel workspace-fold">
+        <summary>线索概况</summary>
+        <div className="stats compact-stats">
+          {[["total", "候选总数"], ["pending", "待市场分析"], ["ai_assessed", "已做市场分析"],
+            ["domestic", "国内线索"], ["domestic_accounts", "独立平台账号"], ["domestic_with_contact", "国内线索有联系方式"]].map(([key, label]) => (
             <div key={key}><span>{label}</span><strong>{data?.acquisition?.[key] ?? "—"}</strong></div>
           ))}
         </div>
-        <p>
-          待分析不是筛选失败。同一平台账号的多条需求不算多个客户。系统优先处理接口选型、服务问题和应用开发需求，每小时最多分析 100 条，约每 36 秒调度一条；实际数量受有效候选、模型响应及费用预算限制。另每小时最多补查五位作者的公开资料和个人 README，不消耗模型 Token。公开联系方式仍需你核实，普通技术任务留待人工查看。
-        </p>
-        <button onClick={() => openQueue("opportunity")}>
-          查看优先调查需求（{data?.acquisition?.priority_pending ?? "—"}）
-        </button>{" "}
-        <button className="secondary" onClick={() => openQueue("market")}>
-          核实目标市场（{data?.counts.market ?? "—"}）
-        </button>
-      </section>
-      {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
-      )}
+      </details>
     </>
   );
 }
@@ -612,7 +591,7 @@ export function CustomerWorkspace({
               刷新列表
             </button>
           </div>
-          <MarketThreshold api={api} owner={owner} onSaved={load} />
+
           <p className="muted">
             {queue === "market_review"
               ? "打开档案核对 API 需求、地区证据和联系路径。分析失败的线索可依据初筛原文核实。"
@@ -676,6 +655,10 @@ export function CustomerWorkspace({
                 <option key={s}>{s}</option>
               ))}
             </select>
+          </div>
+          <details className="workspace-fold advanced-filters">
+            <summary>更多筛选</summary>
+            <div className="filters">
             <select
               aria-label="需求筛选"
               value={qual}
@@ -709,7 +692,9 @@ export function CustomerWorkspace({
               <option value="">全部阶段</option>
               {options(stages)}
             </select>
-          </div>
+            </div>
+            <MarketThreshold api={api} owner={owner} onSaved={load} />
+          </details>
           <div className="customer-cards">
             {items.map((l) => (
               <button
@@ -760,7 +745,7 @@ export function CustomerWorkspace({
             <p className="empty">
               {queue === "market_review"
                 ? "当前没有符合筛选条件的待核实选型需求。"
-                : "当前筛选下暂无客户。可切换“全部客户”，或在渠道与任务中检查采集状态。"}
+                : "当前筛选下暂无线索。可调整筛选条件，或在“采集渠道”查看运行记录。"}
             </p>
           )}
           <div className="actions">
