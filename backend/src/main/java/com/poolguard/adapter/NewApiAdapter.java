@@ -68,7 +68,10 @@ public class NewApiAdapter extends AbstractHttpProjectAdapter {
                 var models = configuredModels(item);
                 String name = item.path("name").asText("").strip();
                 name = name.substring(0, name.offsetByCodePoints(0, Math.min(255, name.codePointCount(0, name.length()))));
-                accounts.add(new ExternalAccount(id, name.isEmpty() ? "渠道 #" + id : name, "", status == 1, models, status));
+                if (item.hasNonNull("group") && !item.path("group").isTextual())
+                    throw new AdapterException("New API 渠道分组格式无效");
+                String groups = item.path("group").asText("");
+                accounts.add(new ExternalAccount(id, name.isEmpty() ? "渠道 #" + id : name, "", status == 1, models, status, groups));
             }
             if (accounts.size() == expectedTotal) return accounts;
             if (accounts.size() > expectedTotal || items.isEmpty()) break;
@@ -102,20 +105,33 @@ public class NewApiAdapter extends AbstractHttpProjectAdapter {
             throw new AdapterException("New API 答题未完整完成或渠道、模型、控制版本不匹配");
         return new Answer(text, (int)Math.min(Integer.MAX_VALUE, (System.nanoTime()-started)/1_000_000), version);
     }
-    public IsolationState isolationState(String id, String operationId) { return control(id, operationId, "inspect", null); }
+    public IsolationState isolationState(String id, String operationId) { return control(id, operationId, "inspect", null).state(); }
     public void isolate(String id, String operationId, String version) {
         if (version == null || !version.matches("[0-9]+")) throw new AdapterException("New API 答题缺少控制版本");
-        if (control(id, operationId, "disable", version) != IsolationState.ISOLATED)
+        try {
+            if (control(id, operationId, "disable", version).state() == IsolationState.ISOLATED) return;
             throw new ControlConflictException("New API 未确认本次渠道隔离归属");
+        } catch (ControlConflictException conflict) {
+            try {
+                var receipt = control(id, operationId, "inspect", null);
+                if (receipt.state() == IsolationState.ISOLATED) return;
+                if (receipt.state() == IsolationState.NONE && receipt.enabled()
+                        && control(id, operationId, "disable", receipt.version()).state() == IsolationState.ISOLATED) return;
+            } catch (AdapterException inspectFailure) {
+                conflict.addSuppressed(inspectFailure);
+            }
+            throw new ControlConflictException("New API 控制状态在隔离确认期间发生变化，未覆盖远端状态");
+        }
     }
     public void restoreIsolation(String id, String operationId) {
-        if (control(id, operationId, "restore", null) != IsolationState.RESTORED)
+        if (control(id, operationId, "restore", null).state() != IsolationState.RESTORED)
             throw new ControlConflictException("New API 未确认本次渠道隔离已恢复");
     }
     private boolean validVersion(JsonNode data) {
         return data.path("controlVersion").isTextual() && data.path("controlVersion").asText().matches("[0-9]{1,19}");
     }
-    private IsolationState control(String id, String operationId, String action, String version) {
+    private record ControlReceipt(IsolationState state, boolean enabled, String version) {}
+    private ControlReceipt control(String id, String operationId, String action, String version) {
         var body = new HashMap<String, Object>();
         body.put("channelId", channelId(id)); body.put("operationId", operationId); body.put("action", action);
         if (version != null) body.put("expectedControlVersion", version);
@@ -129,7 +145,7 @@ public class NewApiAdapter extends AbstractHttpProjectAdapter {
         boolean enabled = data.path("enabled").asBoolean();
         if ((state == IsolationState.ISOLATED && enabled) || ((state == IsolationState.NONE || state == IsolationState.RESTORED) && !enabled))
             throw new AdapterException("New API 隔离回执与渠道状态矛盾");
-        return state;
+        return new ControlReceipt(state, enabled, data.path("controlVersion").asText());
     }
     public void setSchedulable(String id, boolean enabled) {
         var changed = json(HttpMethod.POST, "/api/channel/" + channelId(id) + "/status", Map.of("status", enabled ? 1 : 2));

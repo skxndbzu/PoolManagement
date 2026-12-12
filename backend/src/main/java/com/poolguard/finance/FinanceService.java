@@ -704,6 +704,7 @@ public class FinanceService {
         result.put("sales", db.queryForMap("""
             SELECT COUNT(*) AS orders, COALESCE(SUM(s.paid_fen),0) AS paid_fen, SUM(s.refund_fen) AS refund_fen,
                 COUNT(s.refund_fen) AS known_refunds,
+                CASE WHEN COUNT(*) = COUNT(s.refund_fen) THEN COALESCE(SUM(s.paid_fen - s.refund_fen),0) END AS net_fen,
                 COUNT(CASE WHEN EXISTS (SELECT 1 FROM finance_card c WHERE c.source=s.source AND c.order_no=s.order_no) THEN 1 END) AS bound_orders
             FROM finance_sale s WHERE s.source=? AND s.paid_at>=? AND s.paid_at<?
             """, source, from, end));
@@ -744,6 +745,10 @@ public class FinanceService {
             SELECT checked_at, consumption_count, wallet_quota, subscription_quota, unclassified_quota, problem
             FROM finance_report WHERE source=? AND report_date=?
             """, source, day).stream().findFirst().orElse(Map.of()));
+        result.put("pendingRisks", db.queryForObject("""
+            SELECT COUNT(*) FROM finance_issue WHERE source=? AND severity IN ('HIGH','REVIEW')
+            AND resolved_at IS NULL AND acknowledged_at IS NULL
+            """, Long.class, source));
         String filter = openOnly ? " AND resolved_at IS NULL AND acknowledged_at IS NULL" : "";
         filter += switch (issueKind) {
             case "risk" -> " AND severity IN ('HIGH','REVIEW')";

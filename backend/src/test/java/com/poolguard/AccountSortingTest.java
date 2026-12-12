@@ -23,6 +23,33 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class AccountSortingTest {
     @Autowired ManagedAccountRepository accounts;
     @Autowired MockMvc mvc;
+    @Autowired com.poolguard.repository.DetectionRunRepository runs;
+
+    @Test void overviewUsesEntireDirectoryAndKeepsScheduledRunsSeparate() throws Exception {
+        for (int i = 0; i < 23; i++) add("channel-" + i, true, true, false);
+        add("paused", true, false, false);
+        var paused = accounts.findByProjectCodeAndExternalAccountId("new-api", "paused").orElseThrow();
+        paused.setLastFailureReason("暂停原因");
+        add("removed", false, false, false);
+        accounts.findByProjectCodeAndExternalAccountId("new-api", "removed").orElseThrow().setSourcePresent(false);
+        var now = java.time.OffsetDateTime.now();
+        for (int i = 0; i <= 20; i++) {
+            runs.save(com.poolguard.model.DetectionRun.builder().id(java.util.UUID.randomUUID())
+                .triggerType(i == 20 ? "SCHEDULED" : "RETEST").startedAt(now.minusMinutes(i))
+                .status(com.poolguard.model.RunStatus.SUCCEEDED).totalAccounts(1).passedAccounts(1).failedAccounts(0).build());
+        }
+        mvc.perform(get("/api/overview").with(user("admin")))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.projects[?(@.project == 'new-api')].total").value(24))
+            .andExpect(jsonPath("$.projects[?(@.project == 'new-api')].paused").value(1))
+            .andExpect(jsonPath("$.projects[?(@.project == 'new-api')].attention").value(24))
+            .andExpect(jsonPath("$.priority[0].externalId").value("paused"))
+            .andExpect(jsonPath("$.scheduled[0].triggerType").value("SCHEDULED"))
+            .andExpect(jsonPath("$.latestRun.triggerType").value("RETEST"));
+        mvc.perform(get("/api/accounts/page").with(user("admin")).param("project","new-api")
+                .param("status","attention").param("pageSize","2"))
+            .andExpect(jsonPath("$.total").value(24));
+    }
 
     @Test void defaultSortOrdersOperatingStatesAcrossPagesAndAfterFiltering() throws Exception {
         add("a-stopped",false,false,false);

@@ -102,6 +102,8 @@ class FinanceTest {
             }
             var dashboard = mvc.perform(get("/api/finance").header("Authorization", auth).param("day", yesterday.toString()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.sales.paid_fen").value(1000))
+                .andExpect(jsonPath("$.sales.net_fen").value(1000))
+                .andExpect(jsonPath("$.pendingRisks").value(1))
                 .andExpect(jsonPath("$.cards.redeemed").value(1)).andExpect(jsonPath("$.redemptions.unmatched").value(0))
                 .andExpect(jsonPath("$.redemptionDetails[0].order_no").value("ORDER-100"))
                 .andExpect(jsonPath("$.redemptionDetails[0].wallet_quota").value(1000000))
@@ -163,6 +165,7 @@ class FinanceTest {
             .andExpect(jsonPath("$.sales.paid_fen").value(1500))
             .andExpect(jsonPath("$.sales.refund_fen").value(200))
             .andExpect(jsonPath("$.sales.known_refunds").value(1))
+            .andExpect(jsonPath("$.sales.net_fen").doesNotExist())
             .andExpect(jsonPath("$.redemptions.unmatched").value(0))
             .andExpect(jsonPath("$.redemptionDetails[0].order_no").value("LD-PAID"))
             .andExpect(jsonPath("$.issues[0].rule").value("REFUNDED_CARD"));

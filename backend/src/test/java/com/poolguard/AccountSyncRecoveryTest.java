@@ -19,7 +19,10 @@ class AccountSyncRecoveryTest {
         adapter=mock(ProjectAdapter.class); repository=mock(ManagedAccountRepository.class);
         when(adapter.projectCode()).thenReturn("new-api"); when(adapter.enabled()).thenReturn(true);
         lock=new OperationLock(null,true);
-        sync=new AccountSyncService(new ProjectAdapterRegistry(List.of(adapter)),repository,lock);
+        var policy = mock(ChannelPolicyService.class);
+        when(policy.current()).thenReturn(new ChannelPolicyService.Config(null, "a"));
+        sync = new AccountSyncService(new ProjectAdapterRegistry(List.of(adapter)), repository, policy,
+            mock(org.springframework.transaction.PlatformTransactionManager.class));
         account=ManagedAccount.builder().id(UUID.randomUUID()).projectCode("new-api").externalAccountId("7")
             .emailMasked("test").model("m").status(AccountStatus.HEALTHY).build();
         when(repository.findByProjectCode("new-api")).thenAnswer(i -> account==null?List.of():List.of(account));

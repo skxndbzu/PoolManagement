@@ -166,6 +166,9 @@ export function financeView() {
   const detailProblem = sources.find(source => source.dataset === 'LIANDONG_DETAILS')?.problem;
   const liandongStatus = report.liandongState.problem || (!report.liandongConfigured
     ? '需要商家授权' : report.liandongConnected ? '' : '等待订单同步');
+  const hasSales = sales.orders > 0 || report.liandongCoveredDay;
+  const missingRefunds = sales.orders - sales.known_refunds;
+  const refundNote = missingRefunds ? `${number(missingRefunds)} 笔退款信息待核实` : '已核对全部订单退款';
   const yesterday = new Date(Date.parse(report.today + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10);
   const sourceRows = Object.entries(sourceNames).map(([id, name]) => {
     const source = sources.find(item => item.dataset === id);
@@ -190,15 +193,26 @@ export function financeView() {
         <button type="button" class="secondary-button small" data-finance-day="${html(yesterday)}" aria-pressed="${report.day === yesterday}">昨天</button>
         <input type="date" id="finance-day" aria-label="对账日期" max="${html(report.today)}" value="${html(report.day)}">
       </div></div>
+      <div class="ledger-title"><h4>链动订单 · 人民币</h4>
+        <button class="text-button" data-finance-detail="liandong">${report.liandongConnected ? '已连接' : report.liandongConfigured ? '待同步' : '未授权'} · 同步记录</button>
+      </div>
+      <dl class="finance-totals cash-totals">
+        <div><dt>订单净收款</dt><dd>${hasSales ? yuan(sales.net_fen) : '—'}</dd>
+          <small>${hasSales ? refundNote : '等待所选日期数据'}</small></div>
+        <div><dt>订单收款</dt><dd>${hasSales ? yuan(sales.paid_fen) : '—'}</dd>
+          <button class="text-button" data-finance-detail="orders">${number(sales.orders)} 笔已入账订单</button></div>
+        <div><dt>已核实退款</dt><dd>${hasSales && !sales.orders ? yuan(0) : yuan(sales.refund_fen)}</dd>
+          <small>${sales.orders ? `已核对 ${sales.known_refunds} / ${sales.orders} 笔` : '暂无退款记录'}</small></div>
+        <div><dt>待处理风险 · 全部日期</dt><dd>${number(report.pendingRisks)}</dd>
+          <button class="text-button" id="finance-pending">查看待处理</button></div>
+      </dl>
+      ${liandongStatus ? `<p class="inline-warning">${html(liandongStatus)}</p>` : ''}
+      <div class="ledger-title"><h4>New API · 站内额度</h4></div>
       <dl class="finance-totals">
         <div><dt>New API 兑换面额</dt><dd>${redemptionReady ? quota(redemptions.quota) : '—'}</dd>
           <small>${redemptionReady ? `${number(redemptions.codes)} 张卡 · ${number(redemptions.users)} 个用户${report.quotaPerUnit > 0 ? ' · ' + number(redemptions.quota) + ' quota' : ''}` : '等待兑换记录'}</small></div>
-        <div><dt>兑换与链动订单匹配</dt><dd>${redemptionReady ? number(redemptions.codes - redemptions.unmatched) + ' / ' + number(redemptions.codes) : '—'}</dd>
-          <small>${redemptionReady ? number(redemptions.unmatched) + ' 张待匹配' : '等待兑换记录'}</small></div>
-        <div><dt>链动收款</dt><dd>${sales.orders || report.liandongCoveredDay ? yuan(sales.paid_fen) : '—'}</dd>
-          <small>${html(liandongStatus || (report.liandongCoveredDay || sales.orders ? number(sales.orders) + ' 笔已付款订单' : '等待所选日期数据'))}</small></div>
-        <div><dt>链动累计退款</dt><dd>${sales.known_refunds ? yuan(sales.refund_fen) : '—'}</dd>
-          <small>${sales.orders ? '已核对 ' + number(sales.known_refunds) + ' / ' + number(sales.orders) + ' 笔订单' : '等待链动订单'}</small></div>
+        <div><dt>已匹配订单的兑换卡</dt><dd>${redemptionReady ? number(redemptions.codes - redemptions.unmatched) + ' / ' + number(redemptions.codes) : '—'}</dd>
+          ${redemptionReady ? `<button class="text-button" data-finance-detail="redemptions" data-unmatched>${number(redemptions.unmatched)} 张待匹配</button>` : '<small>等待兑换记录</small>'}</div>
         <div><dt>巅峰排行榜实发奖励</dt><dd>${rankingRewards.records ? quota(rankingRewards.quota) : '—'}</dd>
           <small>${rankingRewards.records ? number(rankingRewards.users) + ' 位获奖用户' + (report.quotaPerUnit > 0 ? ' · ' + number(rankingRewards.quota) + ' quota' : '') : html(rankingStatus)}</small>
           ${rankingRewards.records ? '<button type="button" class="text-button" data-finance-detail="ranking">查看奖励明细</button>' : ''}</div>
@@ -309,6 +323,7 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
     button.onclick = () => perform(async () => {
       const showDetails = !button.closest('#finance-details');
       detailTab = button.dataset.financeDetail;
+      if (detailTab === 'redemptions') onlyUnmatched = button.hasAttribute('data-unmatched');
       detailPage = 1;
       await refresh();
       if (showDetails) document.querySelector('#finance-details')?.scrollIntoView({ block: 'start' });
@@ -333,13 +348,15 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
       await refresh();
     });
   });
-  document.querySelector('#finance-show-findings').onclick = () => perform(async () => {
+  const showRisks = pending => perform(async () => {
     issueKind = 'risk';
-    onlyOpen = false;
+    onlyOpen = pending;
     page = 1;
     await refresh();
     document.querySelector('#finance-findings')?.scrollIntoView({ block: 'start' });
   });
+  document.querySelector('#finance-show-findings').onclick = () => showRisks(false);
+  document.querySelector('#finance-pending').onclick = () => showRisks(true);
   document.querySelectorAll('[data-finance-connect-open]').forEach(button => {
     button.onclick = () => {
       const section = document.querySelector('#finance-connect-section');

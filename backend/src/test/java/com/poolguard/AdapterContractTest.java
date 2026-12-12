@@ -132,6 +132,9 @@ class AdapterContractTest {
             assertThatThrownBy(()->adapter.restoreIsolation("acct_1",operation)).hasMessageContaining("矛盾");
             status.set(409);
             assertThatThrownBy(()->adapter.restoreIsolation("acct_1",operation)).isInstanceOf(ControlConflictException.class);
+            assertThatThrownBy(()->adapter.ask("acct_1","test-model","question"))
+                .isInstanceOf(AdapterException.class).hasMessageContaining("HTTP 409")
+                .isNotInstanceOf(ControlConflictException.class);
             status.set(404);
             assertThatThrownBy(()->adapter.ask("acct_1","test-model","question")).hasMessageContaining("HTTP 404");
         } finally { server.stop(0); }

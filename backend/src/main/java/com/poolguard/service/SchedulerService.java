@@ -18,10 +18,12 @@ public class SchedulerService {
     }
     // Status-only polling never probes models or changes upstream channel status.
     // A running detection batch holds the same lease and performs its own sync.
-    @Scheduled(fixedDelayString="${poolguard.scheduler.status-sync-ms:60000}", initialDelayString="${poolguard.scheduler.status-sync-ms:60000}")
+    // Retry a busy lease promptly. Preflight and manual syncs also refresh the directory.
+    @Scheduled(fixedDelay = 10000, initialDelay = 5000)
     public void syncNewApiStatus() {
-        if(!settings.schedulerEnabled()) return;
+        if (!settings.schedulerEnabled() || sync.nextChannelSync().isAfter(OffsetDateTime.now())) return;
         try(var batch=lock.acquireBatch();var lease=lock.acquire()) {
+            if (sync.nextChannelSync().isAfter(OffsetDateTime.now())) return;
             for(var report:sync.sync(lease,"new-api")) if(!report.success())
                 LoggerFactory.getLogger(getClass()).warn("New API 状态同步失败：{}",report.message());
         } catch(ResponseStatusException e) { LoggerFactory.getLogger(getClass()).debug("暂缓状态同步：{}",e.getReason()); }

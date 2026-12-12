@@ -82,11 +82,17 @@ public class DetectionService {
             var workers=java.util.concurrent.Executors.newFixedThreadPool(settings.parallelism());
             try {
                 String project=accountId==null?null:accounts.findById(accountId).orElseThrow().getProjectCode();
-                var reports=tasks.call(run,lease,() -> sync.sync(lease,project));
+                var reports=tasks.call(run,lease,() -> {
+                    try (var directory = lock.acquire()) {
+                        lease.assertHeld();
+                        return sync.sync(directory, project);
+                    }
+                });
                 var available=new HashSet<String>();var errors=new ArrayList<String>();
                 for(var report:reports) { if(report.success()) available.add(report.project());else errors.add(report.message()); }
                 var targets=accounts.findAll().stream().filter(a -> a.getSourcePresent() && (a.getMonitoring() || run.isDiagnostic() && accountId!=null)
-                    && (selectedModel!=null || !a.modelsToDetect().isEmpty())
+                    && (selectedModel == null ? !a.modelsToDetect().isEmpty()
+                        : run.isDiagnostic() ? a.canRetestModel(selectedModel) : a.modelsToDetect().equals(List.of(selectedModel)))
                     && available.contains(a.getProjectCode()) && (accountId==null || accountId.equals(a.getId()))).toList();
                 long planned=targets.stream().mapToLong(a -> (selectedModel==null?a.modelsToDetect():List.of(selectedModel)).stream()
                     .mapToLong(m -> PolicySelection.forModel(snapshot,a.getProjectCode(),m).size()).sum()).sum();
@@ -97,9 +103,13 @@ public class DetectionService {
                     tasks.checkpoint(run,lease);
                     var account=accounts.findById(target.getId()).orElseThrow();
                     var models=selectedModel==null?account.modelsToDetect():List.of(selectedModel);
-                    if(!run.isDiagnostic()) outbox.prepare(run,account,models,snapshot);
                     String outcome;
-                    try {outcome=!run.isDiagnostic() && !account.getMonitoring()?"ERROR":detect(run,account,models,snapshot,lease,settings.disableFailures());}
+                    try {
+                        if (account.getControlEpoch() != target.getControlEpoch()
+                                || !run.isDiagnostic() && !account.getMonitoring()) throw new AccountChanged();
+                        if (!run.isDiagnostic()) outbox.prepare(run, account, models, snapshot);
+                        outcome = detect(run, account, models, snapshot, lease, settings.disableFailures());
+                    }
                     catch(AccountChanged e) {outcome="ERROR";}
                     catch(ResponseStatusException e) {
                         if(e.getStatusCode()!=HttpStatus.CONFLICT) throw e;
@@ -178,7 +188,7 @@ public class DetectionService {
             boolean quality=!reply.policy().isObserveOnly();
             if(error==null) {
                 if(controls && tally.controlVersion!=null && !tally.controlVersion.equals(reply.controlVersion())) {
-                    error=new ControlConflictException("答题期间账号启停状态发生变化，自动管控已暂停");
+                    error=new ControlConflictException("New API 控制状态在检测期间发生变化，本轮已跳过自动启停");
                     result.setPassed(false);result.setScore(0);result.setOutcome("ERROR");result.setReason(error.getMessage());
                 } else tally.controlVersion=reply.controlVersion();
             }
@@ -330,6 +340,9 @@ public class DetectionService {
     }
     private String excerpt(String value) { return value==null?null:value.substring(0,Math.min(value.length(),4000)); }
     public RunDtos.RunResponse latest() { return history().stream().findFirst().orElse(null); }
+    public List<RunDtos.RunResponse> scheduledHistory() {
+        return runs.findTop12ByTriggerTypeOrderByStartedAtDesc("SCHEDULED").stream().map(this::toResponse).toList();
+    }
     public List<RunDtos.RunResponse> history() { return runs.findTop20ByOrderByStartedAtDesc().stream().map(this::toResponse).toList(); }
     public List<DetectionResult> results(UUID id) { return results.findByRunIdOrderByCreatedAtAsc(id); }
     public Object resultPage(UUID id,int page,String outcome,String search) {

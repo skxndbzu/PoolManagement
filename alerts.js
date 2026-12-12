@@ -31,7 +31,7 @@ function statsView(projects) {
   const totalPages=Math.max(1,Math.ceil(data.total/20));
   const active=data.active;
   const cards='<div class="alert-metrics"><div class="panel"><span>受监测模型组合</span><strong>'+data.monitored+'</strong></div>'+
-    '<div class="panel"><span>未恢复的稳定性告警</span><strong>'+active+'</strong></div><div class="panel"><span>SMTP 发送配置</span><strong class="alert-small">'+(data.transport.emailReady?'已配置':'待配置')+'</strong></div></div>';
+    '<button type="button" id="active-alerts" class="panel" aria-pressed="'+onlyAlerts+'"><span>未恢复的稳定性告警</span><strong>'+active+'</strong><small>'+(onlyAlerts?'查看全部':'仅看告警')+'</small></button><div class="panel"><span>SMTP 发送配置</span><strong class="alert-small">'+(data.transport.emailReady?'已配置':'待配置')+'</strong></div></div>';
   const filters='<form id="alert-filter" class="history-filters"><label>项目<select id="alert-project"><option value="">全部项目</option>'+
     projects.map(p=>'<option value="'+e(p.code)+'" '+(project===p.code?'selected':'')+'>'+e(p.code)+'</option>').join('')+
     '</select></label><label>账号／渠道／模型<input id="alert-search" value="'+e(search)+'" placeholder="按名称、ID 或模型搜索"></label>'+
@@ -121,6 +121,10 @@ export function bindAlertEvents({api,perform,notice,render,accounts}) {
   const reload=async()=>{await loadAlerts(api);render();};
   on('[data-alert-tab]','click',event=>{tab=event.currentTarget.dataset.alertTab;render();});
   on('#alerts-refresh','click',()=>perform(reload));
+  on('#active-alerts','click',()=>{
+    document.querySelector('#alert-only').checked = !onlyAlerts;
+    document.querySelector('#alert-filter').requestSubmit();
+  });
   on('#alert-filter','submit',event=>{event.preventDefault();project=document.querySelector('#alert-project').value;search=document.querySelector('#alert-search').value.trim();onlyAlerts=document.querySelector('#alert-only').checked;statsPage=1;perform(async()=>{await loadAlerts(api);render();});});
   on('[data-alert-stats-page]','click',event=>{statsPage+=Number(event.currentTarget.dataset.alertStatsPage);perform(async()=>{await loadAlerts(api);render();});});
   on('#alert-rule-scope','change',event=>{scope=event.target.value;render();});

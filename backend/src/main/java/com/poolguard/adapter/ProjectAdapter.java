@@ -19,7 +19,10 @@ public interface ProjectAdapter {
     default void isolate(String id, String operationId, String controlVersion) { setSchedulable(id, false); }
     default void restoreIsolation(String id, String operationId) { setSchedulable(id, true); }
     enum IsolationState { NONE, ISOLATED, RESTORED, CONFLICT }
-    record ExternalAccount(String id, String email, String model, boolean schedulable, List<String> availableModels, Integer upstreamStatus) {
+    record ExternalAccount(String id, String email, String model, boolean schedulable, List<String> availableModels, Integer upstreamStatus, String groups) {
+        public ExternalAccount(String id, String email, String model, boolean schedulable, List<String> availableModels, Integer upstreamStatus) {
+            this(id, email, model, schedulable, availableModels, upstreamStatus, null);
+        }
         public ExternalAccount(String id, String email, String model, boolean schedulable, List<String> availableModels) {
             this(id, email, model, schedulable, availableModels, null);
         }

@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>青鸟塔台 · New API 渠道管控预览</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #182c47;
+    --secondary: #576a82;
+    --line: #dce4ef;
+    --blue: #215abe;
+    --green: #087658;
+    --orange: #a05a08;
+    font: 14px/1.5 Inter, "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    color: var(--ink);
+    background: #f3f6fa;
+    font-variant-numeric: tabular-nums;
+  }
+  * { box-sizing: border-box; }
+  body, h1, h2, h3, p, dl, dd { margin: 0; }
+  h1, h2 { font-size: 17px; }
+  h3 { font-size: 14px; }
+  button, input, select { font: inherit; color: inherit; }
+  button, select, .search {
+    border: 1px solid #cfd9e6; background: white; border-radius: 7px; padding: 0 11px;
+    min-height: 32px; font-size: 13px; white-space: nowrap;
+  }
+  button, select { cursor: pointer; }
+  button, .flex, .search, .indicator, .result { display: inline-flex; align-items: center; gap: 7px; }
+  button { font-weight: 500; justify-content: center; }
+  button:hover { background: #f3f7ff; border-color: #9db8e6; }
+  button.primary { background: var(--blue); color: white; border-color: var(--blue); }
+  button.primary:hover { background: #174ca6; }
+  button.flat { border: none; background: none; color: var(--blue); padding: 0; }
+  button.flat:hover { text-decoration: underline; }
+  :focus-visible, .search:focus-within { outline: 2px solid #4382df; outline-offset: 2px; }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .muted, dt { color: var(--secondary); }
+  .workspace { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  header { background: white; padding: 10px 20px; border-bottom: 1px solid var(--line); }
+  .branding { gap: 11px; white-space: nowrap; }
+  .brand { gap: 9px; font-size: 17px; font-weight: 700; }
+  .symbol { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; color: white; background: #2458c7; }
+  .symbol svg { width: 24px; height: 24px; }
+  .slash { font-size: 18px; color: #b6c1d0; font-weight: 400; }
+  .sample { font-size: 12px; color: #526681; background: #edf2f8; padding: 2px 7px; border-radius: 5px; }
+  .timer { margin-right: 10px; font-size: 13px; color: var(--secondary); }
+  .timer svg { color: var(--green); }
+  #countdown { font-weight: 600; color: var(--ink); }
+  .directory {
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: white;
+    margin: 10px 16px; min-width: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+    box-shadow: 0 2px 5px #2a496307;
+  }
+  .toolbar { padding: 0 16px; border-bottom: 1px solid var(--line); }
+  .tabs { display: flex; gap: 24px; }
+  .tabs button { border: none; border-radius: 0; border-bottom: 2px solid transparent; background: none; padding: 0 1px; height: 46px; color: var(--secondary); font-size: 14px; }
+  .tabs button[aria-pressed=true], .tabs button:hover { color: var(--blue); }
+  .tabs button[aria-pressed=true] { border-color: currentColor; font-weight: 700; }
+  .count { border-radius: 5px; padding: 0 6px; background: #eff3f8; color: var(--secondary); font-size: 12px; line-height: 19px; font-weight: 600; }
+  [aria-pressed=true] .count, .group.match { color: var(--blue); background: #eaf2ff; }
+  .search { color: var(--secondary); padding: 0 9px; }
+  .search input { width: clamp(155px, 16vw, 260px); min-width: 0; outline: none; border: none; padding: 0; color: var(--ink); }
+  .search input::placeholder { color: #73839a; }
+  .table-scroll { overflow: auto; overscroll-behavior: contain; }
+  table { border-collapse: separate; border-spacing: 0; width: 100%; table-layout: fixed; min-width: 930px; }
+  col.id, col.action { width: 72px; }
+  col.status, col.groups { width: 13%; }
+  col.decision { width: 12%; }
+  col.reason { width: 16%; }
+  th, td { padding: 0 12px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  th { height: 34px; position: sticky; top: 0; z-index: 1; color: #495f79; background: #f1f5fa; font-weight: 600; font-size: 13px; border-bottom: 1px solid var(--line); }
+  td { height: 34px; border-bottom: 1px solid #e9eef5; font-size: 13px; }
+  th:first-child, td:first-child { padding-left: 17px; }
+  th:last-child, td:last-child { text-align: center; }
+  td .flat { min-height: 28px; }
+  tbody tr:nth-child(even) { background: #fbfcfe; }
+  tbody tr[data-id] { cursor: pointer; }
+  tbody tr:hover, tbody tr:focus-within { background: #eff5ff; }
+  .channel-name { font-weight: 600; font-size: 14px; }
+  .group { font: 13px/20px "Cascadia Mono", Consolas, monospace; display: inline-block; padding: 0 6px; background: #f0f3f7; color: #53657d; border-radius: 4px; margin-right: 4px; }
+  .model { font: 13px/1.45 "Cascadia Mono", Consolas, monospace; }
+  .extra { margin-left: 8px; font-size: 12px; color: #64758c; }
+  .indicator::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #a5b1c1; }
+  .online::before { background: #13ab7c; }
+  .result { border-radius: 5px; padding: 1px 7px; font-size: 12px; line-height: 19px; font-weight: 600; gap: 4px; }
+  .result svg { width: 13px; height: 13px; stroke-width: 2.2; }
+  .included { color: var(--green); background: #e3f6ee; }
+  .skipped { color: #576980; background: #edf1f6; }
+  .attention { color: var(--orange); background: #fff2d9; }
+  .warning { color: var(--orange); }
+  .empty { padding: 52px 10px; color: var(--secondary); }
+  footer { border-top: 1px solid var(--line); padding: 0 16px; min-height: 33px; font-size: 12px; color: var(--secondary); }
+  footer .flat { font-size: inherit; }
+  .separator { margin: 0 4px; color: #bdc9da; }
+  dialog {
+    padding: 0; width: min(460px, calc(100vw - 24px)); max-height: calc(100dvh - 28px);
+    border: none; border-radius: 14px; color: inherit; box-shadow: 0 16px 65px #14284938;
+  }
+  dialog::backdrop { background: #11274461; }
+  .dialog-title, .actions { padding: 13px 20px; background: #fff; position: sticky; z-index: 2; }
+  .dialog-title { top: 0; border-bottom: 1px solid var(--line); }
+  .close { width: 32px; border: none; color: var(--secondary); font-size: 21px; }
+  .dialog-body { padding: 18px 20px; display: grid; gap: 18px; }
+  .check { cursor: pointer; font-weight: 600; }
+  .check input { cursor: pointer; appearance: none; border-radius: 16px; width: 36px; height: 21px; background: #b1bccb; margin: 0; padding: 3px; }
+  .check input::before { content: ""; display: block; border-radius: 50%; background: #fff; width: 15px; height: 15px; }
+  .check input:checked { background: var(--blue); }
+  .check input:checked::before { margin-left: 15px; }
+  .field { display: grid; gap: 7px; font-weight: 600; }
+  .field select { min-height: 36px; font-weight: 400; }
+  dl { display: grid; gap: 12px; font-size: 13px; }
+  dl div { display: grid; grid-template-columns: 6em 1fr; gap: 10px; }
+  dd { overflow-wrap: anywhere; }
+  .impact { display: grid; gap: 4px; background: #eff5ff; color: #214c91; border-radius: 8px; padding: 12px; font-size: 13px; }
+  .impact strong { font-size: 15px; }
+  .actions { bottom: 0; display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--line); }
+  .list { list-style: none; padding: 0; margin: 0; }
+  .list li { padding: 9px 0; border-bottom: 1px solid #e7edf5; font-size: 13px; }
+  .list li:last-child { border-bottom: none; padding-bottom: 0; }
+  .list p { margin-top: 4px; }
+  .list .model { overflow-wrap: anywhere; }
+  .notice { position: fixed; bottom: 46px; left: 50%; transform: translateX(-50%); border: 0; border-radius: 8px; background: #172d4a; color: #fff; padding: 9px 15px; box-shadow: 0 6px 18px #13294722; }
+  .notice:empty { display: none; }
+  @media (max-height: 720px) {
+    header { padding-block: 7px; }
+    .directory { margin-block: 6px; }
+    .tabs button { height: 41px; }
+    td { height: 33px; }
+  }
+  @media (min-width: 621px) and (max-width: 1150px) {
+    col.id, col.action { width: 62px; }
+    col.status, col.groups { width: 114px; }
+    col.decision { width: 96px; }
+    col.reason { width: 112px; }
+    th, td { padding-inline: 7px; }
+    .channel-name { font-size: 13px; }
+    .model { font-size: 12px; }
+  }
+  @media (max-width: 980px) {
+    .timer .interval, .project-source { display: none; }
+    .tabs { gap: 14px; }
+    .toolbar { padding-inline: 10px; }
+    .directory { margin-inline: 8px; }
+    .brand, h1 { font-size: 15px; }
+    header { padding-inline: 12px; }
+  }
+  @media (max-width: 800px) {
+    .timer, .brand-name, .slash, .button-text { display: none; }
+    .toolbar { flex-wrap: wrap; gap: 7px; padding-bottom: 7px; }
+    .tabs, .filters, .search { flex: 1; }
+    .tabs { justify-content: space-between; gap: 6px; }
+    .tabs button { height: 39px; font-size: 13px; gap: 4px; }
+    .search input { width: 100%; }
+    .branding { gap: 7px; }
+    .header-actions button { padding-inline: 9px; }
+    .directory { margin: 5px; }
+    .last-time { display: none; }
+    footer { padding-inline: 9px; }
+    .filters { flex-basis: 100%; }
+  }
+  @media (max-width: 620px) {
+    table { min-width: 0; }
+    colgroup,
+    tr > :not(.empty):is(:nth-child(1), :nth-child(3), :nth-child(4), :nth-child(7), :nth-child(8)) { display: none; }
+    th:nth-child(6) { width: 65px; }
+    th:nth-child(5) { width: 39%; }
+    th, td { padding-inline: 5px; }
+    td { height: 39px; }
+    .extra, .result svg { display: none; }
+    td.channel-name, .model { font-size: 12px; }
+    .channel-name { color: var(--blue); }
+    .result { padding: 1px 4px; }
+    header { padding: 8px; }
+    .notice { width: max-content; max-width: 92vw; }
+    .count { padding-inline: 4px; }
+  }
+  @media (max-width: 370px) {
+    .tabs button { font-size: 12px; gap: 2px; }
+    .tabs { gap: 3px; }
+    .toolbar { padding-inline: 5px; }
+    .model { font-size: 11px; }
+    .separator { margin: 0; }
+  }
+</style>
+</head>
+<body>
+<main class="workspace">
+  <header class="bar">
+    <div class="branding flex">
+      <span class="brand flex"><span class="symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="#bcd6ff" stroke-width="1.4"/><circle cx="12" cy="12" r="1.5" fill="white"/><path d="M12 12 20 3"/></svg></span><span class="brand-name">青鸟塔台</span></span>
+      <span class="slash">/</span><h1>渠道管控</h1><span class="sample">模拟数据</span>
+    </div>
+    <div class="header-actions flex">
+      <span class="timer flex"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="interval">每 5 分钟同步 · </span>下次同步 <span id="countdown">05:00</span></span>
+      <button id="sync" aria-label="模拟同步" title="模拟拉取下一批渠道信息"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></svg><span class="button-text">模拟同步</span></button>
+      <button class="primary" id="open-settings" aria-haspopup="dialog" aria-label="项目设置" title="项目设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg><span class="button-text">项目设置</span></button>
+    </div>
+  </header>
+  <section class="directory" aria-label="New API 渠道列表">
+    <div class="toolbar bar">
+      <div class="tabs" role="group" aria-label="按管控结果筛选">
+        <button data-filter="all" aria-pressed="true">全部渠道 <span class="count"></span></button>
+        <button data-filter="included" aria-pressed="false">已纳入 <span class="count"></span></button>
+        <button data-filter="skipped" aria-pressed="false">已跳过 <span class="count"></span></button>
+        <button data-filter="attention" aria-pressed="false">待处理 <span class="count"></span></button>
+      </div>
+      <div class="filters flex">
+        <label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><input id="search" type="search" placeholder="搜索渠道、ID 或模型" aria-label="搜索渠道、ID 或模型"></label>
+        <select id="reason" aria-label="按判定原因筛选"></select>
+      </div>
+    </div>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="渠道明细">
+      <table>
+        <colgroup><col class="id"><col><col class="status"><col class="groups"><col><col class="decision"><col class="reason"><col class="action"></colgroup>
+        <thead><tr><th>ID</th><th>渠道名称</th><th>New API 状态</th><th>所属分组</th><th>首个模型</th><th>自动管控</th><th>判定依据</th><th>操作</th></tr></thead>
+        <tbody id="channels"></tbody>
+      </table>
+    </div>
+    <footer class="bar">
+      <div class="flex"><span class="project-source">New API <span class="separator">/</span></span><span id="rule-summary"></span><span class="separator">·</span><output id="summary"></output></div>
+      <div class="flex"><span class="last-time" id="last-sync"></span><button class="flat" id="history" aria-haspopup="dialog">同步记录</button></div>
+    </footer>
+  </section>
+</main>
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog" id="settings-form">
+    <div class="dialog-title bar">
+      <h2 id="settings-title">项目设置 · New API</h2>
+      <button type="button" class="close" aria-label="关闭设置">×</button>
+    </div>
+    <div class="dialog-body">
+      <label class="check bar">渠道自动管控<input id="enable-rule" type="checkbox" role="switch"></label>
+      <label class="field">目标分组<select id="target-group"></select></label>
+      <dl>
+        <div><dt>目录同步</dt><dd>每 5 分钟从 New API 拉取一次渠道</dd></div>
+        <div><dt>纳入条件</dt><dd>已启用，且所属分组包含目标分组。人工暂停的渠道继续暂停。</dd></div>
+        <div><dt>检测模型</dt><dd>按渠道返回顺序取第一个模型。没有模型的渠道列为待处理。</dd></div>
+      </dl>
+      <output class="impact" id="impact"></output>
+    </div>
+    <div class="actions"><button type="button" class="cancel">取消</button><button class="primary" type="submit">应用到预览</button></div>
+  </form>
+</dialog>
+<dialog id="info" aria-labelledby="info-title">
+  <div class="dialog-title bar"><h2 id="info-title"></h2><button class="close" aria-label="关闭">×</button></div>
+  <div class="dialog-body" id="info-content"></div>
+</dialog>
+<output class="notice" id="notice"></output>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const tabs = document.querySelectorAll('[data-filter]');
+  const settings = $('#settings');
+  const info = $('#info');
+  const target = $('#target-group');
+  const rule = $('#enable-rule');
+  const interval = 5 * 60 * 1000;
+  const policy = { enabled: true, group: 'a' };
+  const labels = { included: '已纳入', skipped: '已跳过', attention: '待处理' };
+  const icons = {
+    included: '<path d="m4 12 5 5L20 6"/>',
+    skipped: '<path d="M5 12h14"/>',
+    attention: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.1"/>'
+  };
+  const families = [
+    ['GPT 主力', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6-astra'],
+    ['Claude 专线', 'claude-sonnet-4-5', 'claude-opus-4-5'],
+    ['Gemini 多模态', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+    ['DeepSeek 推理', 'deepseek-reasoner', 'deepseek-chat'],
+    ['GPT 轻量', 'gpt-5.6-sol'],
+    ['Qwen 通用', 'qwen-plus', 'qwen-max', 'qwen-turbo'],
+    ['GPT 高速', 'gpt-6.2-sol', 'gpt-6.1-sol']
+  ];
+  const sites = ['香港', '新加坡', '东京', '首尔', '洛杉矶', '法兰克福'];
+  const ids = [75, 82, 89, 97, 99, 102, 103, ...Array.from({length: 35}, (_, i) => i + 104)];
+  const channels = ids.map((id, i) => {
+    const [family, ...models] = families[i % families.length];
+    const groups = ['default,a', 'a', 'a', 'b', 'a', 'a', 'a,b', 'default', 'a', 'a', 'a', 'a-plus'][i % 12];
+    return {
+      id, name: family + ' · ' + sites[Math.floor(i / families.length)],
+      status: i % 9 === 4 ? 2 : 1, group: groups, paused: i % 15 === 2,
+      models: i % 17 === 5 ? [] : models
+    };
+  });
+  const groupNames = channel => channel.group.split(',').map(name => name.trim()).filter(Boolean);
+  const options = new Set(channels.flatMap(groupNames));
+  for (const name of [...options].sort()) target.add(new Option(name, name));
+
+  function decide(channel, config = policy) {
+    if (!config.enabled) return { type: 'skipped', reason: '规则已关闭' };
+    if (channel.status !== 1) return { type: 'skipped', reason: '渠道已停用' };
+    if (!groupNames(channel).includes(config.group)) return { type: 'skipped', reason: '分组不匹配' };
+    if (channel.paused) return { type: 'skipped', reason: '人工暂停' };
+    if (!channel.models.length) return { type: 'attention', reason: '缺少模型' };
+    return { type: 'included', reason: '命中 ' + config.group + ' 分组' };
+  }
+
+  let filter = 'all';
+  let detailId = null;
+  let lastSync = Date.now();
+  const records = [];
+  const time = date => new Date(date).toLocaleTimeString('zh-CN', { hour12: false });
+  const countIncluded = config => channels.filter(channel => decide(channel, config).type === 'included').length;
+  function resultTag(type) {
+    return `<span class="result ${type}"><svg viewBox="0 0 24 24" aria-hidden="true">${icons[type]}</svg>${labels[type]}</span>`;
+  }
+  function channelRow(channel) {
+    const {type, reason} = decide(channel);
+    const enabled = channel.status === 1;
+    const groups = groupNames(channel).map(name => {
+      const match = policy.enabled && name === policy.group;
+      return `<span class="group ${match ? 'match' : ''}">${name}</span>`;
+    }).join('');
+    const more = channel.models.length > 1 ? `<span class="extra">+${channel.models.length - 1}</span>` : '';
+    return `<tr data-id="${channel.id}">
+      <td class="muted">#${channel.id}</td>
+      <td class="channel-name" title="${channel.name}">${channel.name}</td>
+      <td><span class="indicator ${enabled ? 'online' : 'muted'}">${enabled ? '已启用' : '已停用'}</span></td>
+      <td>${groups}</td>
+      <td title="${channel.models.join(' → ')}"><span class="model">${channel.models[0] || '—'}</span>${more}</td>
+      <td>${resultTag(type)}</td>
+      <td class="${type === 'attention' ? 'warning' : 'muted'}">${reason}</td>
+      <td><button class="flat" aria-label="查看渠道 ${channel.id} 详情">详情</button></td>
+    </tr>`;
+  }
+
+  function render(resetScroll = false) {
+    const query = $('#search').value.trim().toLowerCase();
+    const counts = { all: 0, included: 0, skipped: 0, attention: 0 };
+    const reasons = new Set();
+    const filtered = channels.filter(channel => {
+      const {type, reason} = decide(channel);
+      if (filter === 'all' || filter === type) reasons.add(reason);
+      const text = ['#' + channel.id, channel.name, ...channel.models].join(' ').toLowerCase();
+      if (!text.includes(query)) return false;
+      counts.all++;
+      counts[type]++;
+      return filter === 'all' || filter === type;
+    });
+    const select = $('#reason');
+    const selected = select.value;
+    select.replaceChildren(new Option('全部原因', ''), ...[...reasons].map(name => new Option(name, name)));
+    select.value = reasons.has(selected) ? selected : '';
+    const visible = filtered.filter(channel => !select.value || decide(channel).reason === select.value);
+    for (const tab of tabs) {
+      tab.setAttribute('aria-pressed', tab.dataset.filter === filter);
+      tab.querySelector('.count').textContent = counts[tab.dataset.filter];
+    }
+    $('#channels').innerHTML = visible.map(channelRow).join('') ||
+      '<tr><td colspan="8" class="empty">没有匹配的渠道　<button class="flat" id="reset">清除筛选</button></td></tr>';
+    if (resetScroll) $('.table-scroll').scrollTop = 0;
+    $('#summary').textContent = '显示 ' + visible.length + ' / ' + channels.length + ' 条';
+    $('#rule-summary').textContent = policy.enabled ? '目标分组 ' + policy.group + ' · 首模型' : '管控规则已关闭';
+    $('#last-sync').textContent = '上次同步 ' + time(lastSync);
+  }
+
+  function showDetails(channel) {
+    detailId = channel.id;
+    const {type, reason} = decide(channel);
+    const models = channel.models.map((model, index) => {
+      const selected = type === 'included' && index === 0;
+      return `<li class="bar"><span class="model">${index + 1}. ${model}</span>${selected ? '<span class="result included">用于检测</span>' : ''}</li>`;
+    }).join('');
+    $('#info-title').textContent = '#' + channel.id + ' ' + channel.name;
+    $('#info-content').innerHTML = `<div class="flex">${resultTag(type)} ${reason}</div>
+      <dl>
+        <div><dt>New API</dt><dd>${channel.status === 1 ? '已启用' : '已停用'}</dd></div>
+        <div><dt>所属分组</dt><dd>${groupNames(channel).join('、')}</dd></div>
+        <div><dt>目标分组</dt><dd>${policy.group}</dd></div>
+        <div><dt>监测状态</dt><dd>${channel.paused ? '人工暂停' : type === 'included' ? '参与自动管控' : '未参与自动管控'}</dd></div>
+      </dl>
+      <div><h3>模型列表 · 按 New API 返回顺序</h3><ol class="list">${models || '<li class="warning">请在 New API 中配置渠道模型，等待下次同步。</li>'}</ol></div>`;
+    if (!info.open) info.showModal();
+  }
+
+  function showRecords() {
+    detailId = null;
+    $('#info-title').textContent = '同步记录 · 模拟数据';
+    $('#info-content').innerHTML = `<p class="muted">每 5 分钟更新一次渠道目录，下次同步 ${time(lastSync + interval)}。</p>
+      <ul class="list">${records.map(record => `<li><div class="bar"><strong>${record.title}</strong><span class="muted">${time(record.at)}</span></div>
+        <p>${record.summary}</p>${record.changes.map(line => `<p class="muted">${line}</p>`).join('')}</li>`).join('')}</ul>`;
+    if (!info.open) info.showModal();
+  }
+
+  function updateImpact() {
+    const config = {enabled: rule.checked, group: target.value};
+    const before = countIncluded(policy);
+    const after = countIncluded(config);
+    const added = channels.filter(channel =>
+      decide(channel).type !== 'included' && decide(channel, config).type === 'included').length;
+    target.disabled = !config.enabled;
+    $('#impact').innerHTML = `<strong>预计纳入 ${after} / ${channels.length} 条渠道</strong><span>与当前规则相比，新增 ${added} 条，移出 ${before + added - after} 条。</span>`;
+  }
+
+  let noticeTimer;
+  function notify(message) {
+    clearTimeout(noticeTimer);
+    $('#notice').textContent = message;
+    noticeTimer = setTimeout(() => $('#notice').textContent = '', 3500);
+  }
+
+  function recordSync(title, changes) {
+    const included = countIncluded(policy);
+    const ruleText = policy.enabled ? policy.group + ' 分组' : '规则关闭';
+    records.unshift({ title, changes, at: lastSync, summary: `${ruleText} · 共 ${channels.length} 条，纳入 ${included} 条` });
+    records.length = Math.min(records.length, 20);
+  }
+
+  // 每轮模拟首模型、分组和启用状态的变化。
+  function sync(title) {
+    const changes = [];
+    const find = id => channels.find(channel => channel.id === id);
+    const primary = find(75);
+    const previous = primary.models[0];
+    primary.models.push(primary.models.shift());
+    changes.push(`#75 首模型从 ${previous} 变为 ${primary.models[0]}`);
+    const moved = find(97);
+    const oldGroup = moved.group;
+    moved.group = oldGroup === 'b' ? 'a' : 'b';
+    changes.push(`#97 分组从 ${oldGroup} 变为 ${moved.group}，${labels[decide(moved).type]}`);
+    const switched = find(99);
+    switched.status = switched.status === 1 ? 2 : 1;
+    changes.push(`#99 渠道${switched.status === 1 ? '启用' : '停用'}，${labels[decide(switched).type]}`);
+    lastSync = Date.now();
+    recordSync(title, changes);
+    render();
+    if (settings.open) updateImpact();
+    if (info.open) detailId === null ? showRecords() : showDetails(find(detailId));
+    notify('已同步 ' + channels.length + ' 条渠道，' + changes.length + ' 条有变化');
+    updateTimer();
+  }
+
+  function updateTimer() {
+    const seconds = Math.ceil((lastSync + interval - Date.now()) / 1000);
+    if (seconds <= 0) return sync('定时同步');
+    const pad = number => String(number).padStart(2, '0');
+    $('#countdown').textContent = pad(Math.floor(seconds / 60)) + ':' + pad(seconds % 60);
+  }
+
+  function clearFilters() {
+    filter = 'all';
+    $('#search').value = '';
+    $('#reason').value = '';
+    render(true);
+  }
+  for (const tab of tabs) tab.addEventListener('click', () => {
+    filter = tab.dataset.filter;
+    $('#reason').value = '';
+    render(true);
+  });
+  $('#search').addEventListener('input', () => render(true));
+  $('#reason').addEventListener('change', () => render(true));
+  $('#channels').addEventListener('click', event => {
+    if (event.target.closest('#reset')) return clearFilters();
+    const row = event.target.closest('[data-id]');
+    if (row) showDetails(channels.find(channel => channel.id === Number(row.dataset.id)));
+  });
+  $('#history').addEventListener('click', showRecords);
+  $('#sync').addEventListener('click', () => {
+    sync('手动同步');
+    showRecords();
+  });
+  $('#open-settings').addEventListener('click', () => {
+    rule.checked = policy.enabled;
+    target.value = policy.group;
+    updateImpact();
+    settings.showModal();
+  });
+  for (const button of document.querySelectorAll('.close, .cancel')) {
+    button.addEventListener('click', () => button.closest('dialog').close());
+  }
+  $('#settings-form').addEventListener('change', updateImpact);
+  $('#settings-form').addEventListener('submit', () => {
+    policy.enabled = rule.checked;
+    policy.group = target.value;
+    clearFilters();
+    notify('规则已应用到预览，当前纳入 ' + countIncluded(policy) + ' 条渠道');
+  });
+  recordSync('初次同步', []);
+  render();
+  updateTimer();
+  setInterval(updateTimer, 1000);
+</script>
+</body>
+</html>

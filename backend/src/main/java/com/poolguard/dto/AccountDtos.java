@@ -37,7 +37,10 @@ public final class AccountDtos {
         int failStreak,
         String accessType,
         Integer upstreamStatus,
-        String pauseCause
+        String pauseCause,
+        java.util.List<String> groups,
+        String channelTarget,
+        String manualControlModel
     ) {}
 
     public record AccessTypeRequest(

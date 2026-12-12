@@ -69,7 +69,55 @@ public class ManagedAccount {
     @Builder.Default
     private Boolean remoteEnabled = true;
 
+    @Column(name = "upstream_groups", columnDefinition = "TEXT")
+    private String upstreamGroups;
+
+    // null preserves installations using manual selection. An empty target explicitly stops the rule.
+    @Column(name = "channel_target")
+    private String channelTarget;
+
+    // Null follows the project rule. An empty value follows upstream model order.
+    @Column(name = "manual_control_model", length = 200)
+    private String manualControlModel;
+
+    public boolean hasChannelPolicy() {
+        return channelTarget != null || manualControlModel != null;
+    }
+
+    public java.util.List<String> groupsFromUpstream() {
+        if (upstreamGroups == null) return java.util.List.of();
+        return java.util.Arrays.stream(upstreamGroups.split(",")).map(String::strip)
+            .filter(group -> !group.isEmpty()).distinct().toList();
+    }
+
+    public boolean matchesGroup(String target) {
+        return target != null && !target.isBlank() && groupsFromUpstream().contains(target);
+    }
+
+    public boolean matchesChannelPolicy(String target) {
+        if ("".equals(target)) return false;
+        return manualControlModel != null || matchesGroup(target);
+    }
+
+    public boolean mayResumeFromDirectory(String target) {
+        if (!remoteEnabled || monitoring || disabledByGuard || guardOperationId != null || !matchesChannelPolicy(target)) return false;
+        return "UPSTREAM_MANUAL".equals(pauseCause) || "UPSTREAM_AUTO".equals(pauseCause)
+            || "CONFLICT".equals(pauseCause) && "new-api 账号控制版本冲突，自动管控已暂停".equals(pauseReason);
+    }
+
     public java.util.List<String> modelsToDetect() {
+        return modelsToDetect(channelTarget);
+    }
+
+    public java.util.List<String> modelsToDetect(String target) {
+        if ("new-api".equals(projectCode) && (target != null || manualControlModel != null)) {
+            if (!matchesChannelPolicy(target) || !remoteEnabled && guardOperationId == null)
+                return java.util.List.of();
+            var models = modelsFromUpstream();
+            if (manualControlModel != null && !manualControlModel.isEmpty())
+                return models.contains(manualControlModel) ? java.util.List.of(manualControlModel) : java.util.List.of();
+            return models.isEmpty() ? java.util.List.of() : java.util.List.of(models.get(0));
+        }
         // New API models are selected per channel; never inherit a project-wide fallback.
         if ("new-api".equals(projectCode) && (detectionModels == null || detectionModels.isBlank()))
             return java.util.List.of();

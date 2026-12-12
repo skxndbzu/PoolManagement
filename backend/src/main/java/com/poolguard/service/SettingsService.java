@@ -97,7 +97,10 @@ public class SettingsService {
     public int maxChecks() { return Math.max(1,intValue("max_checks",20000)); }
     public int retentionDays() { return Math.max(0,intValue("retention_days",0)); }
     public long intervalSeconds() { return (long)scheduleValue()*switch(scheduleUnit()) {case "hours" -> 3600;case "days" -> 86400;default -> 60;}; }
-    public boolean stale(java.time.OffsetDateTime lastValid) { return lastValid==null || lastValid.plusSeconds(Math.max(600,intervalSeconds()*2)).isBefore(OffsetDateTime.now()); }
+    public OffsetDateTime freshSince() {
+        return OffsetDateTime.now().minusSeconds(Math.max(600, intervalSeconds() * 2));
+    }
+    public boolean stale(OffsetDateTime lastValid) { return lastValid == null || lastValid.isBefore(freshSince()); }
     private void range(int value,int min,int max) { if(value<min || value>max) throw new IllegalArgumentException("设置值超出允许范围"); }
     public String scheduleUnit() { return stringValue(SCHEDULE_UNIT, "minutes"); }
     public int disableFailures() { return Math.max(1, intValue(DISABLE_FAILURES, defaultDisableFailures)); }

@@ -1,6 +1,6 @@
-import { loadFinance, financeView, bindFinanceEvents, clearFinance } from './finance.js?v=liandong-reconciliation';
+import { loadFinance, financeView, bindFinanceEvents, clearFinance } from './finance.js?v=ops-1212';
 import { loadIntegrationStandard, integrationStandardView, bindIntegrationStandardEvents } from './integration-standard.js';
-import { loadAlerts, alertsView, bindAlertEvents, hasAlertDraft } from './alerts.js';
+import { loadAlerts, alertsView, bindAlertEvents, hasAlertDraft } from './alerts.js?v=ops-1212-accounts';
 
 const brandName = '青鸟塔台';
 const workspaces = [
@@ -25,10 +25,10 @@ const state = {
   nextRunAt: null,
   historyFilters: {}, historyApplied: {}, historyPage: { items: [], total: 0, page: 1, pageSize: 20, totalPages: 0 },
   historyLoading: false, historyError: '',
-  modelSelections: {}, accountStatus: 'all', accountSort: 'status', accountPage: 1, accountPageSize: 20,
+  modelSelections: {}, accountStatus: 'all', accountSort: 'status', accountPage: 1, accountPageSize: 50,
   settingsDraft: null, savedChecks: [], lastUpdated: null, connectionError: '',
 };
-const projectCodes = () => [...new Set([...state.projects.map(p => p.code), ...state.accounts.map(a => a.project)])];
+const projectCodes = () => [...new Set([...state.projects.map(p => p.code), ...state.accountCatalog.map(a => a.project)])];
 let token = sessionStorage.getItem('poolguard-token') || '';
 let renderedView = '';
 const viewPositions = new Map();
@@ -66,7 +66,7 @@ function notice(message, error = false) {
 }
 function updateBusy() {
   document.querySelectorAll('[data-busy-disabled]').forEach(button => { button.disabled = false; delete button.dataset.busyDisabled; });
-  if (busy) document.querySelectorAll('#run-check, #sync-accounts, #save-settings, #save-checks, #discard-draft, #add-check, [data-delete-check], [data-check-field], [data-check-active], [data-check-observe], #preview-checks, #scheduler-enabled, #parallelism, #max-run-minutes, #max-checks, #retention-days, #schedule-value, #schedule-unit, #restore-passes, #disable-failures, [data-account-action], #dialog-sync-models, #model-form input, #model-form textarea, dialog button[type="submit"], #alert-rule-form input, #alert-rule-form select, #alert-rule-form textarea, #alert-rule-form button, button[form="alert-rule-form"], #login-form button[type="submit"]').forEach(button => {
+  if (busy) document.querySelectorAll('#run-check, #channel-sync, #sync-accounts, #save-settings, #save-checks, #discard-draft, #add-check, [data-delete-check], [data-check-field], [data-check-active], [data-check-observe], #preview-checks, #scheduler-enabled, #parallelism, #max-run-minutes, #max-checks, #retention-days, #schedule-value, #schedule-unit, #restore-passes, #disable-failures, [data-account-action], #dialog-sync-models, #model-form input, #model-form textarea, dialog button[type="submit"], #alert-rule-form input, #alert-rule-form select, #alert-rule-form textarea, #alert-rule-form button, button[form="alert-rule-form"], #login-form button[type="submit"]').forEach(button => {
     if (!button.disabled) { button.disabled = true; button.dataset.busyDisabled = 'true'; }
   });
   document.body.classList.toggle('is-working', busy);
@@ -94,14 +94,26 @@ async function navigate(view, replace = false) {
   state.currentView = view;
   if (location.hash !== `#${view}`) window.history[replace ? 'replaceState' : 'pushState'](null, '', `#${view}`);
   if (view === 'history') state.historyLoading = true;
+  const reloadDirectory = view === 'accounts' || (view === 'overview' && (renderedView || !state.overview));
+  if (reloadDirectory) {
+    state.loadingDirectory = true;
+    state.directoryError = '';
+  }
   render();
   try {
+    if (reloadDirectory) await loadData(false);
     if (view === 'history') await loadHistory();
     if (view === 'alerts') await loadAlerts(api);
     if (view === 'finance') await loadFinance(api);
     if (view === 'integration') await loadIntegrationStandard(api);
     if (request === navigationRequest && state.loggedIn) render();
-  } catch (error) { if (request === navigationRequest) notice(error.message, true); }
+  } catch (error) {
+    if (request !== navigationRequest) return;
+    if (state.loadingDirectory && ['overview','accounts'].includes(view)) {
+      state.directoryError = error.message;
+      render();
+    } else notice(error.message, true);
+  }
 }
 function time(value) { return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '尚未检测'; }
 function duration(ms) {
@@ -129,20 +141,62 @@ async function loadHistory(page = state.historyPage.page) {
     if (request === historyRequest) state.historyLoading = false;
   }
 }
+function formatAccount(a) {
+  return { ...a, status: a.status.toLowerCase(), lastCheckAt: a.lastCheck, lastCheck: time(a.lastCheck),
+    enabled: a.enabled ?? (!a.disabledByGuard && a.status !== 'DISABLED'),
+    detectionModels: a.detectionModels || (a.project === 'new-api' ? [] : [a.model]),
+    upstreamModels: a.upstreamModels || [], latency: a.latencyMs == null ? '—' : `${a.latencyMs} ms` };
+}
+
 async function loadData(full = true) {
   const request = ++accountRequest;
-  const accountParams = new URLSearchParams({page:state.accountPage,pageSize:state.accountPageSize,project:state.projectFilter,search:state.search,status:state.accountStatus,sort:state.accountSort});
-  const [accounts, history, catalog, plan] = await Promise.all([api('/accounts/page?'+accountParams),api('/detection-runs'),api('/accounts/catalog'),api('/accounts/plan')]);
-  if(request !== accountRequest) return;
-  state.accountTotal=accounts.total; state.accountSummary=accounts.summary;state.accountCatalog=catalog;state.plan=plan;
-  state.accounts = accounts.items.map(a => ({ ...a, status: a.status.toLowerCase(), lastCheckAt: a.lastCheck, lastCheck: time(a.lastCheck),
-    enabled: a.enabled ?? (!a.disabledByGuard && a.status !== 'DISABLED'), detectionModels: a.detectionModels || (a.projectCode === 'new-api' ? [] : [a.model]),
-    upstreamModels: a.upstreamModels || [],
-    latency: a.latencyMs == null ? '—' : `${a.latencyMs} ms` }));
-  state.history = history; state.running = history.some(r => r.status === 'RUNNING');
+  const overview = state.currentView === 'overview';
+  if (channelMode()) {
+    const [channels, runs, catalog] = await Promise.all([api(channelPath),api('/detection-runs'),api('/accounts/catalog')]);
+    if (request !== accountRequest) return;
+    channels.due = Date.now() + Date.parse(channels.nextSync) - Date.parse(channels.serverTime);
+    const rank = {included:0, attention:1, skipped:2};
+    channels.rows.sort((left, right) => rank[left.decision.type] - rank[right.decision.type]
+      || Number(right.account.enabled) - Number(left.account.enabled));
+    state.channels = channels;
+    state.history = runs;
+    state.running = runs.some(run => run.status === 'RUNNING');
+    state.accountCatalog = catalog;
+    state.accountSummary.total = catalog.length;
+    state.lastUpdated = Date.now();
+    state.connectionError = '';
+    state.directoryError = '';
+    state.loadingDirectory = false;
+    if (!full) return;
+  }
+  const params = new URLSearchParams({page:state.accountPage, pageSize:state.accountPageSize, project:state.projectFilter,
+    search:state.search, status:state.accountStatus, sort:state.accountSort});
+  const [data, runs, catalog, plan] = await Promise.all([
+    api(overview ? '/overview' : '/accounts/page?' + params), overview ? null : api('/detection-runs'),
+    api('/accounts/catalog'), api('/accounts/plan')
+  ]);
+  if (request !== accountRequest) return;
+  state.accountCatalog = catalog;
+  state.plan = plan;
+  state.accountSummary = overview ? data.accounts : data.summary;
+  if (overview) {
+    state.overview = data;
+    Object.assign(state, data.settings);
+  } else {
+    if (state.accountPage > Math.max(1, data.totalPages)) {
+      state.accountPage = Math.max(1, data.totalPages);
+      return loadData(full);
+    }
+    state.accountTotal = data.total;
+    state.accounts = data.items.map(formatAccount);
+  }
+  state.loadingDirectory = false;
+  state.directoryError = '';
+  state.history = runs ?? data.history;
+  state.running = state.history.some(r => r.status === 'RUNNING');
   state.lastUpdated = Date.now(); state.connectionError = '';
   if (full) {
-    const [settings, checks, system] = await Promise.all([api('/settings'), api('/check-policies/catalog'), api('/system')]);
+    const [settings, checks, system] = await Promise.all([overview ? data.settings : api('/settings'), api('/check-policies/catalog'), api('/system')]);
     Object.assign(state, settings, system); state.checks = checks.items; state.savedChecks = structuredClone(checks.items); state.policyRevision = checks.revision;
   }
 }
@@ -190,14 +244,14 @@ function statusMeta(status) {
   })[status] || ['未知', 'gray'];
 }
 function filteredAccounts() { return state.accounts; }
-function count(status) { return state.accountSummary[status] ?? state.accounts.filter(a => a.status === status).length; }
+
 function intervalText() { return `每 ${state.scheduleValue} ${{ minutes: '分钟', hours: '小时', days: '天' }[state.scheduleUnit]}`; }
 function detectionPlanView() {
   const p=state.plan;
   return `<details class="panel detection-plan" data-preserve="detection-plan"><summary>检测方案 <span>${state.schedulerEnabled?'自动巡检已启用':'自动巡检已暂停'}</span></summary><div><p>完成一轮后等待 ${state.scheduleValue} ${{minutes:'分钟',hours:'小时',days:'天'}[state.scheduleUnit]} · ${p.accounts||0} 个监测账号 · ${p.models||0} 个模型组合 · 每轮预计 <strong>${p.calls||0} 次答题</strong></p><p>最多 ${state.parallelism||2} 个账号并行，每个账号最多 4 次答题并发；每批最多 ${state.maxChecks||20000} 次调用、${state.maxRunMinutes||120} 分钟。可在检测记录中停止任务。</p><p>仅诊断与试运行题不改变启停和连续计数；正式管控使用全部配置模型，接口异常暂停失败计数。题库通过率仅代表当前题集表现。</p><small>按已保存的题目适用范围估算，实际计划以批次同步后为准。</small></div></details>`;
 }
 function nextRunTime() { return !state.schedulerEnabled ? '自动巡检已暂停' : state.running ? '当前批次完成后重新计算' : state.nextRunAt ? time(state.nextRunAt) : '等待下一次调度'; }
-function nextRunRelative() { return state.schedulerEnabled ? '完成后等待设定间隔，不连续补跑' : '可手动检测，或在系统设置开启'; }
+
 function runLabel(run) { return run.status==='RUNNING' && run.stopRequested ? '正在停止' : ({RUNNING:'检测中',SUCCEEDED:'已完成',FAILED:'执行异常',CANCELLED:'已停止',INTERRUPTED:'执行中断',SKIPPED:'无可执行项'})[run.status] || run.status; }
 function stopButton(run) { return run?.status==='RUNNING' ? `<button class="secondary-button danger" data-stop-run="${run.id}" ${run.stopRequested?'disabled':''}>${run.stopRequested?'正在停止…':'停止检测'}</button>` : ''; }
 function bindStopButtons(root=document) { root.querySelectorAll('[data-stop-run]').forEach(button => button.onclick=() => confirmAction('停止本次检测','保留已完成结果，停止后续题目与账号。已经完成的启停不会撤销；已发出的上游请求可能仍在处理。',() => perform(async () => {
@@ -213,12 +267,13 @@ function render() {
     return;
   }
   const focused = document.activeElement;
-  const focusKey = focused && document.querySelector('#app')?.contains(focused) ? focused.id ? `#${CSS.escape(focused.id)}` : ['view','accountDetail','editModels','runId'].find(key => focused.dataset[key]) : null;
+  const focusKey = focused && document.querySelector('#app')?.contains(focused) ? focused.id ? `#${CSS.escape(focused.id)}` : ['view','accountDetail','editModels','runId','priority'].find(key => focused.dataset[key]) : null;
   const focusSelector = focusKey?.startsWith('#') ? focusKey : focusKey ? `[data-${focusKey.replace(/[A-Z]/g, c => '-'+c.toLowerCase())}="${CSS.escape(focused.dataset[focusKey])}"]` : null;
   const sameView = renderedView === state.currentView;
   const previous = document.querySelector('.view-scroll');
   if (previous && renderedView) viewPositions.set(renderedView, {
     top: previous.scrollTop,
+    chartEnd: previous.querySelector('.run-chart') ? chartDistanceFromEnd(previous.querySelector('.run-chart')) : 0,
     tables: [...previous.querySelectorAll('.table-wrap')].map(el => [el.scrollLeft, el.scrollTop]),
     details: [...previous.querySelectorAll('details[data-preserve][open]')].map(el => el.dataset.preserve),
   });
@@ -226,6 +281,8 @@ function render() {
   renderedView = state.loggedIn ? state.currentView : '';
   const saved = viewPositions.get(renderedView);
   const current = document.querySelector('.view-scroll');
+  const chart = current?.querySelector('.run-chart');
+  if (chart) chart.scrollLeft = chart.scrollWidth - chart.clientWidth - (saved?.chartEnd || 0);
   if (saved && current) {
     current.querySelectorAll('details[data-preserve]').forEach(el => { el.open = saved.details.includes(el.dataset.preserve); });
     current.scrollTop = saved.top;
@@ -233,6 +290,9 @@ function render() {
   }
   bindEvents(); updateBusy(); updateDraftStatus();
   if (sameView && focusSelector && !document.querySelector('dialog[open]')) document.querySelector(focusSelector)?.focus({preventScroll:true});
+}
+function chartDistanceFromEnd(chart) {
+  return Math.max(0, chart.scrollWidth - chart.clientWidth - chart.scrollLeft);
 }
 function liveStatusView() {
   const run = state.history.find(r => r.status === 'RUNNING') || state.history[0];
@@ -293,45 +353,342 @@ function dashboardTemplate() {
       <div class="sidebar-bottom"><button id="logout" class="nav-item logout">${icon('logout')}<span>退出登录</span></button></div>
     </aside>
     <section class="main-content">
-      <header class="topbar">
+      ${channelMode() ? channelHeader() : `<header class="topbar">
         <div><p class="breadcrumb">${brandName}</p><h1>${title}</h1></div>
         <div class="top-actions" id="live-status">${liveStatusView()}</div>
-      </header>
+      </header>`}
       <div class="view-scroll" id="main-view" tabindex="-1">
         ${state.mode === 'DEMO' ? '<div class="mode-banner">演示模式：账号、回答和禁用动作均为模拟；数据在服务重启后重置。</div>' : ''}
-        ${views[active]()}
+        ${state.loadingDirectory && ['accounts','overview'].includes(active)
+          ? `<div class="view-body" role="status">${state.directoryError ? `${escapeHtml(state.directoryError)} <button class="text-button" data-view="${active}">重新加载</button>` : '正在读取监测数据…'}</div>`
+          : views[active]()}
       </div>
     </section>
   </main>`;
 }
 
-function overviewView() {
-  const latest = state.history[0];
-  const metrics = [['账号总数',state.accountSummary.total||0],['检测通过',state.accountSummary.healthy||0],['自动隔离 / 观察',(state.accountSummary.degraded||0)+(state.accountSummary.recovering||0)],['已禁用（含自动）',state.accountSummary.disabled||0]];
-  return `<div class="view-body"><section class="hero-row"><div><p class="section-kicker">${new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'long' })}</p><h2>号池与渠道状态</h2><p class="muted">${latest ? `最近批次：${({RUNNING:'检测中',SUCCEEDED:'已完成',FAILED:'执行异常'})[latest.status] || escapeHtml(latest.status)} · ${time(latest.startedAt)}` : '同步账号与渠道后，运行第一轮检测。'}</p></div><button id="run-check" class="primary-button" ${state.running ? 'disabled' : ''}>${icon('play')}${state.running ? '检测中…' : '立即检测'}</button></section>
-  <section class="overview-workspaces" aria-label="运营模块">${workspaces.map(({ key, label, icon: name, summary }) => `
-    <button type="button" class="workspace-card" data-view="${key}">
-      <span class="workspace-icon" aria-hidden="true">${icon(name)}</span>
-      <span class="workspace-copy"><strong>${label}</strong><small>${summary}</small></span>
-      <span class="workspace-arrow" aria-hidden="true">${icon('arrow')}</span>
-    </button>`).join('')}</section>
-  <section class="metric-grid">${metrics.map(([label, value]) => `<div class="metric-card"><div class="metric-label">${label}</div><strong>${value}</strong></div>`).join('')}</section>
-  <div class="content-grid"><section class="panel"><div class="panel-heading"><div><h3>项目账号</h3><p>当前同步目录中的状态</p></div><button id="sync-accounts" class="secondary-button">同步账号与渠道</button></div>${projectCodes().map(project => { const all = state.accounts.filter(a => a.project === project); return `<div class="connection-row"><div><strong>${escapeHtml(project)}</strong><small>共 ${all.length} 个 · ${all.filter(a => a.status === 'healthy').length} 个通过 · ${all.filter(a => a.failureReason).length} 个有待处理记录</small></div></div>`; }).join('')}</section>
-  <section class="panel schedule-panel"><div class="panel-heading"><div><h3>检测调度</h3><p>${intervalText()}</p></div>${icon('clock')}</div><div class="next-run"><strong>${nextRunTime()}</strong><span>${nextRunRelative()}</span></div><button id="edit-interval" class="secondary-button">调整周期和禁用／恢复阈值</button></section></div>
-  <section class="panel recent-panel"><div class="panel-heading"><div><h3>优先关注的账号与渠道</h3><p>答题结果与接口异常分别记录</p></div><button class="text-button" data-view="history">检测记录 ${icon('arrow')}</button></div>${recentRows()}</section></div>`;
+const amount = value => Number(value).toLocaleString('zh-CN');
+function accountLink(label, status, project = 'all', className = '') {
+  return `<button class="${className}" data-directory="${status}" data-scope="${escapeHtml(project)}">${label}</button>`;
 }
 
-function recentRows() { return `<div class="table-wrap"><table class="account-table"><thead><tr><th>账号 / 渠道</th><th>项目</th><th>模型</th><th>通过率</th><th>状态</th><th>检测时间</th><th>操作</th></tr></thead><tbody>${[...state.accounts].sort((a,b) => Number(!!b.failureReason || b.disabledByGuard) - Number(!!a.failureReason || a.disabledByGuard)).slice(0, 4).map(accountRow).join('') || '<tr><td colspan="7">暂无账号，请先同步</td></tr>'}</tbody></table></div>`; }
+function runBreakdown(run) {
+  const pending = Math.max(0, run.total - run.passed - run.failed - run.errors);
+  return `<span class="run-counts"><span class="passed">通过 <b>${run.passed}</b></span>
+    <span class="failed">答错 <b>${run.failed}</b></span><span class="errors">异常 <b>${run.errors}</b></span>
+    ${pending ? `<span>未出结果 <b>${pending}</b></span>` : ''}</span>`;
+}
+
+function scheduledChart(runs) {
+  const last = runs[0];
+  if (!last) return '<p class="quiet-empty">暂无定时检测记录</p>';
+  const scale = Math.max(1, ...runs.map(r => r.total));
+  const bars = [...runs].reverse().map(run => {
+    const at = new Date(run.startedAt);
+    const stamp = at.toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false});
+    const date = at.toLocaleDateString('zh-CN', {month:'numeric', day:'numeric'});
+    const label = `${time(run.startedAt)} ${runLabel(run)}，共 ${run.total} 个，通过 ${run.passed}，答错 ${run.failed}，异常 ${run.errors}`;
+    return `<button class="run-column" data-run-id="${run.id}" title="${label}" aria-label="${label}">
+      <span class="run-stack">${['errors','failed','passed'].map(key =>
+        `<i class="${key}" style="height:${100 * run[key] / scale}%"></i>`).join('')}</span>
+      <span>${stamp}</span><small>${date}</small></button>`;
+  }).join('');
+  return `<div class="chart-caption"><span>${time(last.startedAt)} · ${runLabel(last)}</span>${runBreakdown(last)}</div>
+    <div class="run-chart"><div class="run-scale"><span>${scale}</span><span>0</span></div>${bars}</div>`;
+}
+
+function priorityList(rows) {
+  return rows.map(raw => {
+    const a = accountDisplayState(formatAccount(raw));
+    const reason = a.failureReason || a.pauseReason || (a.disabledByGuard ? '塔台已自动隔离'
+      : !a.monitoring ? '监测已暂停' : !a.detectionModels.length ? '尚未配置检测模型'
+      : a.lastValidCheckAt ? '最近有效结果已过期' : '尚无有效全量结果');
+    return `<button class="priority-row" data-priority="${a.id}">
+      <span><strong>${escapeHtml(a.email)}</strong><small>${escapeHtml(a.project)} · #${escapeHtml(a.externalId)}</small></span>
+      <span class="priority-reason">${escapeHtml(reason)}</span>
+      <span class="priority-time">${a.lastCheck}</span>${icon('arrow')}</button>`;
+  }).join('') || '<p class="quiet-empty">当前没有待关注对象</p>';
+}
+
+function overviewView() {
+  const {projects, priority, scheduled, accounts} = state.overview;
+  const sum = key => projects.reduce((n, p) => n + p[key], 0);
+  const metrics = [
+    ['all', '账号与渠道', accounts.total, `${projects.length} 个项目`, 'users'],
+    ['enabled', '远端已启用', sum('enabled'), `${accounts.disabled} 个已停用`, 'check'],
+    ['paused', '监测暂停', sum('paused'), state.schedulerEnabled ? `预计巡检 ${state.plan.accounts} 个对象` : '定时检测已暂停', 'clock'],
+    ['attention', '需要关注', sum('attention'), '失败、隔离或缺少有效结果', 'pulse'],
+  ];
+  const projectRows = projects.map(p => `<div class="project-line">
+    ${accountLink(escapeHtml(p.project), 'all', p.project, 'project-name')}
+    <span>${amount(p.total)}</span>
+    ${accountLink(amount(p.enabled), 'enabled', p.project)}
+    ${accountLink(amount(p.paused), 'paused', p.project)}
+    ${accountLink(amount(p.attention), 'attention', p.project, p.attention ? 'attention' : '')}
+    ${accountLink(`<span class="pass-track"><i style="width:${p.healthy * 100 / p.total}%"></i></span>${p.healthy} / ${p.total}`, 'healthy', p.project, 'project-pass')}
+  </div>`).join('');
+  return `<div class="view-body operations">
+    <div class="ops-tools"><div class="schedule-summary">
+      <strong>${icon('clock')}${state.schedulerEnabled ? '定时检测 · ' + intervalText() : '定时检测已暂停'}</strong>
+      ${state.schedulerEnabled ? `<span>下次 ${nextRunTime()}</span>` : ''}
+      <button class="text-button" id="edit-interval">调整调度</button>
+    </div><div class="toolbar-actions">
+      <button id="sync-accounts" class="secondary-button" ${state.running ? 'disabled' : ''}>${icon('users')}同步账号</button>
+      <button id="run-check" class="primary-button small" ${state.running ? 'disabled' : ''}>${icon('play')}${state.running ? '检测中…' : '全量检测'}</button>
+    </div></div>
+    <section class="ops-metrics" aria-label="全量目录">${metrics.map(([key,label,value,hint,symbol]) =>
+      accountLink(`<span>${icon(symbol)}${label}${icon('arrow')}</span><strong>${amount(value)}</strong><small>${hint}</small>`, key, 'all', 'ops-stat ' + key)).join('')}</section>
+    <div class="ops-grid">
+      <section class="ops-section"><div class="panel-heading"><h3>项目分布</h3><button class="text-button" data-view="accounts">号池与渠道 ${icon('arrow')}</button></div>
+        <div class="project-line project-head"><span>项目</span><span>总数</span><span>启用</span><span>暂停</span><span>关注</span><span>有效通过 / 总数</span></div>
+        ${projectRows || '<p class="quiet-empty">请先同步账号与渠道</p>'}
+      </section>
+      <section class="ops-section"><div class="panel-heading"><h3>定时检测趋势</h3><button class="text-button" data-view="history">检测记录 ${icon('arrow')}</button></div>
+        ${scheduledChart(scheduled)}
+      </section>
+    </div>
+    <section class="ops-section"><div class="panel-heading"><h3>优先关注 <small>${priority.length} / ${sum('attention')}</small></h3>
+      ${accountLink('查看全部 ' + icon('arrow'), 'attention', 'all', 'text-button')}</div>
+      ${priorityList(priority)}
+    </section>
+  </div>`;
+}
+
+const channelPath = '/project-connections/new-api/channels';
+const channelFilters = {type: 'all', reason: '', search: ''};
+const channelLabels = {all: '全部渠道', included: '已纳入', skipped: '已跳过', attention: '待处理'};
+
+function channelMode() {
+  return state.currentView === 'accounts' && !state.showAllProjects
+    && (state.projects.some(p => p.code === 'new-api') || state.accountCatalog.some(a => a.project === 'new-api'));
+}
+
+function channelHeader() {
+  return `<header class="channel-head">
+    <h1>渠道管控</h1>
+    <button class="channel-link" id="all-projects">全部项目 ${icon('arrow')}</button>
+    <span class="channel-clock">${icon('clock')}<span id="channel-timer"></span></span>
+    <button id="channel-sync" class="secondary-button" ${state.running ? 'disabled title="检测结束后可同步"' : ''}>立即同步</button>
+    <button id="channel-settings" class="primary-button small">${icon('sliders')}项目设置</button>
+  </header>`;
+}
+
+function updateChannelTimer() {
+  const label = document.querySelector('#channel-timer');
+  if (!label || !state.channels) return;
+  const {connected, schedulerEnabled, due} = state.channels;
+  const remaining = Math.ceil((due - Date.now()) / 1000);
+  const pad = n => String(n).padStart(2, '0');
+  label.textContent = state.connectionError ? '连接中断 · 正在重试' : !connected ? 'New API 未接入'
+    : !schedulerEnabled ? '定时任务已暂停' : remaining <= 0 ? '等待同步'
+    : `每 5 分钟同步 · 下次 ${pad(Math.floor(remaining / 60))}:${pad(remaining % 60)}`;
+}
+setInterval(updateChannelTimer, 1000);
+
+function channelView() {
+  const {config, latest, connected, schedulerEnabled} = state.channels;
+  const rule = config.enabled == null ? '手动配置模型' : config.enabled ? '目标分组 ' + config.group + ' · 首模型' : '管控规则已关闭';
+  const status = !connected ? '接入未启用' : !schedulerEnabled ? '定时任务已暂停' :
+    latest ? (latest.success ? '上次同步 ' : '同步失败 ') + time(latest.syncedAt) : '等待首次同步';
+  return `<section class="channel-directory" aria-label="New API 渠道列表">
+    <div class="channel-tools">
+      <div class="channel-tabs" aria-label="按管控结果筛选">${Object.entries(channelLabels).map(([key,label]) =>
+        `<button data-channel-filter="${key}">${label} <b></b></button>`).join('')}</div>
+      <div class="channel-filters">
+        <label class="search-box">${icon('search')}<input id="channel-search" type="search" value="${escapeHtml(channelFilters.search)}" placeholder="搜索渠道、ID 或模型" aria-label="搜索渠道、ID 或模型"></label>
+        <select id="channel-reason" aria-label="按判定原因筛选"></select>
+      </div>
+    </div>
+    <div class="table-wrap channel-scroll"><table>
+      <colgroup><col class="ch-id"><col><col class="ch-state"><col class="ch-group"><col class="ch-model"><col class="ch-outcome"><col class="ch-why"><col class="ch-action"></colgroup>
+      <thead><tr><th>ID</th><th>渠道名称</th><th>New API 状态</th><th>所属分组</th><th>首个 / 指定模型</th><th>自动管控</th><th>判定依据</th><th>操作</th></tr></thead>
+      <tbody id="channel-rows">${channelRows()}</tbody>
+    </table></div>
+    <footer><span class="ch-scope"><span>New API　/　</span>${escapeHtml(rule)}　·　<span id="channel-count"></span></span>
+      <span class="${latest?.success === false ? 'ch-warning' : ''}">${escapeHtml(status)}</span>
+      <button class="channel-link" id="channel-history">同步记录</button>
+    </footer>
+  </section>`;
+}
+
+function channelRows() {
+  const query = channelFilters.search.trim().toLowerCase();
+  const counts = {all:0, included:0, skipped:0, attention:0};
+  const reasons = new Set();
+  const filtered = state.channels.rows.filter(({account, decision}) => {
+    const typeMatch = channelFilters.type === 'all' || channelFilters.type === decision.type;
+    if (typeMatch) reasons.add(decision.reason);
+    if (query && !['#'+account.externalId, account.email, ...account.upstreamModels].join(' ').toLowerCase().includes(query)) return false;
+    counts.all++;
+    counts[decision.type]++;
+    return typeMatch;
+  });
+  if (!reasons.has(channelFilters.reason)) channelFilters.reason = '';
+  const rows = filtered.filter(({decision}) => !channelFilters.reason || channelFilters.reason === decision.reason);
+  state.channelStats = {counts, reasons, total:rows.length};
+  if (!rows.length) return `<tr><td colspan="8" class="ch-empty">${state.channels.rows.length ?
+    '没有匹配的渠道　<button class="channel-link" id="channel-clear">清除筛选</button>' : '暂无渠道，请检查 New API 接入配置后点击「立即同步」。'}</td></tr>`;
+  return rows.map(({account:a,decision}) => {
+    const {config} = state.channels;
+    const ordered = [...a.groups].sort((left,right) => Number(right === config.group) - Number(left === config.group));
+    const groups = ordered.map(g => `<span class="ch-tag ${config.enabled && g === config.group ? 'match' : ''}">${escapeHtml(g)}</span>`).join('');
+    const status = a.enabled ? '已启用' : a.disabledByGuard ? '自动隔离' : a.upstreamStatus === 3 ? '自动停用' : '已停用';
+    const fixed = a.manualControlModel;
+    const listedModel = fixed || a.upstreamModels[0] || '—';
+    const modelTitle = fixed ? '手动指定 · ' + fixed : a.upstreamModels.join(' → ');
+    const more = fixed ? 0 : a.upstreamModels.length - 1;
+    return `<tr data-channel-id="${a.id}">
+      <td>#${escapeHtml(a.externalId)}</td>
+      <td><button class="ch-name" title="${escapeHtml(a.email)}">${escapeHtml(a.email)}</button></td>
+      <td><span class="ch-dot ${a.enabled ? 'on' : ''}">${status}</span></td>
+      <td title="${escapeHtml(a.groups.join('、'))}">${groups || '—'}</td>
+      <td class="ch-first" title="${escapeHtml(modelTitle)}">${escapeHtml(listedModel)}${more > 0 ? `<small> +${more}</small>` : ''}</td>
+      <td><span class="ch-result ${decision.type}">${channelLabels[decision.type]}</span></td>
+      <td title="${escapeHtml(decision.reason)}">${escapeHtml(decision.reason)}</td>
+      <td><button class="channel-link" aria-label="查看渠道 ${escapeHtml(a.externalId)} 详情">详情</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function updateChannelFilters(reset = false) {
+  if (reset) {
+    document.querySelector('#channel-rows').innerHTML = channelRows();
+    document.querySelector('.channel-scroll').scrollTop = 0;
+  }
+  const {counts, reasons, total} = state.channelStats;
+  for (const button of document.querySelectorAll('[data-channel-filter]')) {
+    const key = button.dataset.channelFilter;
+    button.setAttribute('aria-pressed', key === channelFilters.type);
+    button.querySelector('b').textContent = counts[key];
+  }
+  const select = document.querySelector('#channel-reason');
+  select.replaceChildren(new Option('全部原因', ''), ...[...reasons].map(name => new Option(name, name)));
+  select.value = channelFilters.reason;
+  document.querySelector('#channel-count').textContent = `显示 ${total} / ${state.channels.rows.length} 条`;
+}
+
+function channelDialog(title, body) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'model-dialog channel-dialog';
+  dialog.setAttribute('aria-label', title);
+  dialog.innerHTML = `<div class="dialog-heading"><h3>${title}</h3><button class="icon-button" data-close aria-label="关闭">×</button></div>${body}`;
+  dialog.querySelectorAll('[data-close]').forEach(button => button.onclick = () => dialog.close());
+  dialog.addEventListener('close', () => dialog.remove(), {once:true});
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+function editChannelPolicy() {
+  const {config,rows} = state.channels;
+  const groups = new Set([config.group, ...rows.flatMap(({account}) => account.groups)]);
+  const dialog = channelDialog('项目设置 · New API', `<form>
+    <label class="ch-switch">渠道自动管控<input type="checkbox" role="switch" ${config.enabled ? 'checked' : ''}></label>
+    <label>目标分组<select>${[...groups].sort().map(g => `<option ${g === config.group ? 'selected' : ''} value="${escapeHtml(g)}">${escapeHtml(g)}</option>`).join('')}</select></label>
+    <dl>
+      <dt>目录同步</dt><dd>每 5 分钟从 New API 拉取渠道，检测前再次核对。</dd>
+      <dt>纳入条件</dt><dd>已启用且包含目标分组。手动指定的渠道也可纳入。保留人工暂停和仅观察设置，塔台隔离的渠道按当前规则复检。</dd>
+      <dt>检测模型</dt><dd>按返回顺序取第一个模型。缺少模型时列为待处理。</dd>
+    </dl>
+    <output aria-live="polite"></output>
+    <div class="dialog-actions"><button type="button" class="secondary-button" data-close>取消</button><button type="submit" class="primary-button small" disabled>保存并应用</button></div>
+  </form>`);
+  const form = dialog.querySelector('form');
+  const toggle = form.querySelector('input');
+  const select = form.querySelector('select');
+  const impact = form.querySelector('output');
+  const submit = form.querySelector('[type=submit]');
+  const values = () => ({enabled:toggle.checked,group:select.value});
+  let request = 0;
+  async function preview() {
+    const current = ++request;
+    select.disabled = !toggle.checked;
+    submit.disabled = true;
+    impact.textContent = '正在核对渠道…';
+    try {
+      const result = await api(channelPath + '/preview', 'POST', values());
+      if (current !== request || !dialog.open) return;
+      impact.innerHTML = `<strong>预计纳入 ${result.included} / ${result.total} 条渠道</strong>新增 ${result.added} 条，移出 ${result.removed} 条。`;
+      submit.disabled = false;
+    } catch (error) { if (current === request) impact.textContent = error.message; }
+  }
+  form.onchange = preview;
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    perform(async () => {
+      await api(channelPath + '/policy', 'PUT', values());
+      dialog.close();
+      Object.assign(channelFilters, {type:'all', reason:'', search:''});
+      await loadData(false);
+      render();
+      notice('渠道管控规则已保存');
+    });
+  };
+  preview();
+}
+
+function bindChannels() {
+  const all = document.querySelector('#all-projects');
+  if (!all) return;
+  all.onclick = () => {
+    Object.assign(state, {showAllProjects:true,projectFilter:'all',accountStatus:'all',search:'',accountPage:1});
+    navigate('accounts');
+  };
+  if (!document.querySelector('#channel-rows')) return;
+  updateChannelTimer();
+  updateChannelFilters();
+  document.querySelector('#channel-settings').onclick = editChannelPolicy;
+  document.querySelector('#channel-sync').onclick = () => perform(async () => {
+    const result = await api(channelPath + '/sync','POST');
+    await loadData(false);
+    render();
+    notice(result.success ? `已同步 ${result.accounts} 条渠道` : result.message, !result.success);
+  });
+  document.querySelector('#channel-history').onclick = () => perform(async () => {
+    const records = await api(channelPath + '/history');
+    channelDialog('渠道同步记录', records.map(entry =>
+      `<article><strong>${time(entry.syncedAt)}　${entry.success ? '同步成功' : '同步失败'}</strong>
+       <p>${escapeHtml(entry.summary)}</p>${entry.changes ? `<details><summary>查看变化</summary><p>${escapeHtml(entry.changes)}</p></details>` : ''}</article>`
+    ).join('') || '<p>暂无同步记录</p>');
+  });
+  document.querySelector('#channel-search').oninput = event => {
+    channelFilters.search = event.target.value;
+    updateChannelFilters(true);
+  };
+  document.querySelector('#channel-reason').onchange = event => {
+    channelFilters.reason = event.target.value;
+    updateChannelFilters(true);
+  };
+  document.querySelectorAll('[data-channel-filter]').forEach(button => button.onclick = () => {
+    channelFilters.type = button.dataset.channelFilter;
+    channelFilters.reason = '';
+    updateChannelFilters(true);
+  });
+  document.querySelector('#channel-rows').onclick = event => {
+    if (event.target.closest('#channel-clear')) {
+      Object.assign(channelFilters, {type:'all',reason:'',search:''});
+      document.querySelector('#channel-search').value = '';
+      return updateChannelFilters(true);
+    }
+    const row = event.target.closest('[data-channel-id]');
+    if (!row) return;
+    const item = state.channels.rows.find(({account}) => account.id === row.dataset.channelId);
+    if (item) openAccount({...formatAccount(item.account),decision:item.decision});
+    else refreshAccountPage();
+  };
+}
 
 function accountsView() {
+  if (channelMode() && state.channels) return channelView();
   const rows = filteredAccounts(), pages = Math.max(1, Math.ceil(state.accountTotal / state.accountPageSize));
   state.accountPage = Math.min(state.accountPage, pages);
   const from = (state.accountPage - 1) * state.accountPageSize;
-  return `<div class="view-body accounts-view"><div class="page-intro"><div><h2>账号与渠道</h2><p class="muted">集中查看运行状态，优先处理异常对象。</p></div><div class="toolbar-actions"><button id="sync-accounts" class="secondary-button" ${state.running ? 'disabled title="当前检测结束后可同步"' : ''}>${icon('users')}同步账号</button><button id="run-check" class="primary-button small" ${state.running ? 'disabled' : ''}>${icon('play')}${state.running ? '检测进行中' : '全量检测'}</button></div></div>
+  return `<div class="view-body accounts-view"><div class="page-intro"><div><h2>账号与渠道</h2><p class="muted">集中查看运行状态，优先处理异常对象。</p></div><div class="toolbar-actions">${projectCodes().includes('new-api') ? '<button class="secondary-button" data-view="accounts">渠道管控</button>' : ''}<button id="sync-accounts" class="secondary-button" ${state.running ? 'disabled title="当前检测结束后可同步"' : ''}>${icon('users')}同步账号</button><button id="run-check" class="primary-button small" ${state.running ? 'disabled' : ''}>${icon('play')}${state.running ? '检测进行中' : '全量检测'}</button></div></div>
     <section class="panel account-panel"><div class="account-filters"><div class="filter-tabs" aria-label="按项目筛选"><button class="${state.projectFilter === 'all' ? 'selected' : ''}" data-project="all">全部项目 <b>${state.accountSummary.total||0}</b></button>${projectCodes().map(project => `<button class="${state.projectFilter === project ? 'selected' : ''}" data-project="${escapeHtml(project)}">${escapeHtml(project)} <b>${state.accountCatalog.filter(a => a.project === project).length}</b></button>`).join('')}</div>
     <div class="account-filter-row"><label class="search-box">${icon('search')}<input id="account-search" aria-label="搜索账号、渠道、模型或 ID" value="${escapeHtml(state.search)}" placeholder="搜索账号、渠道、模型或 ID" /></label><label>状态<select id="account-status">${[['all','全部状态'],['attention','需要关注'],['enabled','已启用'],['disabled','已禁用'],['paused','监测暂停'],['untested','待检测'],['healthy','检测正常'],['watching','异常观察'],['error','检测异常'],['stale','结果过期']].map(([key,label]) => `<option value="${key}" ${state.accountStatus === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label>排序<select id="account-sort">${[['status','运行状态排序'],['attention','异常优先'],['recent','最近检测'],['name','名称排序']].map(([key,label]) => `<option value="${key}" ${state.accountSort === key ? 'selected' : ''}>${label}</option>`).join('')}</select></label><button id="reset-accounts" class="text-button">清空筛选</button><span class="table-summary">共 ${state.accountTotal} 个对象</span></div></div>
     <div class="table-wrap account-table-scroll"><table class="account-table"><thead><tr><th>账号 / 渠道</th><th>项目</th><th>检测模型</th><th>通过率</th><th>运行状态</th><th>最近检测</th><th>操作</th></tr></thead><tbody>${rows.length ? rows.map(accountRow).join('') : `<tr><td colspan="7" class="empty-state"><strong>${state.accountSummary.total ? '没有符合条件的账号' : '还没有账号与渠道'}</strong><p>${state.accountSummary.total ? '试试其他关键词，或清空筛选条件。' : '点击上方「同步账号」，拉取已连接项目的目录。'}</p></td></tr>`}</tbody></table></div>
-    <div class="history-pagination"><span>${rows.length ? `${from + 1}–${Math.min(from + state.accountPageSize, state.accountTotal)} / ${state.accountTotal}` : '0 个对象'}</span><div><label>每页 <select id="account-page-size">${[10,20,50].map(n => `<option ${n === state.accountPageSize ? 'selected' : ''}>${n}</option>`).join('')}</select></label><button class="secondary-button" data-account-page="${state.accountPage - 1}" ${state.accountPage === 1 ? 'disabled' : ''}>上一页</button><span>${state.accountPage} / ${pages}</span><button class="secondary-button" data-account-page="${state.accountPage + 1}" ${state.accountPage >= pages ? 'disabled' : ''}>下一页</button></div></div></section>${detectionPlanView()}</div>`;
+    <div class="history-pagination"><span>${rows.length ? `${from + 1}–${Math.min(from + state.accountPageSize, state.accountTotal)} / ${state.accountTotal}` : '0 个对象'}</span><div><label>每页 <select id="account-page-size">${[20,50,100].map(n => `<option ${n} ${n === state.accountPageSize ? 'selected' : ''}>${n}</option>`).join('')}</select></label><button class="secondary-button" data-account-page="${state.accountPage - 1}" ${state.accountPage === 1 ? 'disabled' : ''}>上一页</button><span>${state.accountPage} / ${pages}</span><button class="secondary-button" data-account-page="${state.accountPage + 1}" ${state.accountPage >= pages ? 'disabled' : ''}>下一页</button></div></div></section>${detectionPlanView()}</div>`;
 }
 
 const accessTypes = [['','未设置'],['gpt','GPT'],['gemini','Gemini'],['claude','Claude'],['newapi','New API'],['sub2api','sub2api'],['deepseek','DeepSeek'],['qwen','Qwen'],['other','其他']];
@@ -364,7 +721,43 @@ function accountRow(account) {
   const [healthLabel, healthTone] = statusMeta(account.status);
   const label = account.enabled ? '已启用' : account.disabledByGuard ? '自动隔离' : account.upstreamStatus === 3 ? '上游自动停用' : '人工停用';
   const tone = account.enabled ? 'green' : 'red', id = escapeHtml(account.id);
-  return `<tr><td><div class="account-cell"><span class="account-avatar ${tone}">${escapeHtml(account.email.slice(0,1))}</span><div><strong title="${escapeHtml(account.email)}">${escapeHtml(account.email)}</strong><small>${escapeHtml(account.externalId)}</small>${accessTypeTag(account)}</div></div></td><td data-label="项目"><span class="project-pill">${escapeHtml(account.project)}</span></td><td data-label="检测模型"><div class="account-models"><span class="mono" title="${escapeHtml(account.detectionModels.join(', '))}">${escapeHtml(account.detectionModels[0] || '未配置')}${account.detectionModels.length > 1 ? ` +${account.detectionModels.length - 1}` : ''}</span><button class="row-action" data-edit-models="${id}">配置模型</button></div></td><td data-label="通过率"><strong class="score-value ${healthTone}">${account.lastValidCheckAt ? `${account.score}%` : '—'}</strong><small class="cell-caption">${healthLabel}${account.lastOutcome==='ERROR'?' · 上次有效评分':''}</small></td><td data-label="运行状态"><span class="status ${tone}"><i></i>${label}</span><small class="cell-caption">${account.monitoring ? (account.observeOnly?'仅观察':'自动管控') : account.pauseCause === 'LEGACY' ? '监测暂停（历史遗留）' : '监测暂停'}</small>${account.failureReason ? `<button class="reason-preview" data-account-detail="${id}" title="${escapeHtml(account.failureReason)}">${escapeHtml(account.failureReason)}</button>` : ''}</td><td class="date-cell" data-label="最近检测">${account.lastCheck}</td><td class="row-operations"><button class="row-action" data-account-detail="${id}">管理 / 复检</button></td></tr>`;
+  return `<tr><td><div class="account-cell"><span class="account-avatar ${tone}">${escapeHtml(account.email.slice(0,1))}</span><div><strong title="${escapeHtml(account.email)}">${escapeHtml(account.email)}</strong><small>${escapeHtml(account.externalId)}</small>${accessTypeTag(account)}</div></div></td><td data-label="项目"><span class="project-pill">${escapeHtml(account.project)}</span></td><td data-label="检测模型"><div class="account-models"><span class="mono" title="${escapeHtml(account.detectionModels.join(', '))}">${escapeHtml(account.detectionModels[0] || '未配置')}${account.detectionModels.length > 1 ? ` +${account.detectionModels.length - 1}` : ''}</span>${account.manualControlModel != null ? '<small>手动指定</small>' : account.channelTarget != null ? '<small>项目分组规则</small>' : `<button class="row-action" data-edit-models="${id}">配置模型</button>`}</div></td><td data-label="通过率"><strong class="score-value ${healthTone}">${account.lastValidCheckAt ? `${account.score}%` : '—'}</strong><small class="cell-caption">${healthLabel}${account.lastOutcome==='ERROR'?' · 上次有效评分':''}</small></td><td data-label="运行状态"><span class="status ${tone}"><i></i>${label}</span><small class="cell-caption">${accountMonitoringScope(account)}</small>${account.failureReason ? `<button class="reason-preview" data-account-detail="${id}" title="${escapeHtml(account.failureReason)}">${escapeHtml(account.failureReason)}</button>` : ''}</td><td class="date-cell" data-label="最近检测">${account.lastCheck}</td><td class="row-operations"><button class="row-action" data-account-detail="${id}">管理 / 复检</button></td></tr>`;
+}
+
+function accountMonitoringScope(account) {
+  if (!account.monitoring) return account.pauseCause === 'LEGACY' ? '监测暂停（历史遗留）' : '监测已暂停';
+  if (account.observeOnly) return '仅观察';
+  if ((account.channelTarget != null || account.manualControlModel != null) && !account.detectionModels.length)
+    return account.manualControlModel != null ? '手动纳入暂未生效' : '未纳入分组管控';
+  return '参与自动管控';
+}
+
+function editManualChannelControl(account, save) {
+  const models = account.upstreamModels;
+  const fixed = account.manualControlModel || '';
+  const missing = !!fixed && !models.includes(fixed);
+  const option = (model, label, selected, disabled = false) =>
+    `<option value="${escapeHtml(model)}" ${selected ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${escapeHtml(label)}</option>`;
+  const dialog = channelDialog(account.manualControlModel == null ? '手动纳入自动管控' : '修改管控模型', `<form>
+    <p>#${escapeHtml(account.externalId)} · ${escapeHtml(account.email)}</p>
+    <label>定时检测模型<select>
+      ${option('', models.length ? '跟随首个模型 · ' + models[0] : '等待同步渠道模型', !fixed, !models.length)}
+      ${missing ? option(fixed, '已从渠道移除 · ' + fixed, true, true) : ''}
+      <optgroup label="固定模型">${models.map(model => option(model, model, model === fixed)).join('')}</optgroup>
+    </select></label>
+    <p>保存后从下一轮定时检测起生效，沿用项目开关、监测模式和现有启停阈值。</p>
+    <div class="dialog-actions"><button type="button" class="secondary-button" data-close>取消</button><button type="submit" class="primary-button small">保存</button></div>
+  </form>`);
+  const form = dialog.querySelector('form');
+  const select = form.querySelector('select');
+  const submit = form.querySelector('[type=submit]');
+  const update = () => { submit.disabled = !select.selectedOptions.length || select.selectedOptions[0].disabled; };
+  select.onchange = update;
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!submit.disabled) save(select.value ? {mode:'FIXED', model:select.value} : {mode:'FIRST'}, dialog);
+  };
+  update();
 }
 
 function openAccount(account) {
@@ -372,15 +765,41 @@ function openAccount(account) {
   const dialog = document.createElement('dialog'); dialog.className = 'model-dialog account-dialog';
   dialog.setAttribute('aria-label', '账号管理');
   const id = escapeHtml(account.id), selected = state.modelSelections[account.id] || '';
+  const scope = accountMonitoringScope(account);
+  const manual = account.manualControlModel;
+  const controlStatus = account.decision?.reason || scope;
+  const manualModel = manual || account.upstreamModels[0] || '等待同步渠道模型';
+  const removedModel = manual && !account.upstreamModels.includes(manual);
+  const channelFacts = account.project === 'new-api' ? `<dt>所属分组</dt><dd>${escapeHtml(account.groups?.join('、') || '—')}</dd>
+    <dt>自动管控</dt><dd class="channel-control-facts">
+      <strong>${escapeHtml(controlStatus)}</strong>
+      ${manual != null ? `<span>${manual ? '固定模型' : '跟随首个模型'} · ${escapeHtml(manualModel)}${removedModel ? '（已移除）' : ''}</span>` : ''}
+      <div class="channel-control-actions">
+        <button class="secondary-button" data-edit-channel-control ${account.upstreamModels.length ? '' : 'disabled title="渠道暂无模型"'}>${manual == null ? '手动纳入' : '修改检测模型'}</button>
+        ${manual != null ? '<button class="channel-link" data-reset-channel-control>恢复跟随分组</button>' : ''}
+      </div></dd>
+    <dt>模型顺序</dt><dd><details><summary>${escapeHtml(account.upstreamModels[0] || '缺少模型')} · 共 ${account.upstreamModels.length} 个</summary>
+    <ol>${account.upstreamModels.map(m => `<li>${escapeHtml(m)}</li>`).join('')}</ol></details></dd>` : '';
   const actionButton=(action,label)=>`<button class="secondary-button ${action==='disable'?'danger':''}" data-account-action="${action}">${label}</button>`;
-  dialog.innerHTML = `<div class="dialog-heading"><div><h3>账号管理</h3><p>${escapeHtml(account.email)} · ${escapeHtml(account.project)}</p></div><button class="icon-button" data-close aria-label="关闭账号管理">×</button></div><div class="dialog-content">${accessTypeEditor(account)}<dl class="account-facts"><dt>远端状态</dt><dd>${account.enabled?'已启用':account.disabledByGuard?'系统隔离':account.upstreamStatus===3?'上游自动停用':'已停用'}</dd><dt>监测模式</dt><dd>${account.monitoring?'持续监测':account.pauseCause==='LEGACY'?'已暂停（历史遗留）':'已暂停'} · ${account.observeOnly?'仅观察':account.monitoring?'参与自动管控':'恢复后参与自动管控'}</dd><dt>最近有效全量结果</dt><dd>${time(account.lastValidCheckAt)}${account.stale?' · 已过期 / 尚未验证':''}</dd><dt>连续失败 / 通过</dt><dd>${account.failStreak} / ${account.passStreak}</dd></dl>${account.pauseReason?`<p class="inline-warning">${escapeHtml(account.pauseReason)}</p>`:''}${account.failureReason && account.failureReason !== account.pauseReason?`<p class="inline-warning">${escapeHtml(account.failureReason)}</p>`:''}<label class="retest-model">检测范围<select data-retest-model="${id}">${retestModelOptions(account,selected)}</select></label><label class="remember"><input type="checkbox" data-apply-control>参与自动管控（仅全部配置模型，使用设定阈值）</label><p>默认仅诊断：保存答题记录，不改变远端启停和连续计数。暂停监测、停用账号也可以诊断。</p><button class="primary-button small" data-account-action="retest" ${state.running?'disabled':''}>${state.running?'已有检测执行中':'开始检测'}</button><hr><h4>人工管理</h4><label>操作原因（可选）<input data-action-reason maxlength="500" placeholder="记录到操作审计"></label><div class="dialog-actions">${actionButton(account.monitoring?'pause':'resume',account.monitoring?'只暂停监测':'只恢复监测')}${actionButton(account.observeOnly?'control':'observe',account.observeOnly?'开启自动管控':'切换仅观察')}${actionButton(account.enabled?'disable':'restore',account.enabled?'停用并暂停监测':'强制启用并监测')}</div><p>暂停或恢复监测不改变远端启停。强制启用会立即恢复流量，不等待质量验证。</p></div>`;
+  dialog.innerHTML = `<div class="dialog-heading"><div><h3>账号管理</h3><p>${escapeHtml(account.email)} · ${escapeHtml(account.project)} · #${escapeHtml(account.externalId)}</p></div><button class="icon-button" data-close aria-label="关闭账号管理">×</button></div><div class="dialog-content">${account.pauseCause==='CONFLICT'?'<p class="inline-warning">New API 控制版本是并发保护，不是版本许可限制。检测期间远端启停状态发生变化时，系统会跳过自动启停，避免覆盖人工操作。确认远端状态并同步账号后，可恢复监测。</p>':''}${accessTypeEditor(account)}<dl class="account-facts">${channelFacts}<dt>远端状态</dt><dd>${account.enabled?'已启用':account.disabledByGuard?'系统隔离':account.upstreamStatus===3?'上游自动停用':'已停用'}</dd><dt>监测模式</dt><dd>${scope}</dd><dt>最近有效全量结果</dt><dd>${time(account.lastValidCheckAt)}${account.stale?' · 已过期 / 尚未验证':''}</dd><dt>连续失败 / 通过</dt><dd>${account.failStreak} / ${account.passStreak}</dd></dl>${account.pauseReason?`<p class="inline-warning">${escapeHtml(account.pauseReason)}</p>`:''}${account.failureReason && account.failureReason !== account.pauseReason?`<p class="inline-warning">${escapeHtml(account.failureReason)}</p>`:''}<label class="retest-model">检测范围<select data-retest-model="${id}">${retestModelOptions(account,selected)}</select></label><label class="remember"><input type="checkbox" data-apply-control>本次检测结果计入管控</label><p>默认仅诊断：保存答题记录，不改变远端启停和连续计数。暂停监测、停用账号也可以诊断。</p><button class="primary-button small" data-account-action="retest" ${state.running?'disabled':''}>${state.running?'已有检测执行中':'开始检测'}</button><hr><h4>人工管理</h4><label>操作原因（可选）<input data-action-reason maxlength="500" placeholder="记录到操作审计"></label><div class="dialog-actions">${actionButton(account.monitoring?'pause':'resume',account.monitoring?'只暂停监测':'只恢复监测')}${actionButton(account.observeOnly?'control':'observe',account.observeOnly?'开启自动管控':'切换仅观察')}${actionButton(account.enabled?'disable':'restore',account.enabled?'停用并暂停监测':'强制启用并监测')}</div><p>暂停或恢复监测不改变远端启停。强制启用会立即恢复流量，不等待质量验证。</p></div>`;
   dialog.querySelector('[data-close]').onclick=()=>dialog.close();
   dialog.querySelector('[data-save-access-type]')?.addEventListener('click', () => perform(async () => {
     await api(`/accounts/${account.id}/access-type`, 'PUT', {accessType:dialog.querySelector('[data-access-type]').value});
     dialog.close(); await loadData(false); render(); notice('接入类型标签已保存');
   }));
+  const saveControl = (config, editor) => perform(async () => {
+    await api(`${channelPath}/${account.id}/control`, 'PUT', config);
+    editor?.close();
+    dialog.close();
+    await loadData(false);
+    render();
+    notice(config.mode === 'GROUP' ? '已恢复跟随项目分组' : '已保存手动纳入设置');
+  });
+  dialog.querySelector('[data-edit-channel-control]')?.addEventListener('click', () => editManualChannelControl(account, saveControl));
+  dialog.querySelector('[data-reset-channel-control]')?.addEventListener('click', () => confirmAction(
+    '恢复跟随分组', '下轮检测按项目目标分组重新判断此渠道，符合条件时使用渠道首个模型。', () => saveControl({mode:'GROUP'})));
   const modelSelect=dialog.querySelector('[data-retest-model]'), control=dialog.querySelector('[data-apply-control]');
-  modelSelect.onchange=()=>{state.modelSelections[account.id]=modelSelect.value;control.disabled=!!modelSelect.value && account.detectionModels.length>1 || !account.monitoring;if(control.disabled) control.checked=false;};modelSelect.onchange();
+  modelSelect.onchange=()=>{state.modelSelections[account.id]=modelSelect.value;control.disabled=!account.monitoring || account.observeOnly || !account.detectionModels.length || !!modelSelect.value && (account.detectionModels.length!==1 || account.detectionModels[0]!==modelSelect.value);if(control.disabled) control.checked=false;};modelSelect.onchange();
   dialog.querySelectorAll('[data-account-action]').forEach(button => button.onclick=()=>{
     const action=button.dataset.accountAction;
     const execute=()=>perform(async()=>{
@@ -404,7 +823,7 @@ function retestModels(account) { return [...new Set([...account.detectionModels,
 function retestModelOptions(account, selected) {
   const options = models => models.map(m => `<option value="${escapeHtml(m)}" ${selected === m ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('');
   const upstream = account.upstreamModels.filter(m => !account.detectionModels.includes(m));
-  return `<option value="">全部定时检测模型</option><optgroup label="已配置定时检测">${options(account.detectionModels)}</optgroup>${upstream.length ? `<optgroup label="上游模型（仅本次复检）">${options(upstream)}</optgroup>` : ''}`;
+  return `${account.detectionModels.length ? '<option value="">全部定时检测模型</option>' : ''}<optgroup label="已配置定时检测">${options(account.detectionModels)}</optgroup>${upstream.length ? `<optgroup label="上游模型（仅本次复检）">${options(upstream)}</optgroup>` : ''}`;
 }
 
 function editAccountModels(account) {
@@ -476,7 +895,7 @@ function historyView() {
       <div class="history-filter-actions"><button type="submit" class="primary-button small" ${state.historyLoading ? 'disabled' : ''}>查询</button><button type="button" id="history-reset" class="secondary-button" ${state.historyLoading ? 'disabled' : ''}>重置</button></div>
     </form></details>
     ${state.historyError ? `<p class="history-error" role="alert">${escapeHtml(state.historyError)}</p>` : ''}
-    <div class="table-wrap" aria-busy="${state.historyLoading}"><table><thead><tr><th>开始时间</th><th>触发</th><th>状态</th><th>批次耗时</th><th>答题进度</th><th>账号数 / 通过 / 答错 / 异常</th><th>详情</th></tr></thead><tbody>${state.historyLoading && !h.items.length ? '<tr><td colspan="7" class="empty-state">正在查询…</td></tr>' : state.historyError ? '<tr><td colspan="7" class="empty-state">查询失败，请调整条件或重试</td></tr>' : h.items.map(run => `<tr><td>${time(run.startedAt)}</td><td>${escapeHtml(triggerLabel(run.triggerType))}<small>${run.diagnostic?'仅诊断':'参与管控'}</small></td><td>${escapeHtml(runLabel(run))}<small class="account-reason">${escapeHtml(run.errorMessage || '')}</small></td><td>${duration(run.durationMs)}${run.status === 'RUNNING' ? '<small class="account-reason">进行中</small>' : ''}</td><td class="check-progress">${run.plannedChecks == null ? '未记录' : `${run.completedChecks ?? 0} / ${run.plannedChecks}`}<small class="account-reason">${run.plannedChecks == null ? '历史批次' : run.status === 'RUNNING' ? '已记录 / 计划答题' : run.completedChecks < run.plannedChecks ? (run.status==='CANCELLED'?'已停止，保留完成记录':'未完整执行，请查看异常') : '全部记录（含异常）'}</small></td><td>${run.total} / ${run.passed} / ${run.failed} / ${run.errors}</td><td><button class="row-action" data-run-id="${run.id}">查看答题记录</button>${stopButton(run)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty-state">没有符合条件的检测记录</td></tr>'}</tbody></table></div>
+    <div class="table-wrap" aria-busy="${state.historyLoading}"><table><thead><tr><th>开始时间</th><th>触发</th><th>状态</th><th>批次耗时</th><th>答题进度</th><th>账号结果</th><th>详情</th></tr></thead><tbody>${state.historyLoading && !h.items.length ? '<tr><td colspan="7" class="empty-state">正在查询…</td></tr>' : state.historyError ? '<tr><td colspan="7" class="empty-state">查询失败，请调整条件或重试</td></tr>' : h.items.map(run => `<tr><td>${time(run.startedAt)}</td><td>${escapeHtml(triggerLabel(run.triggerType))}<small>${run.diagnostic?'仅诊断':'参与管控'}</small></td><td>${escapeHtml(runLabel(run))}<small class="account-reason">${escapeHtml(run.errorMessage || '')}</small></td><td>${duration(run.durationMs)}${run.status === 'RUNNING' ? '<small class="account-reason">进行中</small>' : ''}</td><td class="check-progress">${run.plannedChecks == null ? '未记录' : `${run.completedChecks ?? 0} / ${run.plannedChecks}`}<small class="account-reason">${run.plannedChecks == null ? '历史批次' : run.status === 'RUNNING' ? '已记录 / 计划答题' : run.completedChecks < run.plannedChecks ? (run.status==='CANCELLED'?'已停止，保留完成记录':'未完整执行，请查看异常') : '全部记录（含异常）'}</small></td><td>${runBreakdown(run)}<small>共 ${run.total} 个账号</small></td><td><button class="row-action" data-run-id="${run.id}">查看答题记录</button>${stopButton(run)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty-state">没有符合条件的检测记录</td></tr>'}</tbody></table></div>
     <div class="history-pagination"><span>${state.historyError ? '查询未完成' : `共 ${h.total} 个批次 · 第 ${h.page} / ${Math.max(1, h.totalPages)} 页 · 每页 ${h.pageSize} 条`}</span><div><button class="secondary-button" data-history-page="${h.page - 1}" ${state.historyLoading || state.historyError || h.page <= 1 ? 'disabled' : ''}>上一页</button><button class="secondary-button" data-history-page="${h.page + 1}" ${state.historyLoading || state.historyError || h.page >= h.totalPages ? 'disabled' : ''}>下一页</button></div></div>
   </section>${auditView()}</div>`;
 }
@@ -487,13 +906,30 @@ function auditView() {
 }
 function bindEvents() {
   bindStopButtons();
+  bindChannels();
+  document.querySelectorAll('[data-directory]').forEach(button => {
+    button.onclick = () => {
+      clearTimeout(accountSearchTimer);
+      Object.assign(state, { showAllProjects: true, projectFilter: button.dataset.scope, accountStatus: button.dataset.directory,
+        search: '', accountPage: 1, accountSort: button.dataset.directory === 'attention' ? 'attention' : 'status' });
+      viewPositions.delete('accounts');
+      navigate('accounts');
+    };
+  });
+  document.querySelectorAll('[data-priority]').forEach(button => {
+    const account = state.overview.priority.find(row => row.id === button.dataset.priority);
+    button.onclick = () => openAccount(formatAccount(account));
+  });
   document.querySelector('#preview-checks')?.addEventListener('click',()=>perform(async()=>{if(checksDirty())throw new Error('请先保存题库');const run=await api('/detection-runs?diagnostic=true','POST');await loadData(false);render();schedulePoll();openResults(run.id);}));
   document.querySelectorAll('[data-audit-page]').forEach(b=>b.onclick=()=>perform(async()=>{state.audit=await api('/operations/audit?page='+b.dataset.auditPage);render();}));
   document.querySelectorAll('[data-archive]').forEach(b=>b.onclick=()=>perform(async()=>{const response=await fetch('/api/operations/archives/'+encodeURIComponent(b.dataset.archive),{headers:{Authorization:'Bearer '+token}});if(!response.ok)throw new Error('下载归档失败');const url=URL.createObjectURL(await response.blob());const a=document.createElement('a');a.href=url;a.download=b.dataset.archive;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}));
   bindFinanceEvents({ api, perform, render, notice });
   bindAlertEvents({ api, perform, notice, render, accounts: state.accountCatalog });
   bindIntegrationStandardEvents({ perform, notice, reload: async () => { await loadIntegrationStandard(api); render(); } });
-  document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.view)));
+  document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
+    if (button.dataset.view === 'accounts') state.showAllProjects = false;
+    navigate(button.dataset.view);
+  }));
   document.querySelectorAll('[data-history-filter]').forEach(input => {
     const capture = () => { state.historyFilters[input.dataset.historyFilter] = input.value; };
     input.addEventListener('input', capture); input.addEventListener('change', capture);

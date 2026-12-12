@@ -1,7 +1,5 @@
 package com.poolguard.controller;
 
-import com.poolguard.dto.AccountDtos;
-import com.poolguard.dto.RunDtos;
 import com.poolguard.dto.SettingsDtos;
 import com.poolguard.service.AccountService;
 import com.poolguard.service.DetectionService;
@@ -28,11 +26,16 @@ public class OverviewController {
     @GetMapping
     public Map<String, Object> overview() {
         SettingsDtos.SettingsResponse settings = settingsService.get();
-        RunDtos.RunResponse latest = detectionService.latest();
+        var directory = accountService.overview();
+        var history = detectionService.history();
         return Map.of(
-            "accounts", accountService.summary(),
+            "accounts", directory.accounts(),
+            "projects", directory.projects(),
+            "priority", directory.priority(),
+            "scheduled", detectionService.scheduledHistory(),
+            "history", history,
             "settings", settings,
-            "latestRun", latest == null ? Map.of() : latest
+            "latestRun", history.isEmpty() ? Map.of() : history.get(0)
         );
     }
 }

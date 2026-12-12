@@ -8,6 +8,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 import java.util.*;
+import java.time.OffsetDateTime;
+import java.util.stream.Collectors;
 
 @Service
 public class AccountService {
@@ -25,13 +27,49 @@ public class AccountService {
         return repository.search(blank(project),blank(search)).stream().filter(ManagedAccount::getSourcePresent).map(this::toResponse).toList();
     }
     public AccountDtos.AccountSummary summary() {
-        var all=repository.findAll().stream().filter(ManagedAccount::getSourcePresent).toList();
-        return new AccountDtos.AccountSummary(all.size(),count(all,AccountStatus.HEALTHY),count(all,AccountStatus.RECOVERING),
-            count(all,AccountStatus.DEGRADED),all.stream().filter(a -> !a.getRemoteEnabled()).count());
+        return summary(directory(), settings.freshSince());
     }
-    private long count(List<ManagedAccount> accounts, AccountStatus status) { return accounts.stream().filter(a->displayStatus(a)==status).count(); }
+    private List<ManagedAccount> directory() {
+        return repository.findAll().stream().filter(ManagedAccount::getSourcePresent).toList();
+    }
+    private AccountDtos.AccountSummary summary(List<ManagedAccount> all, OffsetDateTime cutoff) {
+        var counts = all.stream().collect(Collectors.groupingBy(a -> displayStatus(a, cutoff), Collectors.counting()));
+        return new AccountDtos.AccountSummary(all.size(), counts.getOrDefault(AccountStatus.HEALTHY, 0L),
+            counts.getOrDefault(AccountStatus.RECOVERING, 0L), counts.getOrDefault(AccountStatus.DEGRADED, 0L),
+            all.stream().filter(a -> !a.getRemoteEnabled()).count());
+    }
+    public record ProjectHealth(String project, int total, long enabled, long paused, long healthy, long attention) {}
+    public record DirectoryHealth(AccountDtos.AccountSummary accounts, List<ProjectHealth> projects,
+                                  List<AccountDtos.AccountResponse> priority) {}
+
+    public DirectoryHealth overview() {
+        var cutoff = settings.freshSince();
+        var all = directory();
+        var projects = new ArrayList<ProjectHealth>();
+        var attention = new ArrayList<ManagedAccount>();
+        var grouped = all.stream().collect(Collectors.groupingBy(ManagedAccount::getProjectCode, TreeMap::new, Collectors.toList()));
+        grouped.forEach((code, rows) -> {
+            int previous = attention.size();
+            long enabled = 0, paused = 0, healthy = 0;
+            for (var account : rows) {
+                if (account.getRemoteEnabled()) enabled++;
+                if (!account.getMonitoring()) paused++;
+                if (displayStatus(account, cutoff) == AccountStatus.HEALTHY) healthy++;
+                if (account.getLastFailureReason() != null || account.getDisabledByGuard() || stale(account, cutoff)) {
+                    attention.add(account);
+                }
+            }
+            projects.add(new ProjectHealth(code, rows.size(), enabled, paused, healthy, attention.size() - previous));
+        });
+        var priority = attention.stream()
+            .sorted(Comparator.comparing((ManagedAccount a) -> a.getLastFailureReason() == null)
+                .thenComparing(ManagedAccount::getUpdatedAt, Comparator.reverseOrder()).thenComparing(ManagedAccount::getId))
+            .limit(5).map(a -> toResponse(a, cutoff)).toList();
+        return new DirectoryHealth(summary(all, cutoff), projects, priority);
+    }
     public Object page(int page,int size,String project,String search,String status,String sort) {
         if(page<1 || page>100000 || size<1 || size>100 || search.length()>200) throw new IllegalArgumentException("分页或搜索条件无效");
+        var cutoff = settings.freshSince();
         org.springframework.data.jpa.domain.Specification<ManagedAccount> filter=(root,query,cb) -> {
             var ps=new ArrayList<jakarta.persistence.criteria.Predicate>();ps.add(cb.isTrue(root.get("sourcePresent")));
             if(project!=null && !project.isBlank() && !project.equals("all")) ps.add(cb.equal(root.get("projectCode"),project));
@@ -42,7 +80,7 @@ public class AccountService {
                 try {parts.add(cb.equal(root.get("id"),UUID.fromString(search)));} catch(IllegalArgumentException ignored) {}
                 ps.add(cb.or(parts.toArray(jakarta.persistence.criteria.Predicate[]::new)));
             }
-            var fresh=cb.greaterThanOrEqualTo(root.<java.time.OffsetDateTime>get("lastValidCheckAt"),java.time.OffsetDateTime.now().minusSeconds(Math.max(600,settings.intervalSeconds()*2)));
+            var fresh=cb.greaterThanOrEqualTo(root.<OffsetDateTime>get("lastValidCheckAt"), cutoff);
             switch(status) {
                 case "attention" -> ps.add(cb.or(cb.isNotNull(root.get("lastFailureReason")),cb.isTrue(root.get("disabledByGuard")),cb.isNull(root.get("lastValidCheckAt")),cb.not(fresh)));
                 case "enabled" -> ps.add(cb.isTrue(root.get("remoteEnabled")));
@@ -71,7 +109,7 @@ public class AccountService {
         };
         var order="name".equals(sort)?org.springframework.data.domain.Sort.by("emailMasked","id"):"recent".equals(sort)?org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Order.desc("lastCheckAt"),org.springframework.data.domain.Sort.Order.asc("id")):org.springframework.data.domain.Sort.unsorted();
         var found=repository.findAll(filter,org.springframework.data.domain.PageRequest.of(page-1,size,order));
-        return Map.of("items",found.map(this::toResponse).getContent(),"total",found.getTotalElements(),"page",page,"totalPages",found.getTotalPages(),"summary",summary());
+        return Map.of("items",found.map(a -> toResponse(a, cutoff)).getContent(),"total",found.getTotalElements(),"page",page,"totalPages",found.getTotalPages(),"summary",summary(directory(), cutoff));
     }
     public Object catalog() {return repository.catalog();}
     public Object plan() {
@@ -82,12 +120,14 @@ public class AccountService {
         return Map.of("accounts",monitored.size(),"models",monitored.stream().mapToInt(a -> a.modelsToDetect().size()).sum(),"questions",questions.size(),"calls",calls);
     }
     public List<AccountSyncService.Report> sync() {
-        try(var lease=lock.acquire()) { return sync.sync(lease); }
+        try(var batch=lock.acquireBatch(); var lease=lock.acquire()) { return sync.sync(lease); }
     }
     public AccountDtos.AccountResponse syncModels(UUID id) {
         try (var connectionLease = lock.acquire(); var lease = lock.acquireAccount(id)) {
             var account = repository.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "账号不存在"));
             if (!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT, "账号已从源项目移除");
+            if (account.hasChannelPolicy())
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "请同步完整渠道目录以同时更新分组和首模型");
             var fetched = adapters.forProject(account.getProjectCode()).refreshModels(account.getExternalAccountId());
             if (fetched == null || fetched.size() > 500) throw new AdapterException("上游模型目录格式无效或超过 500 个模型");
             var models = new LinkedHashSet<String>();
@@ -104,9 +144,11 @@ public class AccountService {
         }
     }
     public AccountDtos.AccountResponse updateModels(UUID id, AccountDtos.DetectionModelsRequest request) {
-        try (var lease = lock.acquireAccount(id)) {
+        try (var global = lock.acquire(); var lease = lock.acquireAccount(id)) {
             var account = repository.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "账号不存在"));
             if (!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT, "账号已从源项目移除");
+            if (account.hasChannelPolicy())
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "请在渠道详情的自动管控设置中选择检测模型");
             var models = new LinkedHashSet<String>();
             for (String value : request.models()) {
                 String model = value.trim();
@@ -169,7 +211,7 @@ public class AccountService {
         }
     }
     public AccountDtos.AccountResponse updateAccessType(UUID id, AccountDtos.AccessTypeRequest request) {
-        try(var lease=lock.acquireAccount(id)) {
+        try(var global=lock.acquire();var lease=lock.acquireAccount(id)) {
             var account=repository.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,"账号不存在"));
             if(!"new-api".equals(account.getProjectCode())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"仅 New API 渠道支持接入类型标签");
             if(!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT,"渠道已从源项目移除");
@@ -180,13 +222,19 @@ public class AccountService {
     }
 
     public AccountDtos.AccountResponse toResponse(ManagedAccount a) {
-        return new AccountDtos.AccountResponse(a.getId(),a.getExternalAccountId(),a.getEmailMasked(),a.getProjectCode(),a.getModel(),displayStatus(a),
+        return toResponse(a, settings.freshSince());
+    }
+    public AccountDtos.AccountResponse toResponse(ManagedAccount a, OffsetDateTime cutoff) {
+        return new AccountDtos.AccountResponse(a.getId(),a.getExternalAccountId(),a.getEmailMasked(),a.getProjectCode(),a.getModel(),displayStatus(a, cutoff),
             a.getScore(),a.getLatencyMs(),a.getCheckCount(),a.getLastCheckAt(),a.getNextCheckAt(),a.getMonitoring(),a.getSourcePresent(),
             a.getDisabledByGuard(),a.getPassStreak(),a.getLastFailureReason(),a.getRemoteEnabled(),a.modelsToDetect(),
-            a.modelsFromUpstream(),a.getModelsSyncedAt(),a.getLastOutcome(),a.getLastValidCheckAt(),settings.stale(a.getLastValidCheckAt()),a.isObserveOnly(),a.getPauseReason(),a.getFailStreak(),a.getAccessType(),a.getUpstreamStatus(),a.getPauseCause());
+            a.modelsFromUpstream(),a.getModelsSyncedAt(),a.getLastOutcome(),a.getLastValidCheckAt(),stale(a, cutoff),a.isObserveOnly(),a.getPauseReason(),a.getFailStreak(),a.getAccessType(),a.getUpstreamStatus(),a.getPauseCause(),a.groupsFromUpstream(),a.getChannelTarget(),a.getManualControlModel());
     }
-    private AccountStatus displayStatus(ManagedAccount a) {
-        if(a.getStatus()==AccountStatus.HEALTHY && settings.stale(a.getLastValidCheckAt())) return AccountStatus.STALE;
+    private boolean stale(ManagedAccount a, OffsetDateTime cutoff) {
+        return a.getLastValidCheckAt() == null || a.getLastValidCheckAt().isBefore(cutoff);
+    }
+    private AccountStatus displayStatus(ManagedAccount a, OffsetDateTime cutoff) {
+        if(a.getStatus()==AccountStatus.HEALTHY && stale(a, cutoff)) return AccountStatus.STALE;
         return a.getStatus();
     }
     private String blank(String s) { return s==null||s.isBlank()?null:s; }

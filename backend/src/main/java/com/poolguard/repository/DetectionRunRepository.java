@@ -8,6 +8,7 @@ import java.util.UUID;
 
 public interface DetectionRunRepository extends JpaRepository<DetectionRun, UUID>, org.springframework.data.jpa.repository.JpaSpecificationExecutor<DetectionRun> {
     List<DetectionRun> findTop20ByOrderByStartedAtDesc();
+    List<DetectionRun> findTop12ByTriggerTypeOrderByStartedAtDesc(String triggerType);
     java.util.List<DetectionRun> findByStatus(com.poolguard.model.RunStatus status);
     @org.springframework.data.jpa.repository.Modifying
     @org.springframework.transaction.annotation.Transactional
