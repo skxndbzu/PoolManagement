@@ -15,7 +15,19 @@ public class AnswerEvaluator {
         return passes(answer, expected, MatchMode.FUZZY);
     }
     public boolean passes(String answer, String expected, MatchMode mode) {
+        return passes(answer,expected,mode,0);
+    }
+    public boolean passes(String answer,String expected,MatchMode mode,double tolerance) {
         if (answer == null || answer.isBlank() || expected == null || expected.isBlank()) return false;
+        if(mode==MatchMode.NUMERIC) {
+            try {return new java.math.BigDecimal(normalize(answer)).subtract(new java.math.BigDecimal(normalize(expected))).abs()
+                .compareTo(java.math.BigDecimal.valueOf(tolerance))<=0;} catch(NumberFormatException e) {return false;}
+        }
+        if(mode==MatchMode.ONE_OF) return expected.lines().filter(s -> !s.isBlank()).anyMatch(s -> normalize(answer).equals(normalize(s)));
+        if(mode==MatchMode.JSON) {
+            try {var mapper=new com.fasterxml.jackson.databind.ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+                return mapper.readTree(answer).equals(mapper.readTree(expected));} catch(Exception e) {return false;}
+        }
         if (mode == MatchMode.EXACT) return normalize(answer).equals(normalize(expected));
         // 兼容已保存的关键词题；新题通过匹配方式选择，无需填写前缀。
         if (expected.startsWith("keywords:")) {
@@ -26,6 +38,8 @@ public class AnswerEvaluator {
     }
     private boolean contains(String answer, String expected) {
         String actual = normalize(answer), target = normalize(expected);
+        // Contains matching is lexical, not semantic. Reject explicit negation rather than accepting a denied answer.
+        if(Pattern.compile("(?:不是|并非|不等于|不应为|not|isn't|is not)\\s*[*`]*\\s*"+Pattern.quote(target),Pattern.CASE_INSENSITIVE).matcher(actual).find()) return false;
         if (!NUMBER.matcher(target).matches()) return actual.contains(target);
         var numbers = NUMBER.matcher(actual);
         while (numbers.find()) if (numbers.group().equals(target)) return true;

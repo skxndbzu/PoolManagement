@@ -9,4 +9,14 @@ import java.util.UUID;
 public interface DetectionRunRepository extends JpaRepository<DetectionRun, UUID>, org.springframework.data.jpa.repository.JpaSpecificationExecutor<DetectionRun> {
     List<DetectionRun> findTop20ByOrderByStartedAtDesc();
     java.util.List<DetectionRun> findByStatus(com.poolguard.model.RunStatus status);
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.transaction.annotation.Transactional
+    @org.springframework.data.jpa.repository.Query("update DetectionRun r set r.stopRequested=true where r.id=:id and r.status=com.poolguard.model.RunStatus.RUNNING and r.stopRequested=false")
+    int requestStop(UUID id);
+    @org.springframework.data.jpa.repository.Query("select r.stopRequested from DetectionRun r where r.id=:id")
+    boolean isStopRequested(UUID id);
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.transaction.annotation.Transactional
+    @org.springframework.data.jpa.repository.Query("update DetectionRun r set r.heartbeatAt=:at where r.id=:id and r.status=com.poolguard.model.RunStatus.RUNNING")
+    void heartbeat(UUID id, java.time.OffsetDateTime at);
 }

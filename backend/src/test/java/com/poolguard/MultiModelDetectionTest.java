@@ -71,18 +71,22 @@ class MultiModelDetectionTest {
         assertThat(account().getRemoteEnabled()).isTrue();
         verify(adapter,never()).isolate(anyString(),anyString(),anyString());
         assertThat(results.findByRunIdOrderByCreatedAtAsc(error.getId())).extracting(DetectionResult::getModel)
-            .containsExactly("model-a","model-b");
+            .containsExactlyInAnyOrder("model-a","model-b");
 
-        // 指定模型复检只发送该模型，答错会禁用整个账号。
+        // 指定模型默认仅诊断，不操作整个账号。
         clearInvocations(adapter);
         assertThat(retest(auth,"model-a").getFailedAccounts()).isEqualTo(1);
         verify(adapter).ask(eq("demo-good"),eq("model-a"),anyString());
         verify(adapter,never()).ask(eq("demo-good"),eq("model-b"),anyString());
+        assertThat(account().getDisabledByGuard()).isFalse();
+        assertThat(account().getRemoteEnabled()).isTrue();
+        verify(adapter,never()).isolate(anyString(),anyString(),anyString());
+        // 全模型明确参与管控才可隔离。
+        doReturn(new ProjectAdapter.Answer("wrong",1,"1")).when(adapter).ask(eq("demo-good"),eq("model-b"),anyString());
+        finished(detection.startOne(account().getId(),null,true).id());
         assertThat(account().getDisabledByGuard()).isTrue();
-        assertThat(account().getRemoteEnabled()).isFalse();
         mvc.perform(get("/api/accounts").param("search","model-b").header("Authorization",auth))
-            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].enabled").value(false))
-            .andExpect(jsonPath("$.items[0].disabledByGuard").value(true));
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].enabled").value(false));
 
         doReturn(new ProjectAdapter.Answer("408",1,"2")).when(adapter).ask(eq("demo-good"),anyString(),anyString());
         assertThat(retest(auth,"model-a").getPassedAccounts()).isEqualTo(1);
@@ -104,7 +108,7 @@ class MultiModelDetectionTest {
         assertThat(account().getRemoteEnabled()).isTrue();
         assertThat(account().getDisabledByGuard()).isFalse();
         assertThat(results.findByRunIdOrderByCreatedAtAsc(passed.getId())).extracting(DetectionResult::getModel)
-            .containsExactly("model-a","model-b");
+            .containsExactlyInAnyOrder("model-a","model-b");
     }
 
     private ManagedAccount account() {
@@ -119,7 +123,7 @@ class MultiModelDetectionTest {
     private DetectionRun finished(UUID id) {
         await().atMost(Duration.ofSeconds(10)).until(() -> runs.findById(id).orElseThrow().getStatus()!=RunStatus.RUNNING);
         await().atMost(Duration.ofSeconds(10)).ignoreException(org.springframework.web.server.ResponseStatusException.class)
-            .until(() -> { try (var lease=lock.acquire()) { lease.assertHeld(); return true; } });
+            .until(() -> { try (var lease=lock.acquireBatch()) { lease.assertHeld(); return true; } });
         return runs.findById(id).orElseThrow();
     }
 }

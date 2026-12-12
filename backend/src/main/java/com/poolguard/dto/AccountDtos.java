@@ -28,11 +28,27 @@ public final class AccountDtos {
         boolean enabled,
         java.util.List<String> detectionModels,
         java.util.List<String> upstreamModels,
-        OffsetDateTime modelsSyncedAt
+        OffsetDateTime modelsSyncedAt,
+        String lastOutcome,
+        OffsetDateTime lastValidCheckAt,
+        boolean stale,
+        boolean observeOnly,
+        String pauseReason,
+        int failStreak,
+        String accessType,
+        Integer upstreamStatus,
+        String pauseCause
     ) {}
 
-    public record AccountActionRequest(String action, String model) {
-        public AccountActionRequest(String action) { this(action, null); }
+    public record AccessTypeRequest(
+        @jakarta.validation.constraints.NotNull
+        @jakarta.validation.constraints.Pattern(regexp="|gpt|gemini|claude|newapi|sub2api|deepseek|qwen|other")
+        String accessType
+    ) {}
+
+    public record AccountActionRequest(String action, String model, Boolean applyControl, String reason) {
+        public AccountActionRequest(String action) { this(action,null,null,null); }
+        public AccountActionRequest(String action,String model) { this(action,model,null,null); }
     }
 
     public record DetectionModelsRequest(

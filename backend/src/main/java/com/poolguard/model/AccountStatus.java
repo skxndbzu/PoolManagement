@@ -5,5 +5,8 @@ public enum AccountStatus {
     HEALTHY,
     DEGRADED,
     RECOVERING,
-    DISABLED
+    DISABLED,
+    WATCHING,
+    ERROR,
+    STALE
 }

@@ -15,12 +15,15 @@ abstract class AbstractHttpProjectAdapter implements ProjectAdapter {
     protected final String model;
     private final boolean enabled;
     protected AbstractHttpProjectAdapter(ObjectMapper mapper, String url, String key, boolean enabled, String model) {
-        var factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5000);
+        this(mapper, url, key, enabled, model, Map.of("x-api-key", key));
+    }
+    protected AbstractHttpProjectAdapter(ObjectMapper mapper, String url, String key, boolean enabled, String model, Map<String, String> headers) {
+        var factory = new org.springframework.http.client.JdkClientHttpRequestFactory(java.net.http.HttpClient.newBuilder()
+            .connectTimeout(java.time.Duration.ofSeconds(5)).build());
         // 留出响应处理余量，避免先于 CPR 的 180 秒答题期限中断请求。
-        factory.setReadTimeout(200000);
+        factory.setReadTimeout(java.time.Duration.ofSeconds(200));
         this.client = RestClient.builder().baseUrl(url).requestFactory(factory)
-            .defaultHeader("x-api-key", key).build();
+            .defaultHeaders(h -> headers.forEach(h::set)).build();
         this.mapper = mapper;
         this.enabled = enabled && !key.isBlank();
         this.model = model;
@@ -48,10 +51,9 @@ abstract class AbstractHttpProjectAdapter implements ProjectAdapter {
     protected void requireEnabled() {
         if (!enabled()) throw new AdapterException(projectCode() + " 尚未配置管理 API Key");
     }
-    protected String masked(String value) {
+    protected String accountEmail(String value) {
         if (value == null || value.isBlank()) return "未提供邮箱";
-        int at = value.indexOf('@');
-        return at > 0 ? value.substring(0, 1) + "•••" + value.substring(at) : "账号•••";
+        return value.strip();
     }
     protected String id(JsonNode item) {
         String value = item.path("id").asText("");

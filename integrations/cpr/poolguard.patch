@@ -159,10 +159,10 @@ index ebca86ab..d3926de0 100644
  pub mod system;
 diff --git a/backend/crates/gateway-admin/src/use_case/poolguard.rs b/backend/crates/gateway-admin/src/use_case/poolguard.rs
 new file mode 100644
-index 00000000..5dcd6b50
+index 00000000..f3380d6e
 --- /dev/null
 +++ b/backend/crates/gateway-admin/src/use_case/poolguard.rs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,118 @@
 +//! 隔离的 PoolGuard 用例；复用诊断执行、账号事务、Provider 通知及配置发布。
 +
 +use super::{map_provider_error, map_store_error, publish_committed};
@@ -214,7 +214,7 @@ index 00000000..5dcd6b50
 +        .map_err(|error| map_provider_error(error, "poolguard probe"))?;
 +    let result = tokio::time::timeout(
 +        Duration::from_secs(180),
-+        probe.probe(
++        probe.probe_with_middlewares(
 +            AccountProbeRequest {
 +                account_id: request.account_id,
 +                provider_kind: provider.provider_kind().clone(),
@@ -222,6 +222,7 @@ index 00000000..5dcd6b50
 +                operation,
 +            },
 +            None,
++            "/v1/responses".to_owned(),
 +        ),
 +    )
 +    .await
@@ -353,10 +354,10 @@ index 670b069a..9da9a510 100644
  mod system;
 diff --git a/backend/crates/gateway-admin/tests/use_case/poolguard.rs b/backend/crates/gateway-admin/tests/use_case/poolguard.rs
 new file mode 100644
-index 00000000..2f2f2aa5
+index 00000000..117202ee
 --- /dev/null
 +++ b/backend/crates/gateway-admin/tests/use_case/poolguard.rs
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,190 @@
 +use super::accounts::{
 +    FakeAccountStore, FakeProviderAdmin, account_record, accounts_service_with_probe, events,
 +};
@@ -379,11 +380,21 @@ index 00000000..2f2f2aa5
 +impl AccountProbe for AnswerProbe {
 +    fn probe(
 +        &self,
++        _: AccountProbeRequest,
++        _: Option<Arc<RuntimeSnapshot>>,
++    ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
++        panic!("PoolGuard must explicitly opt into attempt middleware")
++    }
++
++    fn probe_with_middlewares(
++        &self,
 +        request: AccountProbeRequest,
 +        _: Option<Arc<RuntimeSnapshot>>,
++        endpoint: String,
 +    ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
 +        assert_eq!(request.account_id.as_str(), "acct_test");
 +        assert_eq!(request.upstream_model.as_str(), "test-model");
++        assert_eq!(endpoint, "/v1/responses");
 +        let Operation::Generate(operation) = request.operation else {
 +            panic!("expected generation");
 +        };
@@ -490,6 +501,15 @@ index 00000000..2f2f2aa5
 +        _: Option<Arc<RuntimeSnapshot>>,
 +    ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
 +        Box::pin(std::future::pending())
++    }
++
++    fn probe_with_middlewares(
++        &self,
++        request: AccountProbeRequest,
++        snapshot: Option<Arc<RuntimeSnapshot>>,
++        _: String,
++    ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
++        self.probe(request, snapshot)
 +    }
 +}
 +
@@ -809,11 +829,119 @@ index 987c6fca..2204a10e 100644
          "tests/admin/accounts/presenter.rs",
          "tests/admin/auth.rs",
          "tests/admin/client_keys.rs",
+diff --git a/backend/crates/gateway-core/src/engine/coordinator.rs b/backend/crates/gateway-core/src/engine/coordinator.rs
+index 26ef5b65..c497256a 100644
+--- a/backend/crates/gateway-core/src/engine/coordinator.rs
++++ b/backend/crates/gateway-core/src/engine/coordinator.rs
+@@ -228,13 +228,33 @@ where
+         required_account: crate::account::ProviderAccountId,
+         continuation: Option<ContinuationBinding>,
+         cancellation: CancellationToken,
++    ) -> Result<ResponseExecutionSession<S>, EngineError> {
++        self.start_diagnostic_with_extensions(
++            request,
++            operation,
++            plan,
++            required_account,
++            CoordinationExtensions::new(continuation, None),
++            cancellation,
++        )
++        .await
++    }
++
++    pub(super) async fn start_diagnostic_with_extensions(
++        &self,
++        request: NewModelRequest,
++        operation: Operation,
++        plan: RoutingPlan,
++        required_account: crate::account::ProviderAccountId,
++        extensions: CoordinationExtensions,
++        cancellation: CancellationToken,
+     ) -> Result<ResponseExecutionSession<S>, EngineError> {
+         self.start_with_account_selection(
+             request,
+             operation,
+             plan,
+             AccountSelection::Diagnostic(required_account),
+-            CoordinationExtensions::new(continuation, None),
++            extensions,
+             cancellation,
+         )
+         .await
+@@ -986,11 +1006,19 @@ where
+             }
+         };
+         let account_context = match &self.account_selection {
+-            AccountSelection::Diagnostic(account) => AccountAttemptContext::diagnostic(
+-                self.excluded_accounts.clone(),
+-                account.clone(),
+-                self.account_state_owner.clone(),
+-            ),
++            AccountSelection::Diagnostic(account) => {
++                let context = AccountAttemptContext::diagnostic(
++                    self.excluded_accounts.clone(),
++                    account.clone(),
++                    self.account_state_owner.clone(),
++                );
++                // 只有显式接入插件的诊断需要分组事实；普通连接测试保留原上下文。
++                if self.middleware.is_some() {
++                    context.with_account_scope(Arc::clone(self.plan.account_scope()))
++                } else {
++                    context
++                }
++            }
+             AccountSelection::Scheduled(_) => AccountAttemptContext::new(
+                 self.excluded_accounts.clone(),
+                 pinned_account.clone(),
 diff --git a/backend/crates/gateway-core/src/engine/execution.rs b/backend/crates/gateway-core/src/engine/execution.rs
-index 4f36000d..52dea987 100644
+index 4f36000d..356e80bf 100644
 --- a/backend/crates/gateway-core/src/engine/execution.rs
 +++ b/backend/crates/gateway-core/src/engine/execution.rs
-@@ -1949,16 +1949,18 @@ impl DefaultExecutionService {
+@@ -1850,6 +1850,7 @@ impl DefaultExecutionService {
+         &self,
+         request: AccountProbeRequest,
+         frozen: Option<Arc<crate::routing::RuntimeSnapshot>>,
++        middleware_endpoint: Option<String>,
+     ) -> Result<AccountProbeResult, AccountProbeError> {
+         let AccountProbeRequest {
+             account_id,
+@@ -1917,13 +1918,33 @@ impl DefaultExecutionService {
+         let providers = self.providers.clone();
+         let transient: Arc<dyn ExecutionStore> = Arc::new(TransientExecutionStore);
+         let coordinator = AttemptCoordinator::new(GatewayEngine::new(transient, providers));
++        let mut extensions = CoordinationExtensions::new(None, None);
++        if let Some(endpoint) = middleware_endpoint {
++            let middleware = self
++                .middlewares
++                .as_ref()
++                .and_then(|index| index.resolve(snapshot.extensions()?));
++            // 诊断没有业务 Key；绑定范围使用同一快照中目标账号的实际分组。
++            let groups = plan
++                .account_scope()
++                .directory()
++                .account(&account_id)
++                .map(|account| account.group_ids().iter().cloned().collect::<Vec<_>>())
++                .unwrap_or_default();
++            extensions = extensions.with_middleware(
++                middleware,
++                groups.into(),
++                endpoint,
++                ClientTransport::InternalProbe,
++            );
++        }
+         let mut session = match coordinator
+-            .start_diagnostic(
++            .start_diagnostic_with_extensions(
+                 new_request,
+                 operation,
+                 plan,
+                 account_id,
+-                None,
++                extensions,
+                 CancellationToken::new(),
+             )
+             .await
+@@ -1949,16 +1970,18 @@ impl DefaultExecutionService {
                  .observe_probe_failure(&observed, started_at, &error)
                  .await);
          }
@@ -842,8 +970,39 @@ index 4f36000d..52dea987 100644
      }
  
      /// 探测失败先记录脱敏分类事实，再把请求局部的原始上游响应交给认证管理端。
+@@ -2365,7 +2388,16 @@ impl AccountProbe for DefaultExecutionService {
+         request: AccountProbeRequest,
+         snapshot: Option<Arc<crate::routing::RuntimeSnapshot>>,
+     ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
+-        Box::pin(async move { self.probe_inner(request, snapshot).await })
++        Box::pin(async move { self.probe_inner(request, snapshot, None).await })
++    }
++
++    fn probe_with_middlewares(
++        &self,
++        request: AccountProbeRequest,
++        snapshot: Option<Arc<crate::routing::RuntimeSnapshot>>,
++        endpoint: String,
++    ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
++        Box::pin(async move { self.probe_inner(request, snapshot, Some(endpoint)).await })
+     }
+ }
+ 
+diff --git a/backend/crates/gateway-core/src/engine/mod.rs b/backend/crates/gateway-core/src/engine/mod.rs
+index 19668a94..b0002fab 100644
+--- a/backend/crates/gateway-core/src/engine/mod.rs
++++ b/backend/crates/gateway-core/src/engine/mod.rs
+@@ -206,7 +206,7 @@ impl AccountAttemptContext {
+         }
+     }
+ 
+-    /// 附着普通请求认证时冻结的账号范围。
++    /// 附着请求路由时冻结的账号范围；诊断仍使用固定账号语义。
+     #[must_use]
+     pub fn with_account_scope(
+         mut self,
 diff --git a/backend/crates/gateway-core/src/engine/probe.rs b/backend/crates/gateway-core/src/engine/probe.rs
-index a3e0d073..e4eaebf0 100644
+index a3e0d073..8c7dd503 100644
 --- a/backend/crates/gateway-core/src/engine/probe.rs
 +++ b/backend/crates/gateway-core/src/engine/probe.rs
 @@ -21,6 +21,8 @@ pub struct AccountProbeRequest {
@@ -855,8 +1014,29 @@ index a3e0d073..e4eaebf0 100644
  }
  
  /// 仅供当前管理端连接测试展示的原始上游失败响应。
+@@ -168,4 +170,20 @@ pub trait AccountProbe: Send + Sync {
+         request: AccountProbeRequest,
+         snapshot: Option<std::sync::Arc<crate::routing::RuntimeSnapshot>>,
+     ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>>;
++
++    /// 由专用管理入口显式启用逻辑端点的 attempt 中间件；不改变普通探测合同。
++    fn probe_with_middlewares(
++        &self,
++        _request: AccountProbeRequest,
++        _snapshot: Option<std::sync::Arc<crate::routing::RuntimeSnapshot>>,
++        _endpoint: String,
++    ) -> BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
++        Box::pin(async {
++            Err(GatewayError::new(
++                GatewayErrorKind::Unsupported,
++                "middleware-enabled account probe is unavailable",
++            )
++            .into())
++        })
++    }
+ }
 diff --git a/backend/crates/gateway-core/tests/engine/execution.rs b/backend/crates/gateway-core/tests/engine/execution.rs
-index 8f69aea3..a872b050 100644
+index 8f69aea3..126b5dc0 100644
 --- a/backend/crates/gateway-core/tests/engine/execution.rs
 +++ b/backend/crates/gateway-core/tests/engine/execution.rs
 @@ -3214,6 +3214,103 @@ impl Provider for FailingProvider {
@@ -963,6 +1143,277 @@ index 8f69aea3..a872b050 100644
  struct LocalFailingProvider;
  
  #[async_trait]
+@@ -4291,3 +4388,270 @@ fn repeated_connection_failures_never_block_later_requests_for_the_provider() {
+     assert_eq!(store.requests.lock().unwrap().len(), 5);
+     assert!(store.entry_rejections.lock().unwrap().is_empty());
+ }
++
++use gateway_core::engine::middleware::{
++    MiddlewareContext, MiddlewareError, MiddlewareExtensionIndex, MiddlewareMount, MiddlewareNext,
++    MiddlewarePlan, MiddlewareRequest, MiddlewareResponse,
++};
++use gateway_core::event::TextDelta;
++
++#[derive(Debug)]
++struct ProbeMiddleware {
++    fail: bool,
++}
++
++impl MiddlewarePlan for ProbeMiddleware {
++    fn handle(
++        &self,
++        context: MiddlewareContext,
++        request: MiddlewareRequest,
++        next: Box<dyn MiddlewareNext>,
++    ) -> BoxFuture<'static, Result<MiddlewareResponse, MiddlewareError>> {
++        assert_eq!(context.mount(), MiddlewareMount::Attempt);
++        assert_eq!(context.endpoint(), "/v1/responses");
++        assert_eq!(context.transport(), ClientTransport::InternalProbe);
++        assert_eq!(context.client_key_id().as_str(), "admin_connection_test");
++        assert_eq!(context.account_id().unwrap().as_str(), "acct_probe");
++        assert_eq!(
++            context.account_group_ids(),
++            &[AccountGroupId::new("grp_00000000000000000000000000000001").unwrap()]
++        );
++        assert_eq!(context.model(), Some("gpt-probe"));
++        if self.fail {
++            return Box::pin(async { Err(MiddlewareError::Fault) });
++        }
++        let (_, headers, body) = request.into_parts();
++        next.run(MiddlewareRequest::new("probe-adapted", headers, body))
++    }
++}
++
++struct ProbeGeneration(Arc<dyn MiddlewarePlan>);
++impl ExtensionSetLease for ProbeGeneration {
++    fn is_ready(&self) -> bool {
++        Arc::strong_count(&self.0) > 0
++    }
++}
++
++struct ProbeProvider {
++    scope_seen: Arc<Mutex<Vec<bool>>>,
++    terminal_calls: Arc<AtomicUsize>,
++    fail: bool,
++}
++
++#[async_trait]
++impl Provider for ProbeProvider {
++    fn name(&self) -> &'static str {
++        "openai"
++    }
++    fn catalog_generation(&self) -> ProviderCatalogGeneration {
++        ProviderCatalogGeneration::default()
++    }
++    async fn query_model_capabilities(
++        &self,
++    ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
++        Ok(Vec::new())
++    }
++    async fn execute(
++        self: Arc<Self>,
++        request: ProviderRequest,
++        context: AttemptContext,
++    ) -> Result<ProviderStream, ProviderError> {
++        let account = context.required_account().unwrap().clone();
++        assert!(context.is_diagnostic_required_account());
++        assert_eq!(account.as_str(), "acct_probe");
++        self.scope_seen
++            .lock()
++            .unwrap()
++            .push(context.account_scope().is_some());
++        if let Some(scope) = context.account_scope() {
++            assert_eq!(
++                scope.directory().account(&account).unwrap().group_ids(),
++                &BTreeSet::from([
++                    AccountGroupId::new("grp_00000000000000000000000000000001").unwrap()
++                ])
++            );
++        }
++        let provider = request.candidate().provider().clone();
++        let model = request.candidate().upstream_model().unwrap().clone();
++        context
++            .execute_middleware(
++                request.operation().clone(),
++                provider.clone(),
++                Some(model.as_str().to_owned()),
++                account.clone(),
++                Box::new(move |operation, _headers| {
++                    Box::pin(async move {
++                        self.terminal_calls.fetch_add(1, Ordering::SeqCst);
++                        if self.fail {
++                            return Err(ProviderError::new(
++                                ProviderErrorKind::InvalidRequest,
++                                UpstreamSendState::Sent,
++                            ));
++                        }
++                        let metadata = ProviderCallMetadata::new(
++                            provider,
++                            model,
++                            account,
++                            UpstreamTransport::new("http_sse").unwrap(),
++                        );
++                        let response = ResponseMeta::new("resp_probe", "gpt-probe");
++                        Ok(ProviderStream::new(
++                            metadata,
++                            futures::stream::iter([
++                                Ok(GatewayEvent::Started(response.clone()).into()),
++                                Ok(GatewayEvent::ContentAdded(
++                                    gateway_core::event::ContentItem::new(
++                                        0,
++                                        gateway_core::event::ContentKind::Text,
++                                    ),
++                                )
++                                .into()),
++                                Ok(GatewayEvent::TextDelta(TextDelta {
++                                    content_index: 0,
++                                    text: operation.protocol().to_owned(),
++                                })
++                                .into()),
++                                Ok(GatewayEvent::Completed(response).into()),
++                            ]),
++                            (),
++                        ))
++                    })
++                }),
++            )
++            .await
++    }
++}
++
++fn snapshot(generation: Option<ExtensionSetReference>) -> RuntimeSnapshot {
++    probe_snapshot()
++        .with_extensions(generation)
++        .with_account_directory(Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([(
++            ProviderAccountId::new("acct_probe").unwrap(),
++            RuntimeAccount::new(
++                ProviderKind::new("openai").unwrap(),
++                BTreeSet::from([
++                    AccountGroupId::new("grp_00000000000000000000000000000001").unwrap()
++                ]),
++            )
++            .with_model_access(
++                AccountModelAccess::new(
++                    AccountModelAccessMode::Denylist,
++                    vec!["gpt-probe".to_owned()],
++                )
++                .unwrap(),
++            ),
++        )]))))
++}
++
++fn probe_request() -> AccountProbeRequest {
++    AccountProbeRequest {
++        account_id: ProviderAccountId::new("acct_probe").unwrap(),
++        provider_kind: ProviderKind::new("openai").unwrap(),
++        upstream_model: UpstreamModelId::new("gpt-probe").unwrap(),
++        operation: probe_operation(),
++    }
++}
++
++#[test]
++fn diagnostic_middleware_uses_published_generation_and_preserves_native_probe() {
++    block_on(async {
++        let index = MiddlewareExtensionIndex::default();
++        let id = ExtensionSetId::new("probe-generation".to_owned()).unwrap();
++        let plan = index
++            .register(id.clone(), Arc::new(ProbeMiddleware { fail: false }))
++            .unwrap();
++        let reference = ExtensionSetReference::new(id, Arc::new(ProbeGeneration(plan)));
++        let frozen = Arc::new(snapshot(Some(reference.clone())));
++        let snapshots = RuntimeSnapshotHandle::new(snapshot(Some(reference)));
++        let store = Arc::new(TrackingExecutionStore::default());
++        let calls = Arc::new(AtomicUsize::new(0));
++        let scope_seen = Arc::new(Mutex::new(Vec::new()));
++        let service = DefaultExecutionService::new(
++            snapshots.clone(),
++            store.clone(),
++            ProviderRegistry::new([Arc::new(ProbeProvider {
++                scope_seen: scope_seen.clone(),
++                terminal_calls: calls.clone(),
++                fail: false,
++            }) as Arc<dyn Provider>])
++            .unwrap(),
++            Arc::new(UnusedAdmissions),
++            Arc::new(UnusedContinuation),
++            Arc::new(RecordingClientApiKeyUsage::default()),
++        )
++        .with_middlewares(index);
++        assert_eq!(
++            service
++                .probe_with_middlewares(probe_request(), None, "/v1/responses".to_owned())
++                .await
++                .unwrap()
++                .text,
++            ["probe-adapted"]
++        );
++        assert_eq!(
++            service.probe(probe_request(), None).await.unwrap().text,
++            ["openai"]
++        );
++        snapshots.publish(snapshot(None));
++        assert_eq!(
++            service
++                .probe_with_middlewares(probe_request(), None, "/v1/responses".to_owned())
++                .await
++                .unwrap()
++                .text,
++            ["openai"]
++        );
++        assert_eq!(
++            service
++                .probe_with_middlewares(probe_request(), Some(frozen), "/v1/responses".to_owned())
++                .await
++                .unwrap()
++                .text,
++            ["probe-adapted"]
++        );
++        assert_eq!(calls.load(Ordering::SeqCst), 4);
++        assert_eq!(*scope_seen.lock().unwrap(), [true, false, false, true]);
++        assert!(!store.touched.load(Ordering::SeqCst));
++    });
++}
++
++#[test]
++fn diagnostic_middleware_and_upstream_failures_do_not_fall_back_to_native() {
++    block_on(async {
++        for middleware_fails in [true, false] {
++            let index = MiddlewareExtensionIndex::default();
++            let id = ExtensionSetId::new("failed-probe-generation".to_owned()).unwrap();
++            let plan = index
++                .register(
++                    id.clone(),
++                    Arc::new(ProbeMiddleware {
++                        fail: middleware_fails,
++                    }),
++                )
++                .unwrap();
++            let reference = ExtensionSetReference::new(id, Arc::new(ProbeGeneration(plan)));
++            let calls = Arc::new(AtomicUsize::new(0));
++            let service = DefaultExecutionService::new(
++                RuntimeSnapshotHandle::new(snapshot(Some(reference))),
++                Arc::new(TrackingExecutionStore::default()),
++                ProviderRegistry::new([Arc::new(ProbeProvider {
++                    scope_seen: Arc::default(),
++                    terminal_calls: calls.clone(),
++                    fail: true,
++                }) as Arc<dyn Provider>])
++                .unwrap(),
++                Arc::new(UnusedAdmissions),
++                Arc::new(UnusedContinuation),
++                Arc::new(RecordingClientApiKeyUsage::default()),
++            )
++            .with_middlewares(index);
++            assert!(
++                service
++                    .probe_with_middlewares(probe_request(), None, "/v1/responses".to_owned())
++                    .await
++                    .is_err()
++            );
++            assert_eq!(calls.load(Ordering::SeqCst), usize::from(!middleware_fails));
++        }
++    });
++}
 diff --git a/backend/crates/gateway-store/src/postgres/provider_accounts/admin_adapter.rs b/backend/crates/gateway-store/src/postgres/provider_accounts/admin_adapter.rs
 index e0fa013f..ce468bed 100644
 --- a/backend/crates/gateway-store/src/postgres/provider_accounts/admin_adapter.rs
@@ -1405,6 +1856,169 @@ index 00000000..ddd790c6
 +    );
 +    db.close().await;
 +}
+diff --git a/backend/crates/providers/openai/tests/provider/contract/mod.rs b/backend/crates/providers/openai/tests/provider/contract/mod.rs
+index 4cbd0dc6..f17cf219 100644
+--- a/backend/crates/providers/openai/tests/provider/contract/mod.rs
++++ b/backend/crates/providers/openai/tests/provider/contract/mod.rs
+@@ -1435,65 +1435,104 @@ async fn basispoints_groups_match_selected_account_and_unmatched_requests_stay_n
+     use gateway_core::account::scope::AccountGroupId;
+     let selected_group = "grp_00000000000000000000000000000001";
+     let other_group = "grp_00000000000000000000000000000002";
+-    for (configured, matches) in [
+-        (vec![selected_group.to_owned()], true),
+-        (vec![other_group.to_owned()], false),
+-        (vec![], false),
+-    ] {
+-        let store = Arc::new(MemoryAccountStore::default());
+-        create_account(&store, "acct_provider_contract").await;
+-        let server = MockServer::start().await;
+-        Mock::given(method("POST"))
+-            .and(path("/codex/responses"))
+-            .respond_with(
+-                ResponseTemplate::new(200)
+-                    .insert_header("content-type", "text/event-stream")
+-                    .set_body_string(CAPTURE_COMPLETED_SSE),
+-            )
+-            .expect(if matches { 0 } else { 1 })
+-            .mount(&server)
+-            .await;
+-        let scope = Arc::new(FrozenAccountScope::new(
+-            Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([(
+-                ProviderAccountId::new("acct_provider_contract").unwrap(),
+-                RuntimeAccount::new(
+-                    ProviderKind::new("openai").unwrap(),
+-                    BTreeSet::from([AccountGroupId::new(selected_group).unwrap()]),
+-                ),
+-            )]))),
+-            ClientRoutingScope::all_accounts(),
+-        ));
+-        // 此功能只看选中账号成员关系；Key 的上下文没有配置组也不影响命中。
+-        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
++    for diagnostic in [false, true] {
++        for (configured, matches) in [
++            (vec![selected_group.to_owned()], true),
++            (vec![other_group.to_owned()], false),
++            (vec![], false),
++        ] {
++            let store = Arc::new(MemoryAccountStore::default());
++            create_account(&store, "acct_provider_contract").await;
++            if diagnostic {
++                store
++                    .set_enabled(
++                        &ProviderAccountId::new("acct_provider_contract").unwrap(),
++                        false,
++                    )
++                    .await
++                    .unwrap();
++            }
++            let server = MockServer::start().await;
++            Mock::given(method("POST"))
++                .and(path("/codex/responses"))
++                .respond_with(
++                    ResponseTemplate::new(200)
++                        .insert_header("content-type", "text/event-stream")
++                        .set_body_string(CAPTURE_COMPLETED_SSE),
++                )
++                .expect(if matches { 0 } else { 1 })
++                .mount(&server)
++                .await;
++            let scope = Arc::new(FrozenAccountScope::new(
++                Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([(
++                    ProviderAccountId::new("acct_provider_contract").unwrap(),
++                    RuntimeAccount::new(
++                        ProviderKind::new("openai").unwrap(),
++                        BTreeSet::from([AccountGroupId::new(selected_group).unwrap()]),
++                    ),
++                )]))),
++                ClientRoutingScope::all_accounts(),
++            ));
++            // 此功能只看选中账号成员关系；Key 的上下文没有配置组也不影响命中。
++            let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+             ProtocolPayload::json_object("openai", json!({"model":"gpt-5.6-sol","input":"hello","text":{"format":{"type":"json_object"}}}).as_object().unwrap().clone()).unwrap()
+                 .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))]))
+         ));
+-        let result = provider_with_base_url(&store, server.uri())
+-            .execute(
+-                planned_request("openai", operation),
+-                context_with_middleware_scope(
+-                    "req_grouped_basispoints",
+-                    Arc::new(GroupedBasisPointsMiddleware(configured)),
+-                    false,
+-                    scope,
+-                ),
+-            )
+-            .await;
+-        if matches {
+-            let error = match result {
+-                Err(error) => error,
+-                Ok(_) => panic!("Basis Points must reject structured output before send"),
++            let middleware: Arc<dyn MiddlewarePlan> =
++                Arc::new(GroupedBasisPointsMiddleware(configured));
++            let context = if diagnostic {
++                AttemptContext::new(
++                    RequestAttemptContext::new(
++                        ModelRequestId::new("req_grouped_probe").unwrap(),
++                        ClientApiKeyId::new("admin_connection_test").unwrap(),
++                    )
++                    .with_middleware(
++                        Some(FrozenMiddlewarePlan::new(
++                            middleware,
++                            ExtensionSetReference::new(
++                                ExtensionSetId::new("probe-bps".to_owned()).unwrap(),
++                                Arc::new(TestExtensionLease),
++                            ),
++                        )),
++                        Arc::from([]),
++                        "/v1/responses".to_owned(),
++                        ClientTransport::InternalProbe,
++                    )
++                    .with_request_location(Some(global_request_location())),
++                    NonZeroU32::MIN,
++                    SystemTime::now() + Duration::from_secs(30),
++                    account_policy(),
++                    AccountAttemptContext::diagnostic(
++                        BTreeSet::new(),
++                        ProviderAccountId::new("acct_provider_contract").unwrap(),
++                        None,
++                    )
++                    .with_account_scope(scope),
++                    None,
++                    CancellationToken::new(),
++                )
++            } else {
++                context_with_middleware_scope("req_grouped_basispoints", middleware, false, scope)
+             };
+-            assert_eq!(error.kind(), ProviderErrorKind::InvalidRequest);
+-            assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+-        } else {
+-            let mut stream = result.unwrap();
+-            while let Some(event) = stream.next().await {
+-                event.unwrap();
++            let result = provider_with_base_url(&store, server.uri())
++                .execute(planned_request("openai", operation), context)
++                .await;
++            if matches {
++                let error = match result {
++                    Err(error) => error,
++                    Ok(_) => panic!("Basis Points must reject structured output before send"),
++                };
++                assert_eq!(error.kind(), ProviderErrorKind::InvalidRequest);
++                assert_eq!(error.send_state(), UpstreamSendState::NotSent);
++            } else {
++                let mut stream = result.unwrap();
++                while let Some(event) = stream.next().await {
++                    event.unwrap();
++                }
++                let requests = server.received_requests().await.unwrap();
++                let body = captured_request_body(&requests[0]);
++                assert!(body.get("_cpr_basispoints_group_ids").is_none());
+             }
+-            let requests = server.received_requests().await.unwrap();
+-            let body = captured_request_body(&requests[0]);
+-            assert!(body.get("_cpr_basispoints_group_ids").is_none());
+         }
+     }
+ }
 diff --git a/docs/api.md b/docs/api.md
 index 5e20902c..278c3115 100644
 --- a/docs/api.md
@@ -1419,10 +2033,10 @@ index 5e20902c..278c3115 100644
  
 diff --git a/docs/poolguard.md b/docs/poolguard.md
 new file mode 100644
-index 00000000..32610d1b
+index 00000000..421e30f4
 --- /dev/null
 +++ b/docs/poolguard.md
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,47 @@
 +# PoolGuard 接入
 +
 +此本地扩展为 PoolGuard 提供指定账号的自定义答题和可重试隔离，不需要插件。题库、评分、检测周期和连续通过／失败次数由 PoolGuard 管理。所有入口使用 CPR 原有管理员认证，账号凭据不返回给 PoolGuard。
@@ -1437,7 +2051,11 @@ index 00000000..32610d1b
 +
 +题目限 16384 字节，模型名限 256 字节；不接受标准答案等额外字段。复用 Provider 的诊断请求构建和 Core 的固定账号执行链，停用账号也可测试，不临时启用、不切换其他账号，保留账号并发与请求间隔限制。模型使用现有诊断默认参数。
 +
-+成功返回标准管理 envelope，`data` 包含 `accountId`、`model`、`text`、`completed: true` 和字符串 `controlVersion`。控制版本在答题前读取。只有 Core 探测返回规范化结束原因 `Stop` 且文本非空时才返回成功；`response.incomplete` 对应的长度截断、内容过滤及其他异常结束原因，以及工具调用、缺失结束原因，均返回 HTTP 502，即使文本看起来是正确答案也不判分。答题超时（180 秒）、上游错误、空回答或回答超过 64 KiB 同样返回错误，不能作为答错。调用方读取超时应大于探测执行期限；PoolGuard 使用 200 秒。回答模型字段表示请求目标，不证明上游实际模型身份。原有 `GET /api/admin/accounts/connection-test` 保持固定题目。
++此答题入口使用本次快照中已发布的 attempt 中间件，逻辑端点为 `/v1/responses`；普通连接测试不启用此能力。CPR 根据插件是否启用以及模型、目标账号实际分组和绑定范围决定通道：匹配 BPS 时走 BPS，否则走原生通道。停用账号复检仍使用相同规则；配置更新影响后续检测，在途检测保留原快照
++
++检测不携带业务 Client Key，限定特定 Key 的绑定不会命中；要让检测使用 BPS，绑定的 Key 范围应留空，并通过模型和账号组限定范围。此入口只执行 attempt 中间件。插件故障遵循实例的失败策略；已经进入 BPS 上游调用后的错误不会回退原生通道
++
++成功返回标准管理 envelope，`data` 包含 `accountId`、`model`、`text`、`completed: true` 和字符串 `controlVersion`。控制版本在答题前读取。只有 Core 探测返回规范化结束原因 `Stop` 且文本非空时才返回成功；长度截断、内容过滤、工具调用和缺失结束原因均返回 HTTP 502，即使文本看起来是正确答案也不判分。答题超时（180 秒）、上游错误、空回答或回答超过 64 KiB 同样返回错误，不能作为答错。调用方读取超时应大于探测执行期限；PoolGuard 使用 200 秒。回答模型字段表示请求目标，不证明上游实际模型身份。原有 `GET /api/admin/accounts/connection-test` 保持固定题目。
 +
 +## 隔离与恢复
 +
@@ -1461,7 +2079,7 @@ index 00000000..32610d1b
 +
 +## 跟随官方更新
 +
-+扩展业务代码集中在 Admin model／use case、API accounts、Store provider_accounts 的 `poolguard.rs` 中；现有控制面文件主要增加模块声明和端口转发。Core 的 `AccountProbeResult` 额外保留规范化结束原因，探测执行链将 `Completed` 事件的原因传给调用方；正常完成的判定由 PoolGuard 用例执行。不修改 Provider、前端、依赖或 CPR 数据库迁移。
++扩展业务代码集中在 Admin model／use case、API accounts、Store provider_accounts 的 `poolguard.rs` 中。Core 的诊断端口允许此入口使用 attempt 中间件，并传递同一快照的账号分组；探测结果保留 `Completed` 事件的规范化结束原因，由 PoolGuard 用例判断是否正常完成。不修改 Provider 协议实现、前端、依赖或 CPR 数据库迁移。
 +
 +保留本地扩展后正常合并官方代码，重点检查 `AccountsService`、`AccountStore`、账号诊断合同和启停审计是否变化。PoolGuard 仓库的 `integrations/cpr/poolguard.patch` 保存可重放补丁，`Apply-CprPoolGuard.ps1` 可检查并应用；上下文不匹配时停止，不能强行覆盖官方代码。切回没有扩展的官方二进制会失去检测入口，PoolGuard 将记录 HTTP 404 并停止本轮自动启停。
 +

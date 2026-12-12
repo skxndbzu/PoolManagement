@@ -30,7 +30,11 @@ public class Sub2ApiAdapter extends AbstractHttpProjectAdapter {
             for (var item : items) {
                 String id = id(item);
                 if (!seen.add(id)) throw new AdapterException("sub2api 分页重复，请重试同步");
-                accounts.add(new ExternalAccount(id, masked(item.path("name").asText()), model,
+                String email=item.path("email").asText("");
+                if(email.isBlank()) email=item.path("credentials").path("email").asText("");
+                if(email.isBlank()) email=item.path("extra").path("email").asText("");
+                if(email.isBlank()) email=item.path("name").asText("");
+                accounts.add(new ExternalAccount(id, accountEmail(email), model,
                     item.path("schedulable").asBoolean(false) && "active".equals(item.path("status").asText())));
             }
             if (accounts.size() >= data.path("total").asInt()) return accounts;

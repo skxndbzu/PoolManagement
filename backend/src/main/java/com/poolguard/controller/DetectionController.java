@@ -23,10 +23,18 @@ public class DetectionController {
     }
 
     @PostMapping
-    public RunDtos.RunResponse start() { return detectionService.startNow("MANUAL"); }
+    public RunDtos.RunResponse start(@RequestParam(defaultValue="false") boolean diagnostic) { return diagnostic?detectionService.startDiagnostic():detectionService.startNow("MANUAL"); }
+
+    @PostMapping("/{id}/stop")
+    public RunDtos.RunResponse stop(@org.springframework.web.bind.annotation.PathVariable java.util.UUID id) { return detectionService.stop(id); }
 
     @GetMapping("/{id}/results")
     public Object results(@org.springframework.web.bind.annotation.PathVariable java.util.UUID id) { return detectionService.results(id); }
+    @GetMapping("/{id}/results-page")
+    public Object resultPage(@org.springframework.web.bind.annotation.PathVariable java.util.UUID id,
+            @RequestParam(defaultValue="1") int page,@RequestParam(defaultValue="") String outcome,@RequestParam(defaultValue="") String search) {
+        return detectionService.resultPage(id,page,outcome,search);
+    }
 
     @GetMapping("/latest")
     public RunDtos.RunResponse latest() { return detectionService.latest(); }

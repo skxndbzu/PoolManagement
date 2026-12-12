@@ -31,7 +31,7 @@ class DetectionLifecycleTest {
     @MockitoSpyBean(name="demoCodexProxy") ProjectAdapter codex;
 
     @Test void fullLifecycleAndFailuresDoNotEnableManualAccounts() {
-        settings.update(new SettingsDtos.SettingsRequest(5,"minutes",2));
+        settings.update(new SettingsDtos.SettingsRequest(5,"minutes",2,null));
         service.sync();
         assertThat(accounts.count()).isEqualTo(8);
         var manual=find("demo-manual");
@@ -52,7 +52,7 @@ class DetectionLifecycleTest {
 
         int before=find("demo-good").getCheckCount();
         var one=detection.startOne(find("demo-good").getId()); waitRun(one.id());
-        assertThat(find("demo-good").getCheckCount()).isEqualTo(before+1);
+        assertThat(find("demo-good").getCheckCount()).isEqualTo(before);
         assertThat(runs.findById(one.id()).orElseThrow().getTotalAccounts()).isEqualTo(1);
 
         doThrow(new AdapterException("HTTP 429")).when(sub).ask(eq("demo-good"),anyString(),anyString());
@@ -68,12 +68,15 @@ class DetectionLifecycleTest {
         assertThat(find("demo-manual").getMonitoring()).isFalse();
 
         service.action(find("demo-good").getId(),new AccountDtos.AccountActionRequest("disable"));
-        assertThatThrownBy(()->detection.startOne(find("demo-good").getId())).hasMessageContaining("手工停用");
+        waitRun(detection.startOne(find("demo-good").getId()).id()); // 停用状态允许仅诊断，不恢复流量。
         run();
         assertThat(find("demo-good").getStatus()).isEqualTo(AccountStatus.DISABLED);
 
-        try(var lease=lock.acquire()) {
+        try(var lease=lock.acquireBatch()) {
             assertThatThrownBy(()->detection.startNow("MANUAL")).hasMessageContaining("正在执行");
+
+        }
+        try(var lease=lock.acquireAccount(manual.getId())) {
             assertThatThrownBy(()->service.action(manual.getId(),new AccountDtos.AccountActionRequest("restore"))).hasMessageContaining("正在执行");
         }
         var policy=policies.findAll().get(0);

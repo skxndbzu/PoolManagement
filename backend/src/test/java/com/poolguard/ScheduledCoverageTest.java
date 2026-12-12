@@ -56,7 +56,8 @@ class ScheduledCoverageTest {
                 throw new AdapterException("HTTP 502 timeout");
             return new ProjectAdapter.Answer(model.equals("model-b") && question.equals(second.getTitle()) ? "wrong" : "408",1,"1");
         }).when(adapter).ask(anyString(),anyString(),anyString());
-        var scheduler = new SchedulerService(settings,detection);
+        settingRows.save(new AppSetting("scheduler_enabled","true",OffsetDateTime.now()));
+        var scheduler = new SchedulerService(settings,detection,mock(AccountSyncService.class),lock);
         due(); scheduler.dispatchDueRun();
         UUID id = detection.latest().id();
         try {
@@ -94,13 +95,13 @@ class ScheduledCoverageTest {
         verify(adapter).restoreIsolation(eq("demo-recover"),anyString());
         assertThat(account("demo-recover").getRemoteEnabled()).isTrue();
 
-        // 控制版本改变时停止该账号，进度保留未完成数量，而其他账号继续。
+        // 控制版本改变时取消该账号剩余请求；并发中已完成的题数不固定，其他账号继续。
         doAnswer(call -> new ProjectAdapter.Answer("408",1,call.getArgument(2).equals(first.getTitle()) ? "3" : "4"))
             .when(adapter).ask(eq("demo-good"),anyString(),anyString());
         due(); scheduler.dispatchDueRun();
         var conflict=finished(detection.latest().id());
         assertThat(conflict.getPlannedChecks()).isEqualTo(8);
-        assertThat(conflict.getCompletedChecks()).isEqualTo(6);
+        assertThat(conflict.getCompletedChecks()).isBetween(6L,8L);
         assertThat(account("demo-good").getMonitoring()).isFalse();
         assertThat(conflict.getErrorAccounts()).isEqualTo(1);
     }
@@ -114,7 +115,7 @@ class ScheduledCoverageTest {
     private DetectionRun finished(UUID id) {
         await().atMost(Duration.ofSeconds(10)).until(() -> runs.findById(id).orElseThrow().getStatus()!=RunStatus.RUNNING);
         await().atMost(Duration.ofSeconds(10)).ignoreException(org.springframework.web.server.ResponseStatusException.class)
-            .until(() -> { try(var lease=lock.acquire()) { lease.assertHeld(); return true; } });
+            .until(() -> { try(var lease=lock.acquireBatch()) { lease.assertHeld(); return true; } });
         return runs.findById(id).orElseThrow();
     }
 }

@@ -35,7 +35,7 @@ public class SecurityConfig {
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
                 .dispatcherTypeMatchers(jakarta.servlet.DispatcherType.ERROR).permitAll()
-                .requestMatchers("/", "/index.html", "/app.js", "/styles.css", "/api/system", "/api/auth/login", "/actuator/health", "/actuator/health/**").permitAll()
+                .requestMatchers("/", "/index.html", "/app.js", "/alerts.js", "/finance.js", "/integration-standard.js", "/styles.css", "/api/system", "/api/auth/login", "/actuator/health", "/actuator/health/**").permitAll()
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                 .anyRequest().authenticated())
             .addFilterBefore(new BearerTokenFilter(tokenService), UsernamePasswordAuthenticationFilter.class);

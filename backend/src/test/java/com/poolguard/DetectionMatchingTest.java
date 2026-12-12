@@ -68,7 +68,7 @@ class DetectionMatchingTest {
         var run = detection.startNow("MANUAL");
         await().atMost(Duration.ofSeconds(10)).until(() -> runs.findById(run.id()).orElseThrow().getStatus() != RunStatus.RUNNING);
         await().atMost(Duration.ofSeconds(10)).ignoreException(org.springframework.web.server.ResponseStatusException.class)
-            .until(() -> { try (var lease = lock.acquire()) { lease.assertHeld(); return true; } });
+            .until(() -> { try (var lease = lock.acquireBatch()) { lease.assertHeld(); return true; } });
         return results.findByRunIdOrderByCreatedAtAsc(run.id()).get(0);
     }
 }

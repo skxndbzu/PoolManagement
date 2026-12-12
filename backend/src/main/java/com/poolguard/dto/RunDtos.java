@@ -21,7 +21,9 @@ public final class RunDtos {
         OffsetDateTime finishedAt,
         long durationMs,
         Long plannedChecks,
-        Long completedChecks
+        Long completedChecks,
+        boolean stopRequested,
+        boolean diagnostic
     ) {}
 
     public record RunPage(java.util.List<RunResponse> items, long total, int page, int pageSize, int totalPages) {}

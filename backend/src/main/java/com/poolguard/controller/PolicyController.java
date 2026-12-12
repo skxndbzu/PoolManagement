@@ -26,10 +26,13 @@ public class PolicyController {
 
     @GetMapping
     public List<PolicyDtos.PolicyResponse> list() { return policyService.list(); }
+    @GetMapping("/catalog")
+    public Object catalog() { return policyService.catalog(); }
 
     @PutMapping
-    public List<PolicyDtos.PolicyResponse> replace(@Valid @RequestBody List<PolicyDtos.PolicySave> items) {
-        return policyService.replace(items);
+    public List<PolicyDtos.PolicyResponse> replace(@Valid @RequestBody List<PolicyDtos.PolicySave> items,
+            @org.springframework.web.bind.annotation.RequestParam(required=false) String revision) {
+        return policyService.replace(items,revision);
     }
 
     @PostMapping

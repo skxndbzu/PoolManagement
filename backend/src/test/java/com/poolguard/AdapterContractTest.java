@@ -10,6 +10,28 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 
 class AdapterContractTest {
+    @Test void sub2apiPreservesFullEmailAndFallsBackToAccountName() throws Exception {
+        var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        server.createContext("/api/v1/admin/accounts",exchange -> {
+            String data="""
+                {"code":0,"data":{"total":5,"items":[
+                  {"id":1,"name":"alias","email":"alice.long+pool@example.test"},
+                  {"id":2,"name":"bob.long@example.test"},
+                  {"id":3,"name":"team-account"},
+                  {"id":4,"name":"alias","credentials":{"email":"carol@example.test"}},
+                  {"id":5,"name":"alias","extra":{"email":"david@example.test"}}
+                ]}}
+                """;
+            byte[] bytes=data.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(200,bytes.length);
+            exchange.getResponseBody().write(bytes);exchange.close();
+        });server.start();
+        try {
+            var adapter=new Sub2ApiAdapter(new ObjectMapper(),"http://127.0.0.1:"+server.getAddress().getPort(),"test-key",true,"test-model");
+            assertThat(adapter.listAccounts()).extracting(ProjectAdapter.ExternalAccount::email).containsExactly(
+                "alice.long+pool@example.test","bob.long@example.test","team-account","carol@example.test","david@example.test");
+        } finally {server.stop(0);}
+    }
     @Test void refreshModelsUsesAccountScopedAdminEndpoint() throws Exception {
         var mapper = new ObjectMapper();
         var response = new java.util.concurrent.atomic.AtomicReference<String>("{\"models\":[{\"id\":\"model-a\",\"label\":\"Display name\"},{\"id\":\"model-b\"},{\"id\":\"model-a\"}]}");
@@ -58,7 +80,7 @@ class AdapterContractTest {
         try {
             var adapter=new CodexProxyAdapter(new ObjectMapper(),"http://127.0.0.1:"+server.getAddress().getPort(),"test-key",true,"test-model");
             var items=adapter.listAccounts();
-            assertThat(items).hasSize(1);assertThat(items.get(0).email()).isEqualTo("a•••@example.test");
+            assertThat(items).hasSize(1);assertThat(items.get(0).email()).isEqualTo("alice@example.test");
             assertThat(items.get(0).model()).isEqualTo("test-model");
             adapter.setSchedulable("acct_1",false);
             assertThat(new ObjectMapper().readTree(bodies.get(0)).size()).isEqualTo(2);

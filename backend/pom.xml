@@ -18,10 +18,12 @@
 
     <properties>
         <java.version>17</java.version>
+        <poolguard.config.directory>src/main/resources</poolguard.config.directory>
         <testcontainers.version>1.20.3</testcontainers.version>
     </properties>
 
     <dependencies>
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-mail</artifactId></dependency>
         <dependency><groupId>com.h2database</groupId><artifactId>h2</artifactId><scope>runtime</scope></dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -79,8 +81,10 @@
 
     <build>
         <resources>
-            <resource><directory>src/main/resources</directory></resource>
-            <resource><directory>..</directory><targetPath>static</targetPath><includes><include>index.html</include><include>app.js</include><include>styles.css</include></includes></resource>
+            <resource><directory>src/main/resources</directory><excludes><exclude>application.yml</exclude></excludes></resource>
+            <resource><directory>${poolguard.config.directory}</directory><includes><include>application.yml</include></includes></resource>
+            <resource><directory>..</directory><targetPath>static</targetPath><includes><include>index.html</include><include>app.js</include><include>alerts.js</include><include>finance.js</include><include>integration-standard.js</include><include>styles.css</include></includes></resource>
+            <resource><directory>../docs</directory><targetPath>docs</targetPath><includes><include>project-control-protocol.md</include></includes></resource>
         </resources>
         <plugins>
             <plugin>
@@ -96,4 +100,10 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>release</id>
+            <properties><poolguard.config.directory>src/release/resources</poolguard.config.directory></properties>
+        </profile>
+    </profiles>
 </project>

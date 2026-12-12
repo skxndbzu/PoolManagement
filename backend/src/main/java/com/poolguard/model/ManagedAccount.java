@@ -35,6 +35,7 @@ public class ManagedAccount {
     private String externalAccountId;
 
     @Column(name = "email_masked", nullable = false)
+    // Legacy column/property name retained for database compatibility; stores the full email.
     private String emailMasked;
 
     @Column(name = "project_code", nullable = false)
@@ -42,6 +43,9 @@ public class ManagedAccount {
 
     @Column(nullable = false)
     private String model;
+
+    @Column(name = "access_type", length = 32)
+    private String accessType;
 
     @Column(name = "detection_models", columnDefinition = "TEXT")
     private String detectionModels;
@@ -66,6 +70,9 @@ public class ManagedAccount {
     private Boolean remoteEnabled = true;
 
     public java.util.List<String> modelsToDetect() {
+        // New API models are selected per channel; never inherit a project-wide fallback.
+        if ("new-api".equals(projectCode) && (detectionModels == null || detectionModels.isBlank()))
+            return java.util.List.of();
         return detectionModels == null || detectionModels.isBlank()
             ? java.util.List.of(model) : java.util.List.of(detectionModels.split("\n"));
     }
@@ -123,6 +130,16 @@ public class ManagedAccount {
 
     @Column(name = "evaluation_fingerprint", length = 64)
     private String evaluationFingerprint;
+
+    @Column(nullable=false) @Builder.Default private long controlEpoch = 0;
+    @Column(nullable=false) @Builder.Default private boolean observeOnly = false;
+    private String pauseReason;
+    @Column(length = 32) private String pauseCause;
+    private Integer upstreamStatus;
+    private String lastOutcome;
+    private OffsetDateTime lastValidCheckAt;
+    private OffsetDateTime lastQualityAt;
+    @Column(nullable=false) @Builder.Default private int consecutiveErrors = 0;
 
     @PrePersist
     void beforeInsert() {

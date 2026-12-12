@@ -15,8 +15,11 @@ public class AccountService {
     private final ProjectAdapterRegistry adapters;
     private final OperationLock lock;
     private final AccountSyncService sync;
-    public AccountService(ManagedAccountRepository repository, ProjectAdapterRegistry adapters, OperationLock lock, AccountSyncService sync) {
-        this.repository=repository;this.adapters=adapters;this.lock=lock;this.sync=sync;
+    private final SettingsService settings;
+    private final AuditService audit;
+    @org.springframework.beans.factory.annotation.Autowired private com.poolguard.repository.CheckPolicyRepository planPolicies;
+    public AccountService(ManagedAccountRepository repository, ProjectAdapterRegistry adapters, OperationLock lock, AccountSyncService sync,SettingsService settings,AuditService audit) {
+        this.repository=repository;this.adapters=adapters;this.lock=lock;this.sync=sync;this.settings=settings;this.audit=audit;
     }
     public List<AccountDtos.AccountResponse> search(String project, String search) {
         return repository.search(blank(project),blank(search)).stream().filter(ManagedAccount::getSourcePresent).map(this::toResponse).toList();
@@ -26,12 +29,63 @@ public class AccountService {
         return new AccountDtos.AccountSummary(all.size(),count(all,AccountStatus.HEALTHY),count(all,AccountStatus.RECOVERING),
             count(all,AccountStatus.DEGRADED),all.stream().filter(a -> !a.getRemoteEnabled()).count());
     }
-    private long count(List<ManagedAccount> accounts, AccountStatus status) { return accounts.stream().filter(a->a.getStatus()==status).count(); }
+    private long count(List<ManagedAccount> accounts, AccountStatus status) { return accounts.stream().filter(a->displayStatus(a)==status).count(); }
+    public Object page(int page,int size,String project,String search,String status,String sort) {
+        if(page<1 || page>100000 || size<1 || size>100 || search.length()>200) throw new IllegalArgumentException("分页或搜索条件无效");
+        org.springframework.data.jpa.domain.Specification<ManagedAccount> filter=(root,query,cb) -> {
+            var ps=new ArrayList<jakarta.persistence.criteria.Predicate>();ps.add(cb.isTrue(root.get("sourcePresent")));
+            if(project!=null && !project.isBlank() && !project.equals("all")) ps.add(cb.equal(root.get("projectCode"),project));
+            if(!search.isBlank()) {
+                String pattern="%"+search.toLowerCase(Locale.ROOT).replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%";
+                var parts=new ArrayList<jakarta.persistence.criteria.Predicate>();
+                for(String field:List.of("emailMasked","externalAccountId","projectCode","model","detectionModels","accessType")) parts.add(cb.like(cb.lower(root.get(field)),pattern,'\\'));
+                try {parts.add(cb.equal(root.get("id"),UUID.fromString(search)));} catch(IllegalArgumentException ignored) {}
+                ps.add(cb.or(parts.toArray(jakarta.persistence.criteria.Predicate[]::new)));
+            }
+            var fresh=cb.greaterThanOrEqualTo(root.<java.time.OffsetDateTime>get("lastValidCheckAt"),java.time.OffsetDateTime.now().minusSeconds(Math.max(600,settings.intervalSeconds()*2)));
+            switch(status) {
+                case "attention" -> ps.add(cb.or(cb.isNotNull(root.get("lastFailureReason")),cb.isTrue(root.get("disabledByGuard")),cb.isNull(root.get("lastValidCheckAt")),cb.not(fresh)));
+                case "enabled" -> ps.add(cb.isTrue(root.get("remoteEnabled")));
+                case "disabled" -> ps.add(cb.isFalse(root.get("remoteEnabled")));
+                case "paused" -> ps.add(cb.isFalse(root.get("monitoring")));
+                case "healthy" -> ps.add(cb.and(cb.equal(root.get("status"),AccountStatus.HEALTHY),fresh));
+                case "stale" -> ps.add(cb.and(cb.equal(root.get("status"),AccountStatus.HEALTHY),cb.or(cb.isNull(root.get("lastValidCheckAt")),cb.not(fresh))));
+                case "all","" -> {}
+                default -> {try {ps.add(cb.equal(root.get("status"),AccountStatus.valueOf(status.toUpperCase(Locale.ROOT))));} catch(Exception e) {throw new IllegalArgumentException("状态筛选无效");}}
+            }
+            if("status".equals(sort)) {
+                // Match the two labels displayed in the operating-state column.
+                var stateRank=cb.<Integer>selectCase()
+                    .when(cb.isTrue(root.get("remoteEnabled")),0)
+                    .when(cb.isTrue(root.get("disabledByGuard")),1)
+                    .when(cb.equal(root.get("upstreamStatus"),3),2)
+                    .otherwise(3);
+                var modeRank=cb.<Integer>selectCase()
+                    .when(cb.isFalse(root.get("monitoring")),2)
+                    .when(cb.isTrue(root.get("observeOnly")),1)
+                    .otherwise(0);
+                query.orderBy(cb.asc(stateRank),cb.asc(modeRank),cb.asc(root.get("emailMasked")),cb.asc(root.get("id")));
+            }
+            if("attention".equals(sort)) query.orderBy(cb.desc(cb.selectCase().when(cb.isNotNull(root.get("lastFailureReason")),1).otherwise(0)),cb.desc(root.get("updatedAt")),cb.asc(root.get("id")));
+            return cb.and(ps.toArray(jakarta.persistence.criteria.Predicate[]::new));
+        };
+        var order="name".equals(sort)?org.springframework.data.domain.Sort.by("emailMasked","id"):"recent".equals(sort)?org.springframework.data.domain.Sort.by(org.springframework.data.domain.Sort.Order.desc("lastCheckAt"),org.springframework.data.domain.Sort.Order.asc("id")):org.springframework.data.domain.Sort.unsorted();
+        var found=repository.findAll(filter,org.springframework.data.domain.PageRequest.of(page-1,size,order));
+        return Map.of("items",found.map(this::toResponse).getContent(),"total",found.getTotalElements(),"page",page,"totalPages",found.getTotalPages(),"summary",summary());
+    }
+    public Object catalog() {return repository.catalog();}
+    public Object plan() {
+        var enabled=adapters.enabledAdapters().stream().map(ProjectAdapter::projectCode).collect(java.util.stream.Collectors.toSet());
+        var monitored=repository.findAll().stream().filter(a -> a.getSourcePresent() && a.getMonitoring() && !a.modelsToDetect().isEmpty() && enabled.contains(a.getProjectCode())).toList();
+        var questions=planPolicies.findByActiveTrueOrderBySortOrderAsc();
+        long calls=monitored.stream().mapToLong(a -> a.modelsToDetect().stream().mapToLong(m -> PolicySelection.forModel(questions,a.getProjectCode(),m).size()).sum()).sum();
+        return Map.of("accounts",monitored.size(),"models",monitored.stream().mapToInt(a -> a.modelsToDetect().size()).sum(),"questions",questions.size(),"calls",calls);
+    }
     public List<AccountSyncService.Report> sync() {
         try(var lease=lock.acquire()) { return sync.sync(lease); }
     }
     public AccountDtos.AccountResponse syncModels(UUID id) {
-        try (var lease = lock.acquire()) {
+        try (var connectionLease = lock.acquire(); var lease = lock.acquireAccount(id)) {
             var account = repository.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "账号不存在"));
             if (!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT, "账号已从源项目移除");
             var fetched = adapters.forProject(account.getProjectCode()).refreshModels(account.getExternalAccountId());
@@ -50,7 +104,7 @@ public class AccountService {
         }
     }
     public AccountDtos.AccountResponse updateModels(UUID id, AccountDtos.DetectionModelsRequest request) {
-        try (var lease = lock.acquire()) {
+        try (var lease = lock.acquireAccount(id)) {
             var account = repository.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "账号不存在"));
             if (!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT, "账号已从源项目移除");
             var models = new LinkedHashSet<String>();
@@ -62,43 +116,78 @@ public class AccountService {
                 models.add(model);
             }
             lease.assertHeld();
-            account.setDetectionModels(String.join("\n", models));
-            account.setPassStreak(0); account.setFailStreak(0); account.setEvaluationFingerprint(null);
+            if(!new java.util.HashSet<>(account.modelsToDetect()).equals(models)) {
+                account.setDetectionModels(String.join("\n", models));
+                account.setPassStreak(0);account.setFailStreak(0);account.setEvaluationFingerprint(null);
+                account.setControlEpoch(account.getControlEpoch()+1);
+                audit.record("UPDATE_MODELS",id.toString(),"修改定时检测范围，计数从新范围重新开始");
+            }
             return toResponse(repository.save(account));
         }
     }
     public AccountDtos.AccountResponse action(UUID id, AccountDtos.AccountActionRequest request) {
-        try(var lease=lock.acquire()) {
+        try(var connectionLease=lock.acquire();var lease=lock.acquireAccount(id)) {
             var account=repository.findById(id).orElseThrow(()->new ResponseStatusException(HttpStatus.NOT_FOUND,"账号不存在"));
             if (!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT,"账号已从源项目移除");
             var adapter=adapters.forProject(account.getProjectCode());
             lease.assertHeld();
+            String before="enabled="+account.getRemoteEnabled()+", monitoring="+account.getMonitoring()+", observeOnly="+account.isObserveOnly();
+            audit.record("ACCOUNT_REQUEST_"+request.action(),id.toString(),before+"；原因："+(request.reason()==null?"未填写":request.reason().substring(0,Math.min(500,request.reason().length()))));
             switch(request.action()) {
+                case "pause" -> { account.setMonitoring(false);account.setPauseCause("MANUAL");account.setPauseReason("人工暂停监测，远端启停未改变");account.setNextCheckAt(null); }
+                case "resume" -> {
+                    if(Objects.equals(account.getLastFailureReason(),account.getPauseReason())) account.setLastFailureReason(null);
+                    account.setMonitoring(true);account.setPauseCause(null);account.setPauseReason(null);
+                }
+                case "observe" -> { account.setObserveOnly(true); }
+                case "control" -> { account.setObserveOnly(false);account.setFailStreak(0);account.setPassStreak(0); }
+
                 case "restore" -> {
                     adapter.setSchedulable(account.getExternalAccountId(),true);
                     account.setRemoteEnabled(true);
                     account.setMonitoring(true); account.setDisabledByGuard(false); account.setPassStreak(0);
-                    account.setStatus(AccountStatus.UNTESTED); account.setLastFailureReason(null);
+                    account.setStatus(AccountStatus.UNTESTED); account.setLastFailureReason(null);account.setPauseReason(null);
                 }
                 case "disable" -> {
                     adapter.setSchedulable(account.getExternalAccountId(),false);
                     account.setRemoteEnabled(false);
                     account.setMonitoring(false); account.setDisabledByGuard(false); account.setPassStreak(0);
-                    account.setStatus(AccountStatus.DISABLED); account.setNextCheckAt(null);
+                    account.setStatus(AccountStatus.DISABLED); account.setNextCheckAt(null);account.setPauseReason("人工停用并暂停监测");
                 }
                 default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"不支持的账号动作");
             }
-            account.setGuardOperationId(null); account.setFailStreak(0);
+            if(java.util.Set.of("restore","disable").contains(request.action())) {
+                account.setGuardOperationId(null);account.setFailStreak(0);
+                account.setPauseCause("disable".equals(request.action())?"MANUAL":null);
+                if("new-api".equals(account.getProjectCode())) account.setUpstreamStatus("disable".equals(request.action())?2:1);
+            }
+            account.setControlEpoch(account.getControlEpoch()+1);
+            audit.record("ACCOUNT_COMPLETED_"+request.action(),id.toString(),before+" → enabled="+account.getRemoteEnabled()+", monitoring="+account.getMonitoring()+", observeOnly="+account.isObserveOnly());
             org.slf4j.LoggerFactory.getLogger(getClass()).info("[人工操作] project={} account={} email={} action={}",
                 account.getProjectCode(), account.getExternalAccountId(), account.getEmailMasked(), request.action());
             return toResponse(repository.save(account));
         }
     }
+    public AccountDtos.AccountResponse updateAccessType(UUID id, AccountDtos.AccessTypeRequest request) {
+        try(var lease=lock.acquireAccount(id)) {
+            var account=repository.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,"账号不存在"));
+            if(!"new-api".equals(account.getProjectCode())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"仅 New API 渠道支持接入类型标签");
+            if(!account.getSourcePresent()) throw new ResponseStatusException(HttpStatus.CONFLICT,"渠道已从源项目移除");
+            account.setAccessType(request.accessType().isEmpty()?null:request.accessType());
+            lease.assertHeld();
+            return toResponse(repository.save(account));
+        }
+    }
+
     public AccountDtos.AccountResponse toResponse(ManagedAccount a) {
-        return new AccountDtos.AccountResponse(a.getId(),a.getExternalAccountId(),a.getEmailMasked(),a.getProjectCode(),a.getModel(),a.getStatus(),
+        return new AccountDtos.AccountResponse(a.getId(),a.getExternalAccountId(),a.getEmailMasked(),a.getProjectCode(),a.getModel(),displayStatus(a),
             a.getScore(),a.getLatencyMs(),a.getCheckCount(),a.getLastCheckAt(),a.getNextCheckAt(),a.getMonitoring(),a.getSourcePresent(),
             a.getDisabledByGuard(),a.getPassStreak(),a.getLastFailureReason(),a.getRemoteEnabled(),a.modelsToDetect(),
-            a.modelsFromUpstream(),a.getModelsSyncedAt());
+            a.modelsFromUpstream(),a.getModelsSyncedAt(),a.getLastOutcome(),a.getLastValidCheckAt(),settings.stale(a.getLastValidCheckAt()),a.isObserveOnly(),a.getPauseReason(),a.getFailStreak(),a.getAccessType(),a.getUpstreamStatus(),a.getPauseCause());
+    }
+    private AccountStatus displayStatus(ManagedAccount a) {
+        if(a.getStatus()==AccountStatus.HEALTHY && settings.stale(a.getLastValidCheckAt())) return AccountStatus.STALE;
+        return a.getStatus();
     }
     private String blank(String s) { return s==null||s.isBlank()?null:s; }
 }

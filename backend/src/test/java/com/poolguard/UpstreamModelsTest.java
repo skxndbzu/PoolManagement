@@ -43,7 +43,7 @@ class UpstreamModelsTest {
             .content("{\"username\":\"admin\",\"password\":\"pool-admin\"}")).andReturn();
         String auth="Bearer "+mapper.readTree(login.getResponse().getContentAsString()).path("token").asText();
         mvc.perform(post("/api/accounts/"+UUID.randomUUID()+"/models/sync").header("Authorization",auth)).andExpect(status().isNotFound());
-        try(var lease=lock.acquire()) {
+        try(var lease=lock.acquireAccount(account().getId())) {
             lease.assertHeld();
             mvc.perform(post(path+"/models/sync").header("Authorization",auth)).andExpect(status().isConflict());
             verify(adapter,never()).refreshModels(anyString());
@@ -66,15 +66,15 @@ class UpstreamModelsTest {
         assertThat(account().modelsFromUpstream()).containsExactly("model-fast","model-reasoning");
         assertThat(account().getModelsSyncedAt()).isEqualTo(syncedAt);
 
-        // 目录模型可直接复检；它未加入定时计划，单独通过不能提前解禁。
+        // 目录模型默认仅诊断；未纳入计划也不能改变启停。
         doReturn(new ProjectAdapter.Answer("wrong",1)).when(adapter).ask(eq("demo-good"),eq("model-fast"),anyString());
         var failed=retest(auth,"model-fast");
         assertThat(failed.getFailedAccounts()).isEqualTo(1);
-        assertThat(account().getRemoteEnabled()).isFalse();
+        assertThat(account().getRemoteEnabled()).isTrue();
         assertThat(results.findByRunIdOrderByCreatedAtAsc(failed.getId())).extracting(DetectionResult::getModel).containsExactly("model-fast");
         doReturn(new ProjectAdapter.Answer("408",1)).when(adapter).ask(eq("demo-good"),eq("model-fast"),anyString());
         assertThat(retest(auth,"model-fast").getPassedAccounts()).isEqualTo(1);
-        assertThat(account().getRemoteEnabled()).isFalse();
+        assertThat(account().getRemoteEnabled()).isTrue();
         assertThat(account().modelsToDetect()).containsExactly("demo-model");
         mvc.perform(put(path+"/models").header("Authorization",auth).contentType(MediaType.APPLICATION_JSON)
             .content("{\"models\":[\"model-fast\"]}")).andExpect(status().isOk());
@@ -96,7 +96,7 @@ class UpstreamModelsTest {
         UUID id=UUID.fromString(mapper.readTree(response.getResponse().getContentAsString()).path("id").asText());
         await().atMost(Duration.ofSeconds(10)).until(() -> runs.findById(id).orElseThrow().getStatus()!=RunStatus.RUNNING);
         await().atMost(Duration.ofSeconds(10)).ignoreException(org.springframework.web.server.ResponseStatusException.class)
-            .until(() -> { try(var lease=lock.acquire()) { lease.assertHeld(); return true; } });
+            .until(() -> { try(var lease=lock.acquireBatch()) { lease.assertHeld(); return true; } });
         return runs.findById(id).orElseThrow();
     }
 }

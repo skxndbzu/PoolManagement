@@ -60,4 +60,11 @@ public class DetectionRun {
 
     @Column(name = "error_message", columnDefinition = "TEXT")
     private String errorMessage;
+
+    @Column(name="stop_requested", nullable=false, updatable=false)
+    @Builder.Default private boolean stopRequested = false;
+    @Column(name="heartbeat_at", updatable=false)
+    private OffsetDateTime heartbeatAt;
+    @Column(name="diagnostic", nullable=false)
+    @Builder.Default private boolean diagnostic = false;
 }

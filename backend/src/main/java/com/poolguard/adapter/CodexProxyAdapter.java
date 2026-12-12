@@ -85,7 +85,7 @@ public class CodexProxyAdapter extends AbstractHttpProjectAdapter {
             for (var item : items) {
                 String id = id(item);
                 if (!seen.add(id)) throw new AdapterException("codex-proxy-rs 分页重复，请重试同步");
-                accounts.add(new ExternalAccount(id, masked(item.path("email").asText()), model,
+                accounts.add(new ExternalAccount(id, accountEmail(item.path("email").asText()), model,
                     item.path("enabled").asBoolean(false)));
             }
             if (page >= data.path("page").path("totalPages").asInt()) return accounts;

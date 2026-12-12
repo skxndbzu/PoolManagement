@@ -33,7 +33,7 @@ class CprDetectionLifecycleTest {
     @MockitoSpyBean(name="demoCodexProxy") ProjectAdapter adapter;
 
     @Test void receiptsFailuresRecoveryAndManualOverride(CapturedOutput output) {
-        settings.update(new com.poolguard.dto.SettingsDtos.SettingsRequest(5, "minutes", 2));
+        settings.update(new com.poolguard.dto.SettingsDtos.SettingsRequest(5, "minutes", 2, null));
         service.sync();
         // 本测试验证可配置的批量检测阈值；手动单账号复检始终一次失败即隔离。
         for (var item : accounts.findAll()) {
@@ -94,7 +94,7 @@ class CprDetectionLifecycleTest {
         check();
         assertThat(account().getMonitoring()).isTrue();
         assertThat(account().getDisabledByGuard()).isTrue();
-        assertThat(account().getStatus()).isEqualTo(AccountStatus.DEGRADED);
+        assertThat(account().getStatus()).isEqualTo(AccountStatus.ERROR);
         assertThat(account().getPassStreak()).isZero();
         assertThat(output).contains("[隔离对账确认]");
         doReturn(new ProjectAdapter.Answer("408",1,"15")).when(adapter).ask(eq("demo-good"),anyString(),anyString());
@@ -110,6 +110,6 @@ class CprDetectionLifecycleTest {
         await().atMost(Duration.ofSeconds(10)).until(()->runs.findById(id).orElseThrow().getStatus()!=RunStatus.RUNNING);
         // 终态先入库，随后才释放执行锁；下一轮必须等待清理完成。
         await().atMost(Duration.ofSeconds(10)).ignoreException(org.springframework.web.server.ResponseStatusException.class)
-            .until(() -> { try (var lease = lock.acquire()) { lease.assertHeld(); return true; } });
+            .until(() -> { try (var lease = lock.acquireBatch()) { lease.assertHeld(); return true; } });
     }
 }

@@ -9,7 +9,10 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
-public interface ManagedAccountRepository extends JpaRepository<ManagedAccount, UUID> {
+public interface ManagedAccountRepository extends JpaRepository<ManagedAccount, UUID>,org.springframework.data.jpa.repository.JpaSpecificationExecutor<ManagedAccount> {
+    @Query("select a.id as id,a.externalAccountId as externalId,a.emailMasked as email,a.projectCode as project from ManagedAccount a where a.sourcePresent=true order by a.emailMasked")
+    java.util.List<CatalogRow> catalog();
+    interface CatalogRow {UUID getId();String getExternalId();String getEmail();String getProject();}
     @Query("""
         select a from ManagedAccount a
         where (cast(:project as string) is null or a.projectCode = cast(:project as string))

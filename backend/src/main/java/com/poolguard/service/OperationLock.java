@@ -15,23 +15,33 @@ public class OperationLock {
     private static final long KEY = 791_002_409L;
     private final DataSource dataSource;
     private final boolean demo;
-    private final Semaphore local = new Semaphore(1);
+    private final java.util.concurrent.ConcurrentHashMap<Long,Semaphore> locals = new java.util.concurrent.ConcurrentHashMap<>();
     public OperationLock(DataSource dataSource, @Value("${poolguard.demo:false}") boolean demo) {
         this.dataSource = dataSource; this.demo = demo;
     }
     public Lease acquire() {
+        return acquire(KEY);
+    }
+    public Lease acquireBatch() { return acquire(KEY + 1); }
+    public Lease acquireQueue() { return acquire(KEY + 2); }
+    public Lease acquireFinance() { return acquire(KEY + 3); }
+    public Lease acquireAccount(java.util.UUID id) {
+        return acquire(id.getMostSignificantBits() ^ id.getLeastSignificantBits() ^ 0x504f4f4c00000000L);
+    }
+    private Lease acquire(long key) {
         if (demo) {
+            var local = locals.computeIfAbsent(key, k -> new Semaphore(1));
             if (!local.tryAcquire()) throw busy();
-            return new Lease(null);
+            return new Lease(null, key, local);
         }
         Connection connection = null;
         try {
             connection = dataSource.getConnection();
             try (var statement = connection.prepareStatement("SELECT pg_try_advisory_lock(?)")) {
-                statement.setLong(1, KEY);
+                statement.setLong(1, key);
                 try (var rows = statement.executeQuery()) {
                     rows.next();
-                    if (rows.getBoolean(1)) return new Lease(connection);
+                    if (rows.getBoolean(1)) return new Lease(connection, key, null);
                 }
             }
             connection.close();
@@ -46,9 +56,11 @@ public class OperationLock {
     }
     public class Lease implements AutoCloseable {
         private final Connection connection;
-        private boolean closed;
-        Lease(Connection connection) { this.connection = connection; }
-        public void assertHeld() {
+        private volatile boolean closed;
+        private final long key;
+        private final Semaphore local;
+        Lease(Connection connection, long key, Semaphore local) { this.connection = connection; this.key=key; this.local=local; }
+        public synchronized void assertHeld() {
             if (closed) throw new IllegalStateException("任务锁已释放");
             if (connection != null) try {
                 if (!connection.isValid(3)) throw new SQLException();
@@ -59,7 +71,7 @@ public class OperationLock {
             closed = true;
             if (connection == null) { local.release(); return; }
             try (var statement = connection.prepareStatement("SELECT pg_advisory_unlock(?)")) {
-                statement.setLong(1, KEY); statement.execute();
+                statement.setLong(1, key); statement.execute();
             } catch (SQLException e) {
                 try { connection.abort(Runnable::run); } catch (SQLException ignored) { }
             } finally { try { connection.close(); } catch (SQLException ignored) { } }

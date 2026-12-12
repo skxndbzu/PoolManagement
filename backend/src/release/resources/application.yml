@@ -1,0 +1,109 @@
+server:
+  port: ${SERVER_PORT:8090}
+  address: 0.0.0.0
+  forward-headers-strategy: framework
+
+spring:
+  task:
+    scheduling:
+      pool:
+        size: 2
+  profiles:
+    active: live
+  application:
+    name: poolguard-control-plane
+  autoconfigure:
+    exclude: org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+  datasource:
+    url: ${DATABASE_URL:jdbc:postgresql://127.0.0.1:5432/poolguard}
+    username: ${DATABASE_USERNAME:poolguard}
+    password: ${DATABASE_PASSWORD:}
+    hikari:
+      maximum-pool-size: ${DATABASE_POOL_SIZE:15}
+      minimum-idle: 2
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: Asia/Shanghai
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
+  data:
+    redis:
+      repositories:
+        enabled: false
+      url: ${REDIS_URL:redis://127.0.0.1:6379/3}
+  jackson:
+    default-property-inclusion: non_null
+
+poolguard:
+  notifications:
+    worker-enabled: true
+    public-url: ${POOLGUARD_PUBLIC_URL:http://127.0.0.1:8090}
+    smtp:
+      enabled: ${SMTP_ENABLED:false}
+      host: ${SMTP_HOST:}
+      port: ${SMTP_PORT:587}
+      username: ${SMTP_USERNAME:}
+      password: ${SMTP_PASSWORD:}
+      from: ${SMTP_FROM:}
+      # STARTTLS 通常使用 587；SSL 通常使用 465；NONE 仅供无认证邮件中继。
+      security: ${SMTP_SECURITY:STARTTLS}
+      force-login: ${SMTP_FORCE_LOGIN:false}
+    webhook:
+      enabled: ${ALERT_WEBHOOK_ENABLED:false}
+      url: ${ALERT_WEBHOOK_URL:}
+      token: ${ALERT_WEBHOOK_TOKEN:}
+  detection:
+    disable-failures: ${POOLGUARD_DISABLE_FAILURES:2}
+  auth:
+    username: ${POOLGUARD_ADMIN_USERNAME:admin}
+    password: ${POOLGUARD_ADMIN_PASSWORD:pool-admin}
+    token-ttl: ${POOLGUARD_TOKEN_TTL:PT8H}
+  scheduler:
+    tick-ms: ${POOLGUARD_SCHEDULER_TICK_MS:30000}
+    enabled: ${POOLGUARD_SCHEDULER_ENABLED:true}
+  adapters:
+    new-api:
+      base-url: ${NEW_API_BASE_URL:http://127.0.0.1:3000}
+      internal-token: ${NEW_API_ADMIN_TOKEN:}
+      enabled: true
+      endpoint-type: auto
+    sub2api:
+      base-url: ${SUB2API_BASE_URL:http://127.0.0.1:8081}
+      internal-token: ${SUB2API_ADMIN_API_KEY:${SUB2API_INTERNAL_TOKEN:}}
+      model: ${SUB2API_TEST_MODEL:gpt-5.2}
+    codex-proxy-rs:
+      base-url: ${CODEX_PROXY_BASE_URL:http://127.0.0.1:8080}
+      internal-token: ${CODEX_PROXY_ADMIN_API_KEY:${CODEX_PROXY_INTERNAL_TOKEN:}}
+      model: ${CODEX_PROXY_TEST_MODEL:gpt-5.6-sol}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  charset:
+    console: UTF-8
+    file: UTF-8
+  file:
+    name: ${POOLGUARD_LOG_FILE:./logs/poolguard.log}
+  pattern:
+    dateformat: "yyyy-MM-dd HH:mm:ss.SSS,Asia/Shanghai"
+  logback:
+    rollingpolicy:
+      max-file-size: 10MB
+      max-history: 7
+      total-size-cap: 100MB
+  level:
+    com.poolguard: INFO

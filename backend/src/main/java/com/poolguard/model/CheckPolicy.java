@@ -14,6 +14,7 @@ import java.util.UUID;
 
 @Entity
 @Table(name = "check_policies")
+@org.hibernate.annotations.SQLRestriction("retired = false")
 @Data
 @Builder
 @NoArgsConstructor
@@ -50,4 +51,13 @@ public class CheckPolicy {
 
     @Column(name = "updated_at", nullable = false)
     private OffsetDateTime updatedAt;
+
+    @Column(columnDefinition="TEXT") private String projectScope;
+    @Column(columnDefinition="TEXT") private String modelScope;
+    @Column(nullable=false) @Builder.Default private boolean observeOnly=false;
+    @Column(nullable=false) @Builder.Default private double tolerance=0;
+    @Column(nullable=false) @Builder.Default private boolean retired=false;
+    public CheckPolicy(UUID id,String title,String answer,MatchMode mode,String tag,Integer order,Boolean active,Integer version,OffsetDateTime created,OffsetDateTime updated) {
+        this(id,title,answer,mode,tag,order,active,version,created,updated,null,null,false,0,false);
+    }
 }

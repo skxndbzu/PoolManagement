@@ -5,6 +5,14 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 class AnswerEvaluatorTest {
     private final AnswerEvaluator evaluator=new AnswerEvaluator();
+    @Test void explicitNegationAndStructuredModes() {
+        assertThat(evaluator.passes("答案不是408，正确答案是409。","408",MatchMode.FUZZY)).isFalse();
+        assertThat(evaluator.passes("3.1416","3.14159",MatchMode.NUMERIC,0.0001)).isTrue();
+        assertThat(evaluator.passes("value=3.1416","3.14159",MatchMode.NUMERIC,0.0001)).isFalse();
+        assertThat(evaluator.passes("yes","yes\ny",MatchMode.ONE_OF)).isTrue();
+        assertThat(evaluator.passes("{\"b\":2,\"a\":1}","{\"a\":1,\"b\":2}",MatchMode.JSON)).isTrue();
+        assertThat(evaluator.passes("{\"a\":1} garbage","{\"a\":1}",MatchMode.JSON)).isFalse();
+    }
     @Test void exactAnswerCannotPassOnPartialMatch(){
         assertThat(evaluator.passes(" ４０８ ","408", MatchMode.EXACT)).isTrue();
         assertThat(evaluator.passes("4080","408", MatchMode.EXACT)).isFalse();

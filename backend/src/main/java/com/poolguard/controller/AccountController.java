@@ -40,13 +40,24 @@ public class AccountController {
 
     @PostMapping("/{id}/actions")
     public Object action(@PathVariable UUID id, @Valid @RequestBody AccountDtos.AccountActionRequest request) {
-        if ("retest".equals(request.action())) return detectionService.startOne(id, request.model());
+        if ("retest".equals(request.action())) return detectionService.startOne(id, request.model(),Boolean.TRUE.equals(request.applyControl()));
         return accountService.action(id, request);
     }
+    @GetMapping("/page") public Object page(@RequestParam(defaultValue="1") int page,@RequestParam(defaultValue="20") int pageSize,
+            @RequestParam(defaultValue="") String project,@RequestParam(defaultValue="") String search,@RequestParam(defaultValue="all") String status,@RequestParam(defaultValue="status") String sort) {
+        return accountService.page(page,pageSize,project,search,status,sort);
+    }
+    @GetMapping("/catalog") public Object catalog() {return accountService.catalog();}
+    @GetMapping("/plan") public Object plan() {return accountService.plan();}
 
     @PutMapping("/{id}/models")
     public AccountDtos.AccountResponse models(@PathVariable UUID id, @Valid @RequestBody AccountDtos.DetectionModelsRequest request) {
         return accountService.updateModels(id, request);
+    }
+
+    @PutMapping("/{id}/access-type")
+    public AccountDtos.AccountResponse accessType(@PathVariable UUID id, @Valid @RequestBody AccountDtos.AccessTypeRequest request) {
+        return accountService.updateAccessType(id, request);
     }
 
     @PostMapping("/{id}/models/sync")

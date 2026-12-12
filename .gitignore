@@ -11,3 +11,6 @@ backend/.runtime/
 logs/
 .idea/
 .vscode/
+data/credentials.key
+backend/data/credentials.key
+/backend/config/application-live.yml

@@ -35,7 +35,7 @@ class ManualRetestTest {
     @Autowired com.poolguard.service.OperationLock lock;
     @MockitoSpyBean(name="demoCodexProxy") ProjectAdapter adapter;
 
-    @Test void retestDisablesOnFirstWrongRoundButNeverOnProbeErrors() throws Exception {
+    @Test void explicitControlUsesConfiguredThresholdButNeverDisablesOnProbeErrors() throws Exception {
         service.sync();
         var first = policies.findAll().get(0);
         var second = policies.save(CheckPolicy.builder().id(UUID.randomUUID()).title("第二题").expectedAnswer("408")
@@ -59,10 +59,13 @@ class ManualRetestTest {
         assertThat(account().getDisabledByGuard()).isFalse();
         verify(adapter,never()).isolate(eq("demo-good"),anyString(),anyString());
 
-        // 全局阈值为三次，手动复检答错一次就实际调用远端隔离。
+        // 明确参与管控时沿用三轮阈值；仅诊断另有独立测试。
         doReturn(new ProjectAdapter.Answer("408",1,"1")).when(adapter).ask(eq("demo-good"),anyString(),eq(second.getTitle()));
         assertThat(retest(auth).getFailedAccounts()).isEqualTo(1);
         assertThat(account().getFailStreak()).isEqualTo(1);
+        assertThat(account().getDisabledByGuard()).isFalse();
+        retest(auth);retest(auth);
+        assertThat(account().getFailStreak()).isEqualTo(3);
         assertThat(account().getDisabledByGuard()).isTrue();
         assertThat(account().getMonitoring()).isTrue();
         assertThat(account().getStatus()).isEqualTo(AccountStatus.DEGRADED);
@@ -86,12 +89,12 @@ class ManualRetestTest {
     }
     private DetectionRun retest(String auth) throws Exception {
         var response = mvc.perform(post("/api/accounts/"+account().getId()+"/actions").header("Authorization",auth)
-            .contentType(MediaType.APPLICATION_JSON).content("{\"action\":\"retest\"}"))
+            .contentType(MediaType.APPLICATION_JSON).content("{\"action\":\"retest\",\"applyControl\":true}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.triggerType").value("RETEST")).andReturn();
         UUID id = UUID.fromString(mapper.readTree(response.getResponse().getContentAsString()).path("id").asText());
         await().atMost(Duration.ofSeconds(10)).until(() -> runs.findById(id).orElseThrow().getStatus()!=RunStatus.RUNNING);
         await().atMost(Duration.ofSeconds(10)).ignoreException(org.springframework.web.server.ResponseStatusException.class)
-            .until(() -> { try (var lease = lock.acquire()) { lease.assertHeld(); return true; } });
+            .until(() -> { try (var lease = lock.acquireBatch()) { lease.assertHeld(); return true; } });
         var result = runs.findById(id).orElseThrow();
         assertThat(result.getTotalAccounts()).isEqualTo(1);
         return result;

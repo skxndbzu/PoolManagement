@@ -10,6 +10,8 @@ spring:
   flyway:
     enabled: false
 poolguard:
+  notifications:
+    worker-enabled: false
   demo: true
   detection:
     disable-failures: 1

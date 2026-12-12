@@ -3,5 +3,8 @@ package com.poolguard.model;
 public enum RunStatus {
     RUNNING,
     SUCCEEDED,
-    FAILED
+    FAILED,
+    CANCELLED,
+    INTERRUPTED,
+    SKIPPED
 }

@@ -7,7 +7,6 @@ import com.poolguard.repository.*;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.http.HttpStatus;
-import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.server.ResponseStatusException;
 import java.time.OffsetDateTime;
@@ -17,8 +16,6 @@ import java.util.*;
 @Service
 public class DetectionService {
     private static final org.slf4j.Logger log = LoggerFactory.getLogger(DetectionService.class);
-    @Value("${poolguard.detection.disable-failures:1}")
-    private int disableFailures;
     private final DetectionRunRepository runs;
     private final DetectionResultRepository results;
     private final ManagedAccountRepository accounts;
@@ -29,224 +26,263 @@ public class DetectionService {
     private final AnswerEvaluator evaluator;
     private final OperationLock lock;
     private final AccountSyncService sync;
+    private final QualityOutbox outbox;
+    private final DetectionTasks tasks;
 
     public DetectionService(DetectionRunRepository runs, DetectionResultRepository results,
             ManagedAccountRepository accounts, CheckPolicyRepository policies, SettingsService settings,
             TaskExecutor detectionExecutor, ProjectAdapterRegistry adapters, AnswerEvaluator evaluator,
-            OperationLock lock, AccountSyncService sync) {
+            OperationLock lock, AccountSyncService sync, QualityOutbox outbox, DetectionTasks tasks) {
         this.runs=runs; this.results=results; this.accounts=accounts; this.policies=policies;
         this.settings=settings; this.executor=detectionExecutor; this.adapters=adapters;
         this.evaluator=evaluator; this.lock=lock; this.sync=sync;
+        this.outbox=outbox; this.tasks=tasks;
     }
-    public RunDtos.RunResponse startNow(String trigger) { return start(trigger, null, null); }
-    public RunDtos.RunResponse startOne(UUID accountId) { return startOne(accountId, null); }
-    public RunDtos.RunResponse startOne(UUID accountId, String model) { return start("RETEST", accountId, model); }
-    private RunDtos.RunResponse start(String trigger, UUID accountId, String selectedModel) {
-        var lease = lock.acquire();
-        DetectionRun run = null;
+    public RunDtos.RunResponse startNow(String trigger) { return start(trigger,null,null,false); }
+    public RunDtos.RunResponse startDiagnostic() { return start("MANUAL",null,null,true); }
+    public RunDtos.RunResponse startOne(UUID id) { return startOne(id,null); }
+    public RunDtos.RunResponse startOne(UUID id,String model) { return startOne(id,model,false); }
+    public RunDtos.RunResponse startOne(UUID id,String model,boolean applyControl) { return start("RETEST",id,model,!applyControl); }
+    public RunDtos.RunResponse stop(UUID id) {
+        tasks.stop(id); return toResponse(runs.findById(id).orElseThrow());
+    }
+    private RunDtos.RunResponse start(String trigger,UUID accountId,String selectedModel,boolean diagnostic) {
+        var lease=lock.acquireBatch();
+        DetectionRun run=null;
         try {
-            if ("SCHEDULED".equals(trigger) && settings.nextRunAt().isAfter(now())) {
-                lease.close(); return latest();
+            if("SCHEDULED".equals(trigger) && settings.nextRunAt().isAfter(now())) { lease.close(); return latest(); }
+            if(adapters.enabledAdapters().isEmpty()) throw new ResponseStatusException(HttpStatus.CONFLICT,"尚未配置任何项目管理 API Key");
+            var snapshot=policies.findByActiveTrueOrderBySortOrderAsc();
+            if(snapshot.isEmpty()) throw new ResponseStatusException(HttpStatus.CONFLICT,"请先启用至少一道检测题目");
+            if(accountId!=null) {
+                var a=accounts.findById(accountId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,"账号不存在"));
+                if(!a.getSourcePresent() || !diagnostic && !a.getMonitoring()) throw new ResponseStatusException(HttpStatus.CONFLICT,"账号已移除或监测已暂停；暂停账号可使用仅诊断");
+                if(selectedModel!=null && !a.canRetestModel(selectedModel)) throw new IllegalArgumentException("请选择已配置或从上游同步的模型");
+                if(selectedModel==null && a.modelsToDetect().isEmpty()) throw new IllegalArgumentException("请先为此渠道配置检测模型，或选择一个上游模型仅诊断");
+                if(!diagnostic && selectedModel!=null && !a.modelsToDetect().equals(List.of(selectedModel)))
+                    throw new IllegalArgumentException("参与管控必须检测全部配置模型；部分模型请使用仅诊断");
             }
-            if (adapters.enabledAdapters().isEmpty()) throw new ResponseStatusException(HttpStatus.CONFLICT, "尚未配置任何项目管理 API Key");
-            var snapshot = policies.findByActiveTrueOrderBySortOrderAsc();
-            if (snapshot.isEmpty()) throw new ResponseStatusException(HttpStatus.CONFLICT, "请先启用至少一道检测题目");
-            if (accountId != null) {
-                var account = accounts.findById(accountId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "账号不存在"));
-                if (!account.getMonitoring() || !account.getSourcePresent())
-                    throw new ResponseStatusException(HttpStatus.CONFLICT, "账号已手工停用或已从源项目移除");
-                if (selectedModel != null && !account.canRetestModel(selectedModel))
-                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择该账号已配置或从上游同步的模型");
+            for(var old:runs.findByStatus(RunStatus.RUNNING)) {
+                old.setStatus(old.isStopRequested()?RunStatus.CANCELLED:RunStatus.INTERRUPTED);old.setFinishedAt(now());
+                old.setErrorMessage("原执行进程已退出，保留已完成结果");runs.save(old);
             }
-            // 获得全局锁说明不存在活跃批次，之前遗留的 RUNNING 属于中断任务。
-            for (var interrupted : runs.findByStatus(RunStatus.RUNNING)) {
-                interrupted.setStatus(RunStatus.FAILED); interrupted.setFinishedAt(now());
-                interrupted.setErrorMessage("进程中断；未完成账号将在下轮重新检测"); runs.save(interrupted);
-            }
-            run = runs.save(DetectionRun.builder().id(UUID.randomUUID()).triggerType(trigger).status(RunStatus.RUNNING)
-                .totalAccounts(0).passedAccounts(0).failedAccounts(0).errorAccounts(0).startedAt(now()).build());
-            UUID runId = run.getId();
-            RunDtos.RunResponse response = toResponse(run);
-            if ("SCHEDULED".equals(trigger)) settings.moveNextRunForward();
-            executor.execute(() -> execute(runId, accountId, selectedModel, snapshot, lease));
+            run=runs.save(DetectionRun.builder().id(UUID.randomUUID()).triggerType(trigger).status(RunStatus.RUNNING)
+                .diagnostic(diagnostic).totalAccounts(0).passedAccounts(0).failedAccounts(0).errorAccounts(0).startedAt(now()).heartbeatAt(now()).build());
+            var id=run.getId(); var response=toResponse(run);
+            executor.execute(() -> execute(id,accountId,selectedModel,snapshot,lease));
             return response;
-        } catch (RuntimeException e) {
-            try {
-                if (run != null) { run.setStatus(RunStatus.FAILED); run.setFinishedAt(now()); run.setErrorMessage("无法提交检测任务"); runs.save(run); }
-            } finally { lease.close(); }
-            throw e;
+        } catch(RuntimeException e) {
+            try { if(run!=null) {run.setStatus(RunStatus.FAILED);run.setFinishedAt(now());run.setErrorMessage("无法提交检测任务");runs.save(run);} }
+            finally {lease.close();} throw e;
         }
     }
-    private void execute(UUID runId, UUID accountId, String selectedModel, List<CheckPolicy> snapshot, OperationLock.Lease lease) {
-        try (lease) {
-            var run = runs.findById(runId).orElseThrow();
+    private void execute(UUID id,UUID accountId,String selectedModel,List<CheckPolicy> snapshot,OperationLock.Lease lease) {
+        try(lease) {
+            var run=runs.findById(id).orElseThrow();
+            var workers=java.util.concurrent.Executors.newFixedThreadPool(settings.parallelism());
             try {
-                var reports = sync.sync(lease);
-                Set<String> available = new HashSet<>();
-                var errors = new ArrayList<String>();
-                for (var report : reports) {
-                    if (report.success()) available.add(report.project()); else errors.add(report.message());
-                }
-                var targets = accounts.findAll().stream().filter(a -> a.getSourcePresent() && a.getMonitoring()
-                    && available.contains(a.getProjectCode()) && (accountId == null || accountId.equals(a.getId()))).toList();
-                run.setTotalAccounts(targets.size());
-                run.setPlannedChecks(targets.stream().mapToLong(a -> selectedModel == null ? a.modelsToDetect().size() : 1).sum() * snapshot.size());
-                runs.save(run);
-                log.info("[检测开始] run={} trigger={} accounts={} questions={} plannedChecks={}", runId, run.getTriggerType(), targets.size(), snapshot.size(), run.getPlannedChecks());
-                // 手动复检直接确认本次答题结果，不等待自动巡检的连续失败阈值。
-                int failureThreshold = "RETEST".equals(run.getTriggerType()) ? 1 : Math.max(1, disableFailures);
-                for (var account : targets) {
-                    lease.assertHeld();
-                    String outcome = detect(run, account, selectedModel, snapshot, lease, failureThreshold);
-                    if (outcome.equals("PASS")) run.setPassedAccounts(run.getPassedAccounts()+1);
-                    else if (outcome.equals("FAIL")) run.setFailedAccounts(run.getFailedAccounts()+1);
-                    else run.setErrorAccounts(run.getErrorAccounts()+1);
-                    runs.save(run);
-                }
-                if (!errors.isEmpty()) run.setErrorMessage(String.join("；", errors));
-                run.setStatus(!errors.isEmpty() || run.getErrorAccounts()>0 ? RunStatus.FAILED : RunStatus.SUCCEEDED);
-                if (targets.isEmpty() && errors.isEmpty()) run.setErrorMessage("没有可检测账号，请先同步账号或恢复监测");
-            } catch (Exception e) {
-                run.setStatus(RunStatus.FAILED); run.setErrorMessage("检测任务中断，请检查后端与数据库连接");
-                log.error("[检测中断] run={} errorType={}", runId, e.getClass().getSimpleName());
-            } finally {
-                run.setFinishedAt(now()); runs.save(run);
-                log.info("[检测结束] run={} status={} passed={} failed={} errors={}", runId, run.getStatus(),
-                    run.getPassedAccounts(), run.getFailedAccounts(), run.getErrorAccounts());
-            }
-        }
-    }
-    private String detect(DetectionRun run, ManagedAccount account, String selectedModel, List<CheckPolicy> snapshot, OperationLock.Lease lease, int failureThreshold) {
-        UUID runId = run.getId();
-        var adapter = adapters.forProject(account.getProjectCode());
-        var models = selectedModel == null ? account.modelsToDetect() : List.of(selectedModel);
-        boolean fullCoverage = models.equals(account.modelsToDetect());
-        String fingerprint = fingerprint(String.join("\n", models), snapshot);
-        if (!fingerprint.equals(account.getEvaluationFingerprint())) {
-            account.setPassStreak(0); account.setFailStreak(0); account.setEvaluationFingerprint(fingerprint);
-        }
-        try {
-            if (!reconcileIsolation(adapter, account)) throw new ControlConflictException(account.getLastFailureReason());
-        } catch (AdapterException e) {
-            if (e instanceof ControlConflictException && account.getMonitoring()) pauseControl(account, e.getMessage());
-            account.setPassStreak(0); account.setFailStreak(0); account.setLastFailureReason(e.getMessage());
-            log.warn("[隔离对账异常] account={} reason={}", label(account), e.getMessage());
-            results.save(DetectionResult.builder().id(UUID.randomUUID()).runId(runId).accountId(account.getId())
-                .passed(false).score(0).outcome("ERROR").reason(e.getMessage()).createdAt(now()).build());
-            accounts.save(account); return "ERROR";
-        }
-        int passed=0, latency=0;
-        String problem=null;
-        String controlVersion=null;
-        questions: for (String model : models) {
-          for (var policy : snapshot) {
-            lease.assertHeld();
-            var result = DetectionResult.builder().id(UUID.randomUUID()).runId(runId).accountId(account.getId())
-                .policyId(policy.getId()).question(policy.getTitle()).expectedAnswer(policy.getExpectedAnswer())
-                .model(model).matchMode(policy.getMatchMode()).createdAt(now());
-            long questionStarted = System.nanoTime();
-            try {
-                // 只发送题目，标准答案仅用于本地判分。
-                var answer=adapter.ask(account.getExternalAccountId(), model, policy.getTitle());
-                lease.assertHeld();
-                if (controlVersion != null && !controlVersion.equals(answer.controlVersion()))
-                    throw new ControlConflictException("答题期间账号启停状态发生变化，自动管控已暂停");
-                controlVersion=answer.controlVersion();
-                boolean ok=evaluator.passes(answer.text(), policy.getExpectedAnswer(), policy.getMatchMode());
-                if (ok) passed++;
-                else log.warn("[题目未通过/疑似降智] run={} account={} model={} policy={} question={} reason=回答未匹配标准答案",
-                    runId, label(account), model, policy.getId(), logText(policy.getTitle()));
-                latency=(int)Math.min(Integer.MAX_VALUE, (long)latency + answer.latencyMs());
-                results.save(result.passed(ok).score(ok?100:0).outcome(ok?"PASS":"FAIL").latencyMs(answer.latencyMs())
-                    .answerExcerpt(excerpt(answer.text())).reason(ok?null:"回答未匹配标准答案").build());
-            } catch (AdapterException e) {
-                // 普通上游错误不阻断后续组合，但整轮保持启停状态；保留第一个异常摘要。
-                if (problem == null) problem="模型 " + model + "：" + e.getMessage();
-                if (e instanceof ControlConflictException) pauseControl(account, e.getMessage());
-                log.warn("[检测异常] run={} account={} model={} policy={} reason={}", runId, label(account), model, policy.getId(), e.getMessage());
-                int elapsed = (int)Math.min(Integer.MAX_VALUE, (System.nanoTime() - questionStarted) / 1_000_000);
-                latency=(int)Math.min(Integer.MAX_VALUE, (long)latency + elapsed);
-                results.save(result.passed(false).score(0).outcome("ERROR").latencyMs(elapsed).reason(e.getMessage()).build());
-            }
-            run.setCompletedChecks(run.getCompletedChecks()+1); runs.save(run);
-            if (!account.getMonitoring()) break questions;
-          }
-        }
-        account.setCheckCount(account.getCheckCount()+1);
-        account.setLastCheckAt(now()); account.setNextCheckAt(account.getMonitoring() ? nextCheck() : null); account.setLatencyMs(latency);
-        String outcome;
-        if (problem != null) {
-            account.setPassStreak(0); account.setFailStreak(0); account.setLastFailureReason(problem); outcome="ERROR";
-        } else {
-            if (fullCoverage) account.setScore(100*passed/(snapshot.size()*models.size()));
-            boolean ok=passed==snapshot.size()*models.size();
-            outcome=ok?"PASS":"FAIL";
-            try {
-                lease.assertHeld();
-                if (!ok) {
-                    account.setPassStreak(0); account.setFailStreak(Math.min(account.getFailStreak()+1, 1000));
-                    if (account.getDisabledByGuard()) {
-                        account.setStatus(AccountStatus.DEGRADED); account.setLastFailureReason("复检未通过，继续隔离");
-                        log.info("[继续隔离] account={} score={}", label(account), account.getScore());
-                    } else if (account.getFailStreak() >= failureThreshold) {
-                        // 先持久化操作 ID；超时或进程中断后以相同回执对账，不能猜测远端是否成功。
-                        if (account.getGuardOperationId() == null) account.setGuardOperationId(UUID.randomUUID().toString());
-                        account.setLastFailureReason("已请求隔离，等待远端确认"); accounts.save(account);
-                        adapter.isolate(account.getExternalAccountId(), account.getGuardOperationId(), controlVersion);
-                        account.setRemoteEnabled(false);
-                        account.setDisabledByGuard(true); account.setStatus(AccountStatus.DEGRADED);
-                        account.setLastFailureReason("答题未达标，远端已确认自动禁用");
-                        log.warn("[自动禁用成功] account={} failures={} score={} operation={}", label(account),
-                            account.getFailStreak(), account.getScore(), account.getGuardOperationId());
-                    } else {
-                        account.setLastFailureReason("疑似降智，连续未通过 " + account.getFailStreak() + "/" + failureThreshold + " 轮");
-                        log.warn("[降智观察] account={} failures={}/{}", label(account), account.getFailStreak(), failureThreshold);
+                String project=accountId==null?null:accounts.findById(accountId).orElseThrow().getProjectCode();
+                var reports=tasks.call(run,lease,() -> sync.sync(lease,project));
+                var available=new HashSet<String>();var errors=new ArrayList<String>();
+                for(var report:reports) { if(report.success()) available.add(report.project());else errors.add(report.message()); }
+                var targets=accounts.findAll().stream().filter(a -> a.getSourcePresent() && (a.getMonitoring() || run.isDiagnostic() && accountId!=null)
+                    && (selectedModel!=null || !a.modelsToDetect().isEmpty())
+                    && available.contains(a.getProjectCode()) && (accountId==null || accountId.equals(a.getId()))).toList();
+                long planned=targets.stream().mapToLong(a -> (selectedModel==null?a.modelsToDetect():List.of(selectedModel)).stream()
+                    .mapToLong(m -> PolicySelection.forModel(snapshot,a.getProjectCode(),m).size()).sum()).sum();
+                run.setTotalAccounts(targets.size());run.setPlannedChecks(planned);runs.save(run);
+                if(planned>settings.maxChecks()) throw new DetectionTasks.Stopped("计划 "+planned+" 次调用，超过批次调用预算 "+settings.maxChecks()+"，未开始答题");
+                var completion=new java.util.concurrent.ExecutorCompletionService<String>(workers);
+                for(var target:targets) completion.submit(() -> {
+                    tasks.checkpoint(run,lease);
+                    var account=accounts.findById(target.getId()).orElseThrow();
+                    var models=selectedModel==null?account.modelsToDetect():List.of(selectedModel);
+                    if(!run.isDiagnostic()) outbox.prepare(run,account,models,snapshot);
+                    String outcome;
+                    try {outcome=!run.isDiagnostic() && !account.getMonitoring()?"ERROR":detect(run,account,models,snapshot,lease,settings.disableFailures());}
+                    catch(AccountChanged e) {outcome="ERROR";}
+                    catch(ResponseStatusException e) {
+                        if(e.getStatusCode()!=HttpStatus.CONFLICT) throw e;
+                        outcome="ERROR"; // A manual operation on one account does not cancel unrelated accounts.
                     }
-                } else if (!fullCoverage) {
-                    // 单模型通过不能代表整个账号恢复，也不能累计全模型恢复轮次。
-                    account.setPassStreak(0); account.setFailStreak(0);
-                    account.setLastFailureReason("指定模型已通过；尚未完成全部配置模型检测，保持账号启停状态");
-                } else if (account.getDisabledByGuard()) {
-                    account.setFailStreak(0);
-                    account.setPassStreak(account.getPassStreak()+1);
-                    if (account.getPassStreak()>=settings.get().restorePasses()) {
-                        adapter.restoreIsolation(account.getExternalAccountId(), account.getGuardOperationId());
-                        account.setRemoteEnabled(true);
-                        account.setDisabledByGuard(false); account.setStatus(AccountStatus.HEALTHY);
-                        account.setLastFailureReason(null); account.setGuardOperationId(null);
-                        log.info("[能力恢复/自动启用成功] account={} passes={}", label(account), account.getPassStreak());
-                    } else {
-                        account.setStatus(AccountStatus.RECOVERING);
-                        account.setLastFailureReason("恢复观察中，尚未达到连续通过次数");
-                        log.info("[恢复观察] account={} passes={}/{}，保持隔离", label(account), account.getPassStreak(), settings.get().restorePasses());
+                    synchronized(run) {
+                        if("PASS".equals(outcome)) run.setPassedAccounts(run.getPassedAccounts()+1);
+                        else if("FAIL".equals(outcome)) run.setFailedAccounts(run.getFailedAccounts()+1);
+                        else run.setErrorAccounts(run.getErrorAccounts()+1);
+                        runs.save(run);
                     }
+                    return outcome;
+                });
+                String stopped=null; boolean internalError=false;
+                for(int finished=0;finished<targets.size();) {
+                    var future=completion.poll(1,java.util.concurrent.TimeUnit.SECONDS);
+                    if(future==null) {runs.heartbeat(id,now());continue;}
+                    finished++;
+                    try {future.get();}
+                    catch(java.util.concurrent.ExecutionException e) {
+                        if(e.getCause() instanceof DetectionTasks.Stopped) stopped=e.getCause().getMessage();
+                        else {internalError=true; tasks.stop(id); log.error("检测子任务中断 run={} error={}",id,e.getCause().getClass().getSimpleName());}
+                    }
+                }
+                if(stopped!=null || runs.isStopRequested(id)) {
+                    run.setStatus(internalError?RunStatus.FAILED:RunStatus.CANCELLED);
+                    run.setErrorMessage(internalError?"检测持久化或执行故障，已停止剩余工作":stopped==null?"用户已停止检测":stopped);
                 } else {
-                    account.setFailStreak(0); account.setPassStreak(Math.min(account.getPassStreak()+1, 1000)); account.setStatus(AccountStatus.HEALTHY);
-                    account.setLastFailureReason(null);
+                    run.setStatus(planned==0 && errors.isEmpty()?RunStatus.SKIPPED:!errors.isEmpty() || run.getErrorAccounts()>0?RunStatus.FAILED:RunStatus.SUCCEEDED);
+                    run.setErrorMessage(planned==0?"没有符合监测范围的账号或题目":errors.isEmpty()?null:String.join("；",errors));
                 }
-            } catch (AdapterException e) {
-                outcome="ERROR"; account.setLastFailureReason("状态回写未确认："+e.getMessage());
-                if (e instanceof ControlConflictException) pauseControl(account, e.getMessage());
-                log.warn("[启停未确认] account={} operation={} reason={}", label(account), account.getGuardOperationId(), e.getMessage());
-                results.save(DetectionResult.builder().id(UUID.randomUUID()).runId(runId).accountId(account.getId())
-                    .passed(false).score(account.getScore()).outcome("ERROR").reason(account.getLastFailureReason()).createdAt(now()).build());
+            } catch(DetectionTasks.Stopped e) {run.setStatus(RunStatus.CANCELLED);run.setErrorMessage(e.getMessage());}
+            catch(Exception e) {run.setStatus(RunStatus.FAILED);run.setErrorMessage("检测任务中断，已保留完成结果");log.error("检测中断 run={}",id,e);}
+            finally {
+                workers.shutdown();
+                try {while(!workers.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) runs.heartbeat(id,now());}
+                catch(InterruptedException e) {Thread.currentThread().interrupt();workers.shutdownNow();}
+                run.setFinishedAt(now());runs.save(run);
+                if("SCHEDULED".equals(run.getTriggerType())) settings.moveNextRunForward();
             }
         }
-        accounts.save(account);
-        return outcome;
+        // Alert persistence is retriable and cannot change detection outcome or skip another account.
+        try {outbox.drain();} catch(Exception e) {log.warn("告警汇总等待后台重试 run={}",id);}
+    }
+    private String detect(DetectionRun run,ManagedAccount account,List<String> models,List<CheckPolicy> snapshot,OperationLock.Lease lease,int threshold) {
+        var adapter=adapters.forProject(account.getProjectCode());
+        boolean diagnostic=run.isDiagnostic();long epoch=account.getControlEpoch();
+        var governing=snapshot.stream().filter(p -> !p.isObserveOnly()).toList();
+        boolean hasGoverning=models.stream().allMatch(m -> !PolicySelection.forModel(governing,account.getProjectCode(),m).isEmpty());
+        boolean controls=!diagnostic && account.getMonitoring() && !account.isObserveOnly() && hasGoverning && (account.getRemoteEnabled() || account.getDisabledByGuard() || account.getGuardOperationId()!=null);
+        String fp=PolicySelection.fingerprint(String.join("\n",models.stream().sorted().toList()),governing.stream()
+            .filter(p -> models.stream().anyMatch(m -> PolicySelection.applies(p,account.getProjectCode(),m))).toList());
+        if(!diagnostic) {
+            if(!fp.equals(account.getEvaluationFingerprint()) || account.getLastQualityAt()!=null && settings.stale(account.getLastQualityAt())) {
+                account.setPassStreak(0);account.setFailStreak(0);account.setEvaluationFingerprint(fp);
+            }
+            try(var accountLease=lock.acquireAccount(account.getId())) {
+                checkEpoch(account,epoch);tasks.checkpoint(run,lease);
+                try {if(controls && !reconcileIsolation(adapter,account)) {accounts.save(account);return "ERROR";}}
+                catch(AdapterException e) {account.setLastFailureReason(e.getMessage());account.setLastOutcome("ERROR");account.setConsecutiveErrors(account.getConsecutiveErrors()+1);account.setStatus(AccountStatus.ERROR);accounts.save(account);return "ERROR";}
+            }
+        }
+        var tally=new CheckTally();
+        var checks=new ArrayList<java.util.function.Supplier<CheckReply>>();
+        // Interleave models so the first four slots cover four models even with multiple questions.
+        var byModel=models.stream().map(m -> PolicySelection.forModel(snapshot,account.getProjectCode(),m)).toList();
+        int questionCount=byModel.stream().mapToInt(List::size).max().orElse(0);
+        for(int question=0;question<questionCount;question++) for(int modelIndex=0;modelIndex<models.size();modelIndex++) {
+            if(question>=byModel.get(modelIndex).size()) continue;
+            String model=models.get(modelIndex);var policy=byModel.get(modelIndex).get(question);
+            checks.add(() -> askQuestion(run,account,epoch,model,policy,adapter,lease));
+        }
+        tasks.forEachConcurrent(run,lease,checks,reply -> {
+            checkEpoch(account,epoch);
+            var result=reply.result();var error=reply.error();
+            boolean quality=!reply.policy().isObserveOnly();
+            if(error==null) {
+                if(controls && tally.controlVersion!=null && !tally.controlVersion.equals(reply.controlVersion())) {
+                    error=new ControlConflictException("答题期间账号启停状态发生变化，自动管控已暂停");
+                    result.setPassed(false);result.setScore(0);result.setOutcome("ERROR");result.setReason(error.getMessage());
+                } else tally.controlVersion=reply.controlVersion();
+            }
+            tally.total++;if(quality) tally.qualityTotal++;
+            if(error==null && result.getPassed()) {tally.passed++;if(quality) tally.qualityPassed++;}
+            if(error!=null && quality && tally.problem==null) tally.problem="模型 "+result.getModel()+"："+error.getMessage();
+            tally.latency=(int)Math.min(Integer.MAX_VALUE,(long)tally.latency+result.getLatencyMs());
+            results.save(result);progress(run);
+            if(error instanceof ControlConflictException && !diagnostic) {
+                try(var accountLease=lock.acquireAccount(account.getId())) {checkEpoch(account,epoch);pauseControl(account,error.getMessage());accounts.save(account);}
+                throw new AccountChanged(); // Cancels remaining checks before any automatic control.
+            }
+        });
+        int passed=tally.passed,total=tally.total,qualityPassed=tally.qualityPassed,qualityTotal=tally.qualityTotal,latency=tally.latency;
+        String problem=tally.problem,controlVersion=tally.controlVersion;
+        tasks.checkpoint(run,lease);
+        if(diagnostic) return total==0?"ERROR":results.findByRunIdAndAccountIdOrderByCreatedAtAsc(run.getId(),account.getId()).stream().anyMatch(r -> "ERROR".equals(r.getOutcome()))?"ERROR":passed==total?"PASS":"FAIL";
+        try(var accountLease=lock.acquireAccount(account.getId())) {
+            tasks.checkpoint(run,lease);checkEpoch(account,epoch);
+            account.setCheckCount(account.getCheckCount()+1);account.setLastCheckAt(now());account.setLatencyMs(latency);account.setNextCheckAt(null);
+            String outcome;
+            if(problem!=null || qualityTotal==0) {
+                outcome="ERROR";account.setPassStreak(0); // An inconclusive round pauses failure accumulation; it does not erase evidence.
+                account.setConsecutiveErrors(account.getConsecutiveErrors()+1);account.setStatus(AccountStatus.ERROR);
+                account.setLastFailureReason(problem==null?"当前范围没有正式题目，请先验证试运行题再启用管控":problem);
+            } else {
+                boolean ok=qualityPassed==qualityTotal;outcome=ok?"PASS":"FAIL";
+                account.setScore(100*qualityPassed/qualityTotal);account.setLastValidCheckAt(now());account.setLastQualityAt(now());account.setConsecutiveErrors(0);
+                try {
+                    if(!ok) {
+                        account.setPassStreak(0);account.setFailStreak(Math.min(1000,account.getFailStreak()+1));account.setStatus(AccountStatus.WATCHING);
+                        account.setLastFailureReason("本题库未通过，连续 "+account.getFailStreak()+"/"+threshold+" 轮"+(controls?"":"；仅观察，不执行启停"));
+                        if(controls && account.getDisabledByGuard()) account.setStatus(AccountStatus.DEGRADED);
+                        else if(controls && account.getFailStreak()>=threshold) {
+                            tasks.checkpoint(run,lease);
+                            if(account.getGuardOperationId()==null) account.setGuardOperationId(UUID.randomUUID().toString());
+                            account.setLastFailureReason("已请求隔离，等待远端确认");accounts.save(account);
+                            adapter.isolate(account.getExternalAccountId(),account.getGuardOperationId(),controlVersion);
+                            account.setRemoteEnabled(false);account.setDisabledByGuard(true);account.setStatus(AccountStatus.DEGRADED);account.setLastFailureReason("题库未通过，远端已确认自动隔离");log.warn("[自动禁用成功] account={} operation={}",label(account),account.getGuardOperationId());
+                        }
+                    } else {
+                        account.setFailStreak(0);account.setPassStreak(Math.min(1000,account.getPassStreak()+1));
+                        if(account.getDisabledByGuard()) {
+                            account.setStatus(AccountStatus.RECOVERING);log.info("[恢复观察] account={} passes={}",label(account),account.getPassStreak());account.setLastFailureReason(controls?"恢复观察中，保持隔离":"全部通过；仅观察，保持远端状态");
+                            if(controls && account.getPassStreak()>=settings.get().restorePasses()) {
+                                tasks.checkpoint(run,lease);adapter.restoreIsolation(account.getExternalAccountId(),account.getGuardOperationId());
+                                account.setRemoteEnabled(true);account.setDisabledByGuard(false);account.setGuardOperationId(null);account.setStatus(AccountStatus.HEALTHY);account.setLastFailureReason(null);log.info("[能力恢复/自动启用成功] account={}",label(account));
+                            }
+                        } else {account.setStatus(AccountStatus.HEALTHY);account.setLastFailureReason(null);}
+                    }
+                } catch(AdapterException e) {
+                    outcome="ERROR";account.setLastFailureReason("状态回写未确认："+e.getMessage());account.setStatus(AccountStatus.ERROR);
+                    if(e instanceof ControlConflictException) pauseControl(account,e.getMessage());
+                    results.save(DetectionResult.builder().id(UUID.randomUUID()).runId(run.getId()).accountId(account.getId()).passed(false).score(account.getScore()).outcome("ERROR").reason(account.getLastFailureReason()).createdAt(now()).build());
+                }
+            }
+            account.setLastOutcome(outcome);accounts.save(account);return outcome;
+        }
+    }
+    private record CheckReply(CheckPolicy policy,DetectionResult result,String controlVersion,AdapterException error) {}
+    private static class CheckTally {
+        int passed,total,qualityPassed,qualityTotal,latency;
+        String problem,controlVersion;
+    }
+    private CheckReply askQuestion(DetectionRun run,ManagedAccount account,long epoch,String model,
+            CheckPolicy policy,ProjectAdapter adapter,OperationLock.Lease lease) {
+        tasks.pace(account.getProjectCode());
+        tasks.checkpoint(run,lease);checkEpoch(account,epoch);
+        var result=DetectionResult.builder().id(UUID.randomUUID()).runId(run.getId()).accountId(account.getId())
+            .policyId(policy.getId()).model(model).question(policy.getTitle()).expectedAnswer(policy.getExpectedAnswer())
+            .matchMode(policy.getMatchMode()).createdAt(now());
+        long started=System.nanoTime();
+        try {
+            var answer=adapter.ask(account.getExternalAccountId(),model,policy.getTitle());
+            boolean ok=evaluator.passes(answer.text(),policy.getExpectedAnswer(),policy.getMatchMode(),policy.getTolerance());
+            if(!ok) log.warn("[题目未通过/疑似降智] account={} model={} policy={}",label(account),model,policy.getId());
+            return new CheckReply(policy,result.passed(ok).score(ok?100:0).outcome(ok?"PASS":"FAIL")
+                .latencyMs(answer.latencyMs()).answerExcerpt(excerpt(answer.text()))
+                .reason(ok?null:policy.isObserveOnly()?"试运行题未通过，不参与启停":"回答未匹配标准答案").build(),answer.controlVersion(),null);
+        } catch(AdapterException e) {
+            int elapsed=(int)Math.min(Integer.MAX_VALUE,(System.nanoTime()-started)/1_000_000);
+            return new CheckReply(policy,result.passed(false).score(0).outcome("ERROR").latencyMs(elapsed).reason(e.getMessage()).build(),null,e);
+        }
+    }
+    private void progress(DetectionRun run) {
+        synchronized(run) {run.setCompletedChecks(run.getCompletedChecks()+1);runs.save(run);runs.heartbeat(run.getId(),now());}
+    }
+    private static class AccountChanged extends RuntimeException {}
+    private void checkEpoch(ManagedAccount account,long epoch) {
+        if(accounts.findById(account.getId()).orElseThrow().getControlEpoch()!=epoch)
+            throw new AccountChanged();
     }
     private boolean reconcileIsolation(ProjectAdapter adapter, ManagedAccount account) {
         if (!adapter.supportsIsolationReceipts()) return true;
         if (account.getGuardOperationId() == null) {
             if (!account.getDisabledByGuard()) return true;
-            pauseControl(account, "缺少 CPR 隔离回执，请手工确认后恢复监测");
+            pauseControl(account, adapter.projectCode()+" 缺少隔离回执，请手工确认后恢复监测");
             return false;
         }
         switch (adapter.isolationState(account.getExternalAccountId(), account.getGuardOperationId())) {
             case ISOLATED -> {
                 if (!account.getDisabledByGuard()) {
                     account.setStatus(AccountStatus.DEGRADED);
-                    log.warn("[隔离对账确认] account={} CPR 已自动禁用", label(account));
+                    log.warn("[隔离对账确认] account={} 上游已确认隔离", label(account));
                 }
                 account.setDisabledByGuard(true);
                 account.setRemoteEnabled(false);
@@ -254,20 +290,21 @@ public class DetectionService {
             case RESTORED -> {
                 account.setRemoteEnabled(true);
                 account.setDisabledByGuard(false); account.setGuardOperationId(null); account.setStatus(AccountStatus.HEALTHY);
-                log.info("[恢复对账确认] account={} CPR 已自动启用", label(account));
+                log.info("[恢复对账确认] account={} 上游已确认恢复", label(account));
             }
             case NONE -> { account.setGuardOperationId(null); account.setDisabledByGuard(false); account.setRemoteEnabled(true); }
             case CONFLICT -> {
-                pauseControl(account, "CPR 启停已被其他操作改变或隔离回执失效，请手工确认后恢复监测");
+                pauseControl(account, adapter.projectCode()+" 启停已被其他操作改变或隔离回执失效，请手工确认后恢复监测");
                 return false;
             }
         }
         return true;
     }
     private void pauseControl(ManagedAccount account, String reason) {
+        account.setPauseCause("CONFLICT");
         account.setMonitoring(false); account.setDisabledByGuard(false); account.setGuardOperationId(null);
         account.setPassStreak(0); account.setFailStreak(0); account.setStatus(AccountStatus.DISABLED);
-        account.setLastFailureReason(reason); account.setNextCheckAt(null);
+        account.setLastFailureReason(reason); account.setPauseReason(reason); account.setControlEpoch(account.getControlEpoch()+1); account.setNextCheckAt(null);
         log.warn("[自动管控暂停] account={} reason={}", label(account), reason);
     }
     private String label(ManagedAccount account) {
@@ -295,6 +332,25 @@ public class DetectionService {
     public RunDtos.RunResponse latest() { return history().stream().findFirst().orElse(null); }
     public List<RunDtos.RunResponse> history() { return runs.findTop20ByOrderByStartedAtDesc().stream().map(this::toResponse).toList(); }
     public List<DetectionResult> results(UUID id) { return results.findByRunIdOrderByCreatedAtAsc(id); }
+    public Object resultPage(UUID id,int page,String outcome,String search) {
+        if(page<1 || page>100000 || search.length()>200 || !Set.of("","PASS","FAIL","ERROR").contains(outcome)) throw new IllegalArgumentException("查询条件无效");
+        org.springframework.data.jpa.domain.Specification<DetectionResult> filter=(root,query,cb) -> {
+            var predicates=new ArrayList<jakarta.persistence.criteria.Predicate>();predicates.add(cb.equal(root.get("runId"),id));
+            if(!outcome.isBlank()) predicates.add(cb.equal(root.get("outcome"),outcome));
+            if(!search.isBlank()) {
+                String pattern="%"+search.toLowerCase(Locale.ROOT).replace("\\","\\\\").replace("%","\\%").replace("_","\\_")+"%";
+                var parts=new ArrayList<jakarta.persistence.criteria.Predicate>();
+                for(String field:List.of("model","question","answerExcerpt","reason")) parts.add(cb.like(cb.lower(root.get(field)),pattern,'\\'));
+                try {parts.add(cb.equal(root.get("accountId"),UUID.fromString(search)));} catch(IllegalArgumentException ignored) {}
+                var owner=query.subquery(Integer.class);var a=owner.from(ManagedAccount.class);
+                owner.select(cb.literal(1)).where(cb.equal(a.get("id"),root.get("accountId")),cb.or(cb.like(cb.lower(a.get("emailMasked")),pattern,'\\'),cb.like(cb.lower(a.get("externalAccountId")),pattern,'\\')));
+                parts.add(cb.exists(owner));predicates.add(cb.or(parts.toArray(jakarta.persistence.criteria.Predicate[]::new)));
+            }
+            return cb.and(predicates.toArray(jakarta.persistence.criteria.Predicate[]::new));
+        };
+        var found=results.findAll(filter,org.springframework.data.domain.PageRequest.of(page-1,20,org.springframework.data.domain.Sort.by("createdAt","id")));
+        return Map.of("items",found.getContent(),"total",found.getTotalElements(),"page",page,"totalPages",found.getTotalPages(),"run",toResponse(runs.findById(id).orElseThrow()));
+    }
     public RunDtos.RunPage search(int page, int pageSize, RunStatus status, String triggerType,
             String project, String account, String outcome, OffsetDateTime from, OffsetDateTime to) {
         if (page < 1 || pageSize < 1 || pageSize > 100) throw new IllegalArgumentException("页码从 1 开始，每页支持 1–100 条记录");
@@ -347,7 +403,7 @@ public class DetectionService {
         return new RunDtos.RunResponse(run.getId(),run.getTriggerType(),run.getStatus(),run.getTotalAccounts(),
             run.getPassedAccounts(),run.getFailedAccounts(),run.getErrorAccounts(),run.getErrorMessage(),run.getStartedAt(),run.getFinishedAt(),
             Math.max(0, java.time.Duration.between(run.getStartedAt(), run.getFinishedAt() == null ? now() : run.getFinishedAt()).toMillis()),
-            run.getPlannedChecks(),run.getCompletedChecks());
+            run.getPlannedChecks(),run.getCompletedChecks(),run.isStopRequested(),run.isDiagnostic());
     }
     private OffsetDateTime now() { return OffsetDateTime.now(java.time.ZoneOffset.UTC); }
 }
