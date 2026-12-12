@@ -1,5 +1,7 @@
 # 青鸟塔台 · 青鸟 API 运营控制台
 
+[青鸟获客模块](docs/huoke-module.md)：源代码和测试在 `modules/huoke/`。组合预览通过塔台导航进入 `/huoke/`，不依赖旧获客站。
+
 Java 17 + Spring Boot 3 后端，原生 JavaScript 前端，页面由同一个 Java 服务提供。
 正式模式使用 PostgreSQL 保存配置与检测记录，Redis 保存登录会话。支持复用已有中间件实例，但 PostgreSQL 必须创建独立的 `poolguard` 数据库，不能直接指向 sub2api / codex-proxy-rs 的业务库。
 

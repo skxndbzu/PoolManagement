@@ -14,3 +14,7 @@ logs/
 data/credentials.key
 backend/data/credentials.key
 /backend/config/application-live.yml
+/modules/huoke/frontend/node_modules/
+/modules/huoke/frontend/dist/
+__pycache__/
+.pytest_cache/

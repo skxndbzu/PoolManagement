@@ -1,0 +1,17 @@
+:80 {
+	@module path /huoke
+	redir @module /huoke/ 308
+	handle /huoke/embed {
+		rewrite * /
+		reverse_proxy huoke:8000 {
+			header_down Content-Security-Policy "frame-ancestors 'none'" "frame-ancestors 'self'"
+			header_down X-Frame-Options SAMEORIGIN
+		}
+	}
+	handle_path /huoke/* {
+		reverse_proxy huoke:8000
+	}
+	handle {
+		reverse_proxy tower:8090
+	}
+}

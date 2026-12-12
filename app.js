@@ -13,6 +13,7 @@ const navigation = [
   ...workspaces,
   { key: 'checks', label: '检测策略', icon: 'sliders' },
   { key: 'history', label: '检测记录', icon: 'clock' },
+  { key: 'huoke', label: '获客工作台', icon: 'users' },
   { key: 'settings', label: '系统设置', icon: 'sliders' },
   { key: 'integration', label: '接入标准', icon: 'book' },
 ];
@@ -206,6 +207,11 @@ function bindStopButtons(root=document) { root.querySelectorAll('[data-stop-run]
 async function refreshAccountPage() { try {await loadData(false);render();} catch(error) {notice(error.message,true);} }
 
 function render() {
+  if (state.loggedIn && state.currentView === 'huoke' && renderedView === 'huoke'
+      && document.querySelector('iframe[title="获客工作台"]')) {
+    refreshLiveStatus();
+    return;
+  }
   const focused = document.activeElement;
   const focusKey = focused && document.querySelector('#app')?.contains(focused) ? focused.id ? `#${CSS.escape(focused.id)}` : ['view','accountDetail','editModels','runId'].find(key => focused.dataset[key]) : null;
   const focusSelector = focusKey?.startsWith('#') ? focusKey : focusKey ? `[data-${focusKey.replace(/[A-Z]/g, c => '-'+c.toLowerCase())}="${CSS.escape(focused.dataset[focusKey])}"]` : null;
@@ -264,13 +270,17 @@ function loginTemplate() {
   </main>`;
 }
 
+function acquisitionView() {
+  return `<iframe title="获客工作台" src="/huoke/embed" style="display:block;width:100%;height:max(540px,calc(100dvh - 108px));border:0"></iframe>`;
+}
+
 function dashboardTemplate() {
   const active = state.currentView;
   const title = navigation.find(item => item.key === active).label;
   const views = {
     overview: overviewView, accounts: accountsView, checks: checksView, history: historyView,
     alerts: () => alertsView(state.accountCatalog, state.projects), finance: financeView,
-    integration: integrationStandardView, settings: settingsView,
+    integration: integrationStandardView, settings: settingsView, huoke: acquisitionView,
   };
   return `<a class="skip-link" href="#main-view">跳到主要内容</a>
   <main class="app-shell">
