@@ -14,6 +14,7 @@ DATA = {
     '/overview': {'role': 'reviewer', 'paused': True, 'real_send_enabled': False,
                   'cost': {'estimated_usd': 0, 'unresolved_reserved_usd': 0},
                   'product': {'unknown': []}, 'integrations': {}},
+    '/auth/mode': {'tower': True},
     '/auth/status': {'password_configured': True}, '/leads': [], '/messages': [],
     '/activity': {'runs': [], 'events': []}, '/workspace/metrics': METRICS,
     '/workspace/leads': {'items': [], 'total': 0, 'sources': []},
@@ -33,10 +34,15 @@ with sync_playwright() as p:
             writes.append(route.request.url)
             return route.abort()
         path = urlsplit(route.request.url).path.split('/api', 1)[1]
+        if path != '/auth/mode' and route.request.headers.get('authorization') != 'Bearer fixture':
+            return route.fulfill(status=401, content_type='text/html', body='<html>Unauthorized</html>')
         route.fulfill(json=DATA.get(path, []))
 
     page.route('**/huoke/api/**', api)
     page.goto(URL, wait_until='domcontentloaded')
+    expect(page.get_by_role('link', name='返回塔台登录')).to_have_attribute('href', '/?from=huoke#huoke')
+    page.evaluate("sessionStorage.setItem('poolguard-token', 'fixture')")
+    page.reload()
     expect(page.get_by_role('heading', name='今日待办', exact=True)).to_be_visible()
     expect(page.locator('aside')).to_have_count(0)
     expect(page.get_by_role('button', name='恢复已审核队列')).not_to_be_visible()
@@ -64,12 +70,12 @@ with sync_playwright() as p:
         expect(page.get_by_role('heading', name='Linux.do')).to_be_visible()
         expect(page.get_by_role('heading', name='QQ', exact=True)).not_to_be_visible()
         page.get_by_role('button', name='社交与导入').click()
-        expect(page.get_by_role('heading', name='QQ', exact=True)).to_be_visible()
+        expect(page.get_by_role('heading', name='QQ · 旧版执行器', exact=True)).to_be_visible()
         expect(page.get_by_role('heading', name='Linux.do')).not_to_be_visible()
         page.get_by_role('button', name='运行记录').click()
         expect(page.get_by_text('暂无采集运行记录')).to_be_visible()
         nav.get_by_role('button', name='工作台设置').click()
-        page.get_by_role('button', name='成本与限额').click()
+        page.get_by_role('button', name='产品信息').click()
         expect(page.get_by_role('heading', name='运行成本与限额')).to_be_visible()
         page.get_by_role('button', name='效果统计').click()
         expect(page.get_by_role('heading', name='渠道质量与转化')).to_be_visible()

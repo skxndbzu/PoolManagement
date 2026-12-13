@@ -1,4 +1,6 @@
 import ipaddress
+import json
+import time
 import os
 from pathlib import Path
 import re
@@ -10,7 +12,7 @@ import httpx
 from fastapi import Depends, HTTPException
 from pydantic import Field
 from sqlalchemy import select
-from .db import Session, ModelProvider, locked_control, event, now
+from .db import Session, ModelProvider, SourcePolicy, locked_control, event, now
 from .config import settings
 from .schemas import Strict
 
@@ -59,7 +61,7 @@ def model_settings():
 
 
 def public_provider(p):
-    return {k: getattr(p, k) for k in ('id','name','base_url','model','input_price','output_price','cached_price','price_source','allow_http','active','version','probe_status','probed_at','analysis_verified')} | {'key_configured': bool(p.secret_ref)}
+    return {k: getattr(p, k) for k in ('id','name','base_url','model','allow_http','active','version','probe_status','probed_at','analysis_verified')} | {'key_configured': bool(p.secret_ref)}
 
 
 class ProviderInput(Strict):
@@ -68,20 +70,97 @@ class ProviderInput(Strict):
     base_url: str = Field(max_length=1000)
     model: str = Field(min_length=1, max_length=150)
     api_key: str = Field(default='', max_length=500)
-    input_price: float = Field(gt=0, le=1000)
-    output_price: float = Field(gt=0, le=1000)
-    cached_price: float = Field(ge=0, le=1000)
-    price_source: str = Field(min_length=5, max_length=1000)
+    # Accept price fields from older clients. New calls are billed in New API.
+    input_price: float | None = None
+    output_price: float | None = None
+    cached_price: float | None = None
+    price_source: str = ''
     allow_http: bool = False
+
+
+NEWAPI_BASE = 'https://bluebirdapi.com/v1'
+ROUTE_POLICY = 'model:newapi-channel'
+
+
+def channel_catalog():
+    path = Path(settings().secret_store_path) / 'newapi-channels.json'
+    try:
+        if time.time() - path.stat().st_mtime > 180:
+            raise ValueError('stale')
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise HTTPException(503, 'New API 渠道列表尚未同步，请稍后刷新') from None
+
+
+class ChannelSelection(Strict):
+    channel_id: int = Field(gt=0)
+    model: str = Field(min_length=1, max_length=150)
+    api_key: str = Field(default='', max_length=500)
+    input_price: float | None = Field(default=None, gt=0, le=1000)
+    output_price: float | None = Field(default=None, gt=0, le=1000)
+    version: int = Field(ge=0)
+
+
+def configure_channel(data):
+    channels = channel_catalog()
+    channel = next((c for c in channels if c['id'] == data.channel_id), None)
+    if not channel or data.model not in channel['models']:
+        raise HTTPException(409, '所选渠道或模型已不可用，请刷新列表')
+    with Session() as s:
+        route = s.get(SourcePolicy, ROUTE_POLICY)
+        previous = s.get(ModelProvider, route.options['provider']) if route else None
+        key = data.api_key.strip()
+        if not key and previous:
+            key = read_secret(previous.secret_ref).rsplit('-', 1)[0]
+    if not re.fullmatch(r'(?:sk-)?[a-zA-Z0-9]+', key):
+        raise HTTPException(422, '请填写管理员账号下签发的 New API 推理令牌')
+    pinned = f'{key}-{data.channel_id}'
+    try:
+        with httpx.Client(timeout=12, trust_env=False) as client:
+            response = client.get(NEWAPI_BASE + '/models', headers={'Authorization': 'Bearer ' + pinned})
+            response.raise_for_status()
+            available = {item['id'] for item in response.json()['data']}
+        if data.model not in available:
+            raise HTTPException(422, '令牌可用模型中没有所选模型，请核对令牌分组和模型权限')
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        raise HTTPException(422, 'New API 未通过令牌验证，请检查推理令牌、固定渠道权限和网络') from None
+    with Session.begin() as s:
+        locked_control(s)
+        route = s.get(SourcePolicy, ROUTE_POLICY)
+        if (route.version if route else 0) != data.version:
+            raise HTTPException(409, '配置已更新，请重新打开设置')
+        if not route:
+            route = SourcePolicy(channel=ROUTE_POLICY, version=0)
+            s.add(route)
+            p = ModelProvider()
+            s.add(p)
+        else:
+            p = s.get(ModelProvider, route.options['provider'])
+        for other in s.scalars(select(ModelProvider).where(ModelProvider.active.is_(True))
+                               .execution_options(autoflush=False)):
+            other.active = False
+        p.name = f"New API · #{channel['id']} {channel['name']}"
+        p.base_url, p.model, p.allow_http = NEWAPI_BASE, data.model, False
+        p.secret_ref = write_secret(pinned)
+        p.input_price, p.output_price, p.cached_price = 0, 0, 0
+        p.price_source = ''
+        p.version, p.active = data.version + 1, True
+        p.probe_status, p.probed_at, p.analysis_verified = 'models_verified', now(), False
+        s.flush()
+        route.options = {'provider': p.id, 'channel_id': channel['id']}
+        route.version = p.version
+        event(s, 'newapi_model_selected', p.id, channel=channel['id'], model=data.model)
+        return {'ok': True}
 
 
 def save_provider(data, provider_id=None):
     base = validate_endpoint(data.base_url, data.allow_http)
-    if data.cached_price > data.input_price:
-        raise HTTPException(422, '缓存输入单价不能高于输入单价')
     with Session.begin() as s:
         locked_control(s)
         p = s.get(ModelProvider, provider_id) if provider_id else None
+        route = s.get(SourcePolicy, ROUTE_POLICY)
+        if provider_id and route and route.options.get('provider') == provider_id:
+            raise HTTPException(409, '请从 New API 渠道选择器修改此配置')
         if provider_id and (not p or data.version != p.version):
             raise HTTPException(409, '配置版本已变化，请刷新')
         if not p:
@@ -91,7 +170,9 @@ def save_provider(data, provider_id=None):
             s.add(p)
         elif data.api_key.strip():
             p.secret_ref = write_secret(data.api_key)
-        for k in ('name','model','input_price','output_price','cached_price','price_source','allow_http'):
+        if not provider_id:
+            p.input_price, p.output_price, p.cached_price, p.price_source = 0, 0, 0, ''
+        for k in ('name','model','allow_http'):
             setattr(p, k, getattr(data, k))
         p.base_url, p.version = base, data.version + 1
         # Require re-verification after edits before using changed credentials/endpoints.
@@ -148,6 +229,20 @@ def activate_provider(provider_id):
 
 
 def register_providers(app, role, reviewer):
+    from .lead_prompts import register_prompts
+    register_prompts(app, reviewer)
+
+    @app.get('/api/providers/newapi')
+    def channels(actor=Depends(reviewer)):
+        with Session() as s:
+            route = s.get(SourcePolicy, ROUTE_POLICY)
+            return {'channels': channel_catalog(), 'version': route.version if route else 0,
+                    'selection': route.options if route else {}}
+
+    @app.post('/api/providers/newapi')
+    def select_channel(data: ChannelSelection, actor=Depends(reviewer)):
+        return configure_channel(data)
+
     @app.get('/api/providers')
     def listing(actor=Depends(role)):
         with Session() as s:

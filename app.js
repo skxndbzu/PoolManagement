@@ -1,4 +1,4 @@
-import { loadFinance, financeView, bindFinanceEvents, clearFinance } from './finance.js?v=ops-1212';
+import { loadFinance, financeView, bindFinanceEvents, clearFinance } from './finance.js?v=recharge-1213';
 import { loadIntegrationStandard, integrationStandardView, bindIntegrationStandardEvents } from './integration-standard.js';
 import { loadAlerts, alertsView, bindAlertEvents, hasAlertDraft } from './alerts.js?v=ops-1212-accounts';
 
@@ -296,7 +296,7 @@ function chartDistanceFromEnd(chart) {
 }
 function liveStatusView() {
   const run = state.history.find(r => r.status === 'RUNNING') || state.history[0];
-  return `<span class="environment-tag ${state.mode === 'DEMO' ? 'demo' : ''}">${state.mode === 'DEMO' ? '演示环境' : '实时接入'}</span><span id="activity-status" role="status"></span>${run ? `<button class="run-indicator ${state.running ? 'running' : ''}" data-run-id="${run.id}">${icon(state.running ? 'pulse' : 'check')}<span>${state.running ? `${run.stopRequested ? '正在停止' : '检测中'} · ${run.completedChecks ?? 0} / ${run.plannedChecks ?? '—'} 题` : '最近检测详情'}</span>${icon('arrow')}</button>` : ''}`;
+  return `<span class="environment-tag ${state.mode === 'DEMO' ? 'demo' : ''}">${state.mode === 'DEMO' ? '演示环境' : '实时接入'}</span><span id="activity-status" role="status"></span>${state.currentView !== 'finance' && run ? `<button class="run-indicator ${state.running ? 'running' : ''}" data-run-id="${run.id}">${icon(state.running ? 'pulse' : 'check')}<span>${state.running ? `${run.stopRequested ? '正在停止' : '检测中'} · ${run.completedChecks ?? 0} / ${run.plannedChecks ?? '—'} 题` : '最近检测详情'}</span>${icon('arrow')}</button>` : ''}`;
 }
 function refreshLiveStatus() {
   const el = document.querySelector('#live-status');

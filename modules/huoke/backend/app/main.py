@@ -82,6 +82,11 @@ async def headers(request, call_next):
     return response
 
 
+@app.get('/api/auth/mode')
+def auth_mode():
+    return {'tower': False}
+
+
 @app.get('/healthz')
 def health():
     try:
@@ -96,16 +101,11 @@ def health():
 def overview(actor=Depends(role)):
     with Session() as s:
         control = get(s, Control, 1)
-        calls = list(s.scalars(select(AnalysisCall)))
         return {
             'role': actor, 'paused': control.paused, 'product': control.product,
             'real_send_enabled': settings().real_send_enabled,
             'counts': {table.__tablename__: s.scalar(select(func.count()).select_from(table)) for table in (Lead, Contact, Message)},
             'message_statuses': dict(s.execute(select(Message.status, func.count()).group_by(Message.status)).all()),
-            'cost': {'estimated_usd': sum(c.estimated_usd or 0 for c in calls),
-                'unresolved_reserved_usd': sum(c.reserved_usd for c in calls if c.estimated_usd is None),
-                'model_calls': len(calls), 'development_cost': '未知：未取得 Codex 计费数据',
-                'daily_budget': settings().ai_daily_budget, 'monthly_budget': settings().ai_monthly_budget},
             'integrations': {'ai': 'configured_unverified' if configured() else 'not_configured',
                 'smtp': smtp_status(s),
                 'inbox': 'not_connected', 'conversion': 'not_connected'},
@@ -357,6 +357,8 @@ register_login(app, reviewer)
 register_sources(app, role)
 register_providers(app, role, reviewer)
 register_social(app, role, reviewer)
+from .group_inbox import register_groups
+register_groups(app, reviewer)
 
 static = Path(__file__).parent / 'static'
 if static.exists():

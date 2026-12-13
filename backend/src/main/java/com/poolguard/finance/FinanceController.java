@@ -65,6 +65,29 @@ public class FinanceController {
         return result;
     }
 
+    @PostMapping("/liandong/browser-statement")
+    public Map<String,Integer> browserStatement(@RequestBody FinanceService.BrowserStatement statement) {
+        int count=finance.importBrowserStatement(statement);
+        audit.record("SYNC_LIANDONG_BROWSER","liandong",statement.day()+" 同步订单 "+count+" 笔");
+        return Map.of("orders",count);
+    }
+
+    @PutMapping("/rates")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void saveRate(@RequestBody FinanceService.DailyRate rate) {
+        finance.saveRate(rate);
+        audit.record("SET_FINANCE_RATE", Long.toString(rate.channelId()), rate.model() + " " + rate.effectiveDate()
+            + " 采购价 " + rate.costPerMillionTokens());
+    }
+
+    @PutMapping("/channel-policy")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void saveChannelPolicy(@RequestBody FinanceService.ChannelPolicy policy) {
+        finance.saveChannelPolicy(policy);
+        audit.record("SET_FINANCE_CHANNEL_POLICY", Long.toString(policy.channelId()), policy.effectiveDate()
+            + (policy.free() ? " 上游免费" : " 实付 1 元到账 " + policy.unitsPerYuan() + " 刀"));
+    }
+
     @PostMapping("/issues/acknowledge")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void acknowledge(@RequestBody Map<String, String> body) {

@@ -63,6 +63,26 @@ services:
       interval: 5s
       timeout: 4s
       retries: 20
+  huoke-groups:
+    profiles: [huoke-groups]
+    image: '${HUOKE_MODULE_IMAGE:-bluebird-huoke:local}'
+    pull_policy: never
+    environment:
+      DATABASE_URL: 'postgresql+psycopg://huoke:${HUOKE_DB_PASSWORD:?required}@huoke-db:5432/huoke'
+      SECRET_STORE_PATH: /app/secrets
+      REAL_SEND_ENABLED: 'false'
+      SOURCE_ENABLED: 'false'
+      ONEBOT_URL: '${ONEBOT_URL:-}'
+      ONEBOT_TOKEN: '${ONEBOT_TOKEN:-}'
+      ONEBOT_EVENT_SECRET: '${ONEBOT_EVENT_SECRET:-}'
+      WECHAT_URL: '${WECHAT_URL:-}'
+      WECHAT_TOKEN: '${WECHAT_TOKEN:-}'
+      WECHAT_ACCOUNT: '${WECHAT_ACCOUNT:-}'
+      TG_TOKEN: '${TG_TOKEN:-}'
+    volumes: ['huoke_secrets:/app/secrets:ro']
+    command: [python, -m, app.group_worker]
+    depends_on:
+      huoke: {condition: service_healthy}
   huoke-worker:
     profiles: [huoke-jobs]
     image: '${HUOKE_MODULE_IMAGE:-bluebird-huoke:local}'

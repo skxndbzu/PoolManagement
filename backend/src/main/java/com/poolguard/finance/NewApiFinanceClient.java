@@ -43,15 +43,23 @@ public final class NewApiFinanceClient {
     public String source() { return source; }
     public boolean enabled() { return enabled; }
 
-    record Wallet(long id, long quota) {}
+    record Wallet(long id, long quota, String username) {
+        Wallet(long id, long quota) { this(id, quota, null); }
+    }
     record Redemption(long id, long userId, long quota, long at, int status, String fingerprint) {}
     record TopUp(long id, long userId, long at) {}
-    record Usage(String key, long userId, long quota, String billing, long tokens, long at) {}
-    record Audit(String key, Long userId, long actor, String action, long at) {}
+    record Usage(String key, long userId, long quota, String billing, long tokens, long at,
+                 long channel, String model, boolean probe) {}
+    record Audit(String key, Long userId, long actor, String action, long at, Long before, Long after) {
+        boolean manualCredit() {
+            return action.equals("user.quota_add") || (action.equals("user.quota_override")
+                && (before == null || after == null || after > before));
+        }
+    }
 
     List<Wallet> wallets() {
         return list("/api/user/?sort_by=id&sort_order=desc", row -> Long.toString(positive(row, "id")),
-            row -> new Wallet(positive(row, "id"), integer(row, "quota")));
+            row -> new Wallet(positive(row, "id"), integer(row, "quota"), row.path("username").asText("").strip()));
     }
 
     List<Redemption> redemptions() {
@@ -94,7 +102,9 @@ public final class NewApiFinanceClient {
                     : digest(request + ":" + id + ":" + at + ":" + row.path("upstream_request_id").asText()
                         + ":" + row.path("token_id").asText() + ":" + quota);
                 long tokens = Math.addExact(integer(row, "prompt_tokens"), integer(row, "completion_tokens"));
-                return new Usage(key, id, quota, billing, tokens, at);
+                boolean probe = row.path("token_id").asLong(-1) == 0 && "Model test".equals(row.path("token_name").asText());
+                return new Usage(key, id, quota, billing, tokens, at, row.path("channel").asLong(0),
+                    row.path("model_name").asText(""), probe);
             });
         var seen = new HashSet<String>();
         for (var entry : events) {
@@ -107,17 +117,19 @@ public final class NewApiFinanceClient {
         return list("/api/audit?category=operation&success=true&start_timestamp=" + start + "&end_timestamp=" + end,
             row -> row.path("event_id").asText(), row -> {
                 String action = row.path("action").asText();
-                var params = row.path("other").path("op").path("params");
+                var params = metadata(row).path("op").path("params");
                 boolean relevant = switch (action) {
                     case "user.topup_complete", "redemption.add", "redemption.create", "redemption.update",
                          "redemption.delete", "redemption.delete_batch", "redemption.delete_invalid" -> true;
-                    case "user.update", "user.create" -> true;
+                    case "user.update", "user.create", "user.quota_add", "user.quota_override", "user.quota_subtract" -> true;
                     default -> false;
                 };
                 if (!relevant) return null;
                 long target = params.path("target_user_id").asLong(params.path("id").asLong(0));
                 return new Audit(digest(row.path("event_id").asText()), target > 0 ? target : null,
-                    integer(row, "user_id"), action, positive(row, "created_at"));
+                    integer(row, "user_id"), action, positive(row, "created_at"),
+                    params.path("from").canConvertToLong() ? integer(params, "from") : null,
+                    params.path("to").canConvertToLong() ? integer(params, "to") : null);
             });
     }
 

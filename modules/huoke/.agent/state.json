@@ -1,0 +1,14 @@
+{
+  "updated": "2026-12-13",
+  "branch": "codex/huoke-group-leads",
+  "release": "leads-v15",
+  "web_release": "leads-v15",
+  "deployment": "live",
+  "worker": "running",
+  "qq": "awaiting_login_or_connection",
+  "wechat": "awaiting_login_and_group_selection",
+  "telegram": "awaiting_private_pairing",
+  "ai": "glm-5.3 successful production requests",
+  "live_pipeline_verified": false,
+  "real_outreach_enabled": false
+}

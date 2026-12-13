@@ -1,0 +1,1 @@
+ALTER TABLE finance_wallet ADD COLUMN IF NOT EXISTS username TEXT;

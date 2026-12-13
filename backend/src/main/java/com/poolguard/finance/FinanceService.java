@@ -3,6 +3,10 @@ package com.poolguard.finance;
 import com.poolguard.alert.AlertService;
 import com.poolguard.service.OperationLock;
 import com.poolguard.service.ProjectConnectionService;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.LoggerFactory;
@@ -48,6 +52,10 @@ public class FinanceService {
     private final ProjectConnectionService connection;
     private final LiandongOrderClient liandong;
     private final RankingRewardReader rankingRewards;
+    private final UsageLogReader usageLogs;
+    private final ObjectMapper mapper;
+    private final String upstreamFile;
+    private final String upstreamSource;
     private final OperationLock locks;
     private final AlertService alerts;
     private final boolean automatic;
@@ -63,12 +71,14 @@ public class FinanceService {
     });
 
     public FinanceService(JdbcTemplate db, PlatformTransactionManager manager, ProjectConnectionService connection,
-                          LiandongOrderClient liandong, RankingRewardReader rankingRewards,
+                          LiandongOrderClient liandong, RankingRewardReader rankingRewards, UsageLogReader usageLogs,
+                          ObjectMapper mapper, @Value("${poolguard.finance.upstreams.file:}") String upstreamFile,
+                          @Value("${poolguard.finance.upstreams.source:}") String upstreamSource,
                           OperationLock locks, AlertService alerts, @Value("${poolguard.demo:false}") boolean demo,
                           @Value("${poolguard.finance.enabled:true}") boolean automatic,
                           @Value("${poolguard.finance.token:}") String dedicatedToken,
                           @Value("${poolguard.finance.admin-user-id:}") String adminUserId,
-                          @Value("${poolguard.finance.balance-alert-quota:500000}") long alertQuota) {
+                          @Value("${poolguard.finance.balance-alert-quota:1}") long alertQuota) {
         this.db = new JdbcTemplate(Objects.requireNonNull(db.getDataSource())) {
             @Override protected RowMapper<Map<String, Object>> getColumnMapRowMapper() {
                 return new ColumnMapRowMapper() {
@@ -82,6 +92,10 @@ public class FinanceService {
         this.connection = connection;
         this.liandong = liandong;
         this.rankingRewards = rankingRewards;
+        this.usageLogs = usageLogs;
+        this.mapper = mapper;
+        this.upstreamFile = upstreamFile;
+        this.upstreamSource = upstreamSource;
         this.locks = locks;
         this.alerts = alerts;
         this.demo = demo;
@@ -94,6 +108,20 @@ public class FinanceService {
     @PostConstruct
     void demoSchema() {
         if (!demo) return;
+        if (db.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='FINANCE_BROWSER_STATEMENT'", Long.class)==0)
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V27__finance_browser_statement.sql")).execute(Objects.requireNonNull(db.getDataSource()));
+        if (db.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='FINANCE_CHANNEL_POLICY'", Long.class) == 0)
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V26__channel_purchase_policy.sql"))
+                .execute(Objects.requireNonNull(db.getDataSource()));
+        if (db.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='FINANCE_UPSTREAM_OBSERVATION'", Long.class) == 0)
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V25__upstream_observations.sql"))
+                .execute(Objects.requireNonNull(db.getDataSource()));
+        if (db.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='FINANCE_DAILY_RATE'", Long.class) == 0)
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V24__finance_daily_rates.sql"))
+                .execute(Objects.requireNonNull(db.getDataSource()));
+        if (db.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='FINANCE_USAGE_DETAIL'", Long.class) == 0)
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V23__finance_usage_detail.sql"))
+                .execute(Objects.requireNonNull(db.getDataSource()));
         // The existing demo schema is managed by Hibernate. Initialize only the JDBC tables here.
         if (db.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='FINANCE_SYNC'", Long.class) == 0)
             new ResourceDatabasePopulator(new ClassPathResource("db/migration/V16__financial_monitoring.sql"))
@@ -113,6 +141,10 @@ public class FinanceService {
             """, Long.class) == 0)
             new ResourceDatabasePopulator(new ClassPathResource("db/migration/V20__liandong_finance_reconciliation.sql"))
                 .execute(Objects.requireNonNull(db.getDataSource()));
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V29__channel_recharge_ratio.sql"))
+            .execute(Objects.requireNonNull(db.getDataSource()));
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V28__finance_wallet_username.sql"))
+            .execute(Objects.requireNonNull(db.getDataSource()));
     }
 
     @PreDestroy
@@ -158,6 +190,20 @@ public class FinanceService {
     void collect(NewApiFinanceClient api, boolean manual, OperationLock.Lease lease) {
         String source = api.source();
         long at = Instant.now().getEpochSecond();
+        if (!upstreamFile.isBlank() && upstreamSource.equals(source)) {
+            try {
+                var samples = mapper.readTree(Files.readString(Path.of(upstreamFile)));
+                if (!samples.isArray() || samples.isEmpty()) throw new java.io.IOException();
+                lease.assertHeld();
+                tx.executeWithoutResult(ignored -> {
+                    for (JsonNode sample : samples) saveUpstream(source, sample);
+                    status(source, "UPSTREAM", at, at - samples.get(0).path("checked_at").asLong() > 1800
+                        ? "上游财务采集已超过 30 分钟" : null);
+                });
+            } catch (java.io.IOException e) {
+                status(source, "UPSTREAM", at, "上游快照暂不可读");
+            }
+        }
         syncLiandong(source, at, manual, lease);
         boolean trackRewards = rankingRewards.configuredFor(source);
         if (!api.enabled() && !trackRewards) return;
@@ -172,6 +218,7 @@ public class FinanceService {
         var beforeRewards = trackRewards ? read(rankingRewards::read) : new Read<RankingRewardReader.Reward>(List.of(), null);
         var wallets = read(api::wallets);
         long observedAt = Instant.now().getEpochSecond();
+        var walletUsage = read(() -> usageLogs.usage(api, observedAt - MAX_SNAPSHOT_GAP, observedAt - 1));
         var rewards = trackRewards ? read(rankingRewards::read) : beforeRewards;
         var audit = read(() -> api.audit(at - 86_400, at - 1));
         BigDecimal quotaPerUnit;
@@ -194,13 +241,17 @@ public class FinanceService {
             if (trackRewards) syncRankingRewards(source, rewards, observedAt);
             if (wallets.ok()) {
                 saveWallets(source, wallets.items(), redemptions, topups, trackRewards,
-                    stableRewardTotals(beforeRewards, rewards), observedAt);
+                    stableRewardTotals(beforeRewards, rewards), walletUsage.items(), observedAt);
             }
             if (audit.ok()) {
                 for (var event : audit.items()) {
-                    issue(source, "audit:" + event.key(), "ADMIN_OPERATION", "INFO", event.userId(),
-                        "管理员 #" + event.actor() + " 执行 " + event.action() + "，时间 " +
-                            Instant.ofEpochSecond(event.at()).atZone(ZONE).toOffsetDateTime(), at, false);
+                    boolean credit = event.manualCredit();
+                    String balances = event.before() == null || event.after() == null ? "" :
+                        "，余额由 " + event.before() + " 调整为 " + event.after() + " quota";
+                    issue(source, "audit:" + event.key(), credit ? "MANUAL_CREDIT" : "ADMIN_OPERATION",
+                        credit ? "REVIEW" : "INFO", event.userId(), "管理员 #" + event.actor() + " 执行 " +
+                        event.action() + balances + "，时间 " + Instant.ofEpochSecond(event.at()).atZone(ZONE)
+                            .toOffsetDateTime(), event.at(), credit);
                 }
             }
         });
@@ -246,39 +297,84 @@ public class FinanceService {
         tx.executeWithoutResult(ignored -> {
             status(source, "LIANDONG_ORDERS", at, orders.problem());
             if (!orders.ok()) return;
-            var saved = new HashSet<>(db.queryForList("SELECT order_no FROM finance_liandong_order WHERE source=?",
-                String.class, source));
-            var existing = orders.items().stream().filter(order -> saved.contains(order.number())).toList();
-            db.batchUpdate("""
-                UPDATE finance_liandong_order SET created_at=?,paid_at=?,amount_fen=?,upstream_status=?,checked_at=?
-                WHERE source=? AND order_no=?
-                """, existing, 100, (ps, order) -> {
-                    ps.setLong(1, order.createdAt()); ps.setLong(2, order.paidAt()); ps.setLong(3, order.amountFen());
-                    ps.setInt(4, order.status()); ps.setLong(5, at); ps.setString(6, source); ps.setString(7, order.number());
-                });
-            var added = orders.items().stream().filter(order -> !saved.contains(order.number())).toList();
-            db.batchUpdate("""
-                INSERT INTO finance_liandong_order(source,order_no,created_at,paid_at,amount_fen,upstream_status,checked_at)
-                VALUES (?,?,?,?,?,?,?)
-                """, added, 100, (ps, order) -> {
-                ps.setString(1, source); ps.setString(2, order.number()); ps.setLong(3, order.createdAt());
-                ps.setLong(4, order.paidAt()); ps.setLong(5, order.amountFen()); ps.setInt(6, order.status()); ps.setLong(7, at);
-            });
-            for (var order : orders.items()) {
-                if (order.status() != 1) continue;
-                var savedSale = storedSale(source, order.number());
-                if (savedSale.isEmpty()) {
-                    db.update("INSERT INTO finance_sale VALUES (?,?,?,?,NULL)",
-                        source, order.number(), order.paidAt(), order.amountFen());
-                } else {
-                    var previous = savedSale.get(0);
-                    if (previous.paidAt() != order.paidAt() || previous.paid() != order.amountFen())
-                        issue(source, "liandong-sale:" + order.number(), "ORDER_SOURCE_CONFLICT", "REVIEW", null,
-                            "链动订单 " + order.number() + " 的付款时间或金额与已入账记录不一致。", at, true);
-                }
-            }
+            saveLiandongOrders(source,orders.items(),at);
         });
         if (orders.ok()) syncLiandongDetails(source, at, lease);
+    }
+
+    private void saveLiandongOrders(String source, List<LiandongOrderClient.Order> orders, long at) {
+        var saved = new HashSet<>(db.queryForList("SELECT order_no FROM finance_liandong_order WHERE source=?",
+            String.class, source));
+        var existing = orders.stream().filter(order -> saved.contains(order.number())).toList();
+        db.batchUpdate("""
+            UPDATE finance_liandong_order SET created_at=?,paid_at=?,amount_fen=?,upstream_status=?,checked_at=?
+            WHERE source=? AND order_no=?
+            """, existing, 100, (ps, order) -> {
+                ps.setLong(1, order.createdAt()); ps.setLong(2, order.paidAt()); ps.setLong(3, order.amountFen());
+                ps.setInt(4, order.status()); ps.setLong(5, at); ps.setString(6, source); ps.setString(7, order.number());
+            });
+        var added = orders.stream().filter(order -> !saved.contains(order.number())).toList();
+        db.batchUpdate("""
+            INSERT INTO finance_liandong_order(source,order_no,created_at,paid_at,amount_fen,upstream_status,checked_at)
+            VALUES (?,?,?,?,?,?,?)
+            """, added, 100, (ps, order) -> {
+            ps.setString(1, source); ps.setString(2, order.number()); ps.setLong(3, order.createdAt());
+            ps.setLong(4, order.paidAt()); ps.setLong(5, order.amountFen()); ps.setInt(6, order.status()); ps.setLong(7, at);
+        });
+        for (var order : orders) {
+            if (order.status() != 1) continue;
+            var savedSale = storedSale(source, order.number());
+            if (savedSale.isEmpty()) {
+                db.update("INSERT INTO finance_sale VALUES (?,?,?,?,NULL)",
+                    source, order.number(), order.paidAt(), order.amountFen());
+            } else {
+                var previous = savedSale.get(0);
+                if (previous.paidAt() != order.paidAt() || previous.paid() != order.amountFen())
+                    issue(source, "liandong-sale:" + order.number(), "ORDER_SOURCE_CONFLICT", "REVIEW", null,
+                        "链动订单 " + order.number() + " 的付款时间或金额与已入账记录不一致。", at, true);
+            }
+        }
+    }
+
+    public record BrowserOrder(String number, long createdAt, long paidAt, long amountFen, int status,
+                               Long refundFen, List<String> fingerprints) {}
+    public record BrowserStatement(LocalDate day, Integer total, List<BrowserOrder> orders) {}
+
+    public int importBrowserStatement(BrowserStatement statement) {
+        if (statement.day()==null || statement.day().isAfter(LocalDate.now(ZONE)) || statement.day().getYear()<2000 ||
+            statement.orders()==null || statement.total()==null || statement.total()!=statement.orders().size() ||
+            statement.total()>2000) throw new IllegalArgumentException("账日或分页总数无效");
+        long start=statement.day().atStartOfDay(ZONE).toEpochSecond();
+        var ids=new HashSet<String>();
+        var orders=new java.util.ArrayList<LiandongOrderClient.Order>();
+        for (var o:statement.orders()) {
+            if (o==null || o.number()==null || !o.number().matches("[a-zA-Z0-9_-]{1,100}") || !ids.add(o.number())
+                || o.createdAt()<start || o.createdAt()>=start+86400 || o.status()<0 || o.paidAt()<0
+                || (o.status()==1 && o.paidAt()<o.createdAt()) || o.amountFen()<0 || o.amountFen()>MAX_AMOUNT_FEN
+                || (o.refundFen()!=null && (o.refundFen()<0 || o.refundFen()>o.amountFen())) ||
+                o.fingerprints()==null || o.fingerprints().size()>2000 ||
+                o.fingerprints().stream().anyMatch(f -> f==null || !f.matches("[a-f0-9]{64}")))
+                throw new IllegalArgumentException("订单数据或账日不匹配");
+            orders.add(new LiandongOrderClient.Order(o.number(),o.createdAt(),o.paidAt(),o.amountFen(),o.status()));
+        }
+        String source=client().source();
+        long at=Instant.now().getEpochSecond();
+        try(var lease=locks.acquireFinance()) {
+            lease.assertHeld();
+            tx.executeWithoutResult(ignored -> {
+                saveLiandongOrders(source,orders,at);
+                for(var o:statement.orders()) if(o.status()==1) {
+                    var sale=storedSale(source,o.number()).get(0);
+                    if(sale.paid()==o.amountFen() && sale.paidAt()==o.paidAt())
+                        saveLiandongDetail(source,o.number(),new LiandongOrderClient.Detail(o.fingerprints(),o.refundFen()),at);
+                }
+                matchDeliveredCards(source,at);
+                checkCards(source,at);
+                db.update("DELETE FROM finance_browser_statement WHERE source=? AND order_day=?",source,statement.day());
+                db.update("INSERT INTO finance_browser_statement VALUES (?,?,?,?)",source,statement.day(),at,orders.size());
+            });
+        }
+        return orders.size();
     }
 
     private void syncLiandongDetails(String source, long at, OperationLock.Lease lease) {
@@ -357,7 +453,7 @@ public class FinanceService {
             }
             long from = day.atStartOfDay(ZONE).toEpochSecond();
             long end = day.plusDays(1).atStartOfDay(ZONE).toEpochSecond() - 1;
-            var usage = read(() -> api.usage(from, end));
+            var usage = read(() -> usageLogs.usage(api, from, end));
             lease.assertHeld();
             tx.executeWithoutResult(ignored -> {
                 saveReport(source, day, at, usage);
@@ -369,29 +465,37 @@ public class FinanceService {
         long start = today.atStartOfDay(ZONE).toEpochSecond();
         long end = at - 30;
         if (end < start) return;
-        var recent = read(() -> api.usage(Math.max(start, end - 900), end));
+        var recent = read(() -> usageLogs.usage(api, Math.max(start, end - 900), end));
         lease.assertHeld();
         tx.executeWithoutResult(ignored -> {
             status(source, "RECENT_USAGE", at, recent.problem());
             if (recent.ok()) checkRecentUsage(source, recent.items(), at);
         });
         if (!recent.ok()) return;
-        var lastReport = db.queryForObject("SELECT MAX(checked_at) FROM finance_report WHERE source=? AND report_date=?",
-            Long.class, source, today);
-        if (manual || lastReport == null || at - lastReport >= 900) {
-            var daily = end - start <= 900 ? recent : read(() -> api.usage(start, end));
-            lease.assertHeld();
-            tx.executeWithoutResult(ignored -> saveReport(source, today, at, daily));
-        }
+        var daily = end - start <= 900 ? recent : read(() -> usageLogs.usage(api, start, end));
+        lease.assertHeld();
+        tx.executeWithoutResult(ignored -> saveReport(source, today, at, daily));
     }
 
     private void saveReport(String source, LocalDate day, long at, Read<NewApiFinanceClient.Usage> usage) {
         long wallet = 0, subscription = 0, unknown = 0;
         for (var event : usage.items()) {
+            if (event.probe()) continue;
             if ("wallet".equals(event.billing())) wallet = Math.addExact(wallet, event.quota());
             else if ("subscription".equals(event.billing())) subscription = Math.addExact(subscription, event.quota());
             else unknown = Math.addExact(unknown, event.quota());
         }
+        if (!usage.ok() && db.update("UPDATE finance_report SET problem=? WHERE source=? AND report_date=? AND consumption_count IS NOT NULL",
+            usage.problem(), source, day) > 0) return;
+        db.update("DELETE FROM finance_usage_detail WHERE source=? AND report_date=?", source, day);
+        db.batchUpdate("""
+            INSERT INTO finance_usage_detail(source,report_date,event_key,user_id,channel_id,model,is_probe,quota,tokens)
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """, usage.items(), 500, (ps, event) -> {
+                ps.setString(1, source); ps.setObject(2, day); ps.setString(3, event.key()); ps.setLong(4, event.userId());
+                ps.setLong(5, event.channel()); ps.setString(6, event.model()); ps.setBoolean(7, event.probe());
+                ps.setLong(8, event.quota()); ps.setLong(9, event.tokens());
+            });
         db.update("DELETE FROM finance_report WHERE source=? AND report_date=?", source, day);
         db.update("INSERT INTO finance_report VALUES (?,?,?,?,?,?,?,?)", source, day, at,
             usage.ok() ? (long) usage.items().size() : null, usage.ok() ? wallet : null,
@@ -401,6 +505,7 @@ public class FinanceService {
     private void checkRecentUsage(String source, List<NewApiFinanceClient.Usage> entries, long at) {
         Map<Long, Long> uncharged = new HashMap<>();
         for (var event : entries) {
+            if (event.probe()) continue;
             if ("wallet".equals(event.billing()) && event.quota() == 0 && event.tokens() >= 100)
                 uncharged.merge(event.userId(), 1L, Long::sum);
         }
@@ -465,7 +570,7 @@ public class FinanceService {
 
     private void saveWallets(String source, List<NewApiFinanceClient.Wallet> wallets,
                              Read<NewApiFinanceClient.Redemption> redemptions, Read<NewApiFinanceClient.TopUp> topups,
-                             boolean trackRewards, Map<Long, Long> stableRewards, long at) {
+                             boolean trackRewards, Map<Long, Long> stableRewards, List<NewApiFinanceClient.Usage> usage, long at) {
         var previous = new HashMap<Long, WalletStamp>();
         db.query("""
             SELECT user_id,quota,observed_at,ranking_quota,prior_quota,prior_at,prior_ranking_quota
@@ -481,7 +586,19 @@ public class FinanceService {
             .forEach(card -> creditTimes.merge(card.userId(), card.at(), Math::max));
         topups.items().forEach(payment -> creditTimes.merge(payment.userId(),
             payment.at() > 0 ? payment.at() : at, Math::max));
-        // Require two observations of the increase. An intervening known credit suppresses the heuristic.
+        var debits = new HashMap<Long, long[]>();
+        for (var event : usage) {
+            var snapshot = previous.get(event.userId());
+            if (snapshot == null || snapshot.priorAt() == null || event.probe() || !"wallet".equals(event.billing())) continue;
+            // Ignore events near snapshot boundaries where request settlement and wallet observation may overlap.
+            boolean first = event.at() > snapshot.priorAt() + 30 && event.at() < snapshot.at() - 30;
+            boolean second = event.at() > snapshot.at() + 30 && event.at() < at - 30;
+            if (first || second) {
+                var amounts = debits.computeIfAbsent(event.userId(), ignored -> new long[2]);
+                int interval = first ? 0 : 1;
+                amounts[interval] = Math.addExact(amounts[interval], event.quota());
+            }
+        }
         for (var wallet : wallets) {
             WalletStamp old = previous.get(wallet.id());
             if (old == null || old.priorAt() == null || old.priorQuota() == null
@@ -490,31 +607,34 @@ public class FinanceService {
             Long rankingQuota = rewardTotal(stableRewards, wallet.id());
             if (trackRewards && (rankingQuota == null || old.rankingQuota() == null || old.priorRankingQuota() == null))
                 continue;
-            long confirmedIncrease = trackRewards
-                ? confirmedIncrease(wallet.quota() - rankingQuota, old.quota() - old.rankingQuota(),
-                    old.priorQuota() - old.priorRankingQuota())
-                : confirmedIncrease(wallet.quota(), old.quota(), old.priorQuota());
+            long[] spent = debits.get(wallet.id());
+            long first = spent == null ? 0 : spent[0];
+            long total = spent == null ? 0 : Math.addExact(first, spent[1]);
+            long confirmedIncrease = confirmedIncrease(
+                Math.addExact(wallet.quota(), total) - (trackRewards ? rankingQuota : 0),
+                Math.addExact(old.quota(), first) - (trackRewards ? old.rankingQuota() : 0),
+                old.priorQuota() - (trackRewards ? old.priorRankingQuota() : 0));
             if (confirmedIncrease >= alertQuota
                 && creditTimes.getOrDefault(wallet.id(), 0L) < old.priorAt() - CREDIT_GRACE_SECONDS) {
-                issue(source, "wallet:" + wallet.id(), "BALANCE_INCREASE", "REVIEW", wallet.id(),
-                    "余额连续两次高于此前快照，增加至少 " + confirmedIncrease
+                issue(source, "wallet:" + wallet.id() + ":" + old.priorAt(), "BALANCE_INCREASE", "REVIEW", wallet.id(),
+                    "计入同期已记录的钱包消费 " + total + " quota 后，两次快照均显示增额至少 " + confirmedIncrease
                         + (trackRewards ? " quota，已扣除实际排行榜奖励，" : " quota，")
                         + "近期未匹配充值或兑换。请核对其他赠送、返利、人工调整及预扣释放。", at, true);
             }
         }
         db.batchUpdate("""
             UPDATE finance_wallet SET prior_quota=quota, prior_at=observed_at, prior_ranking_quota=ranking_quota,
-                quota=?, observed_at=?, ranking_quota=?
+                quota=?, observed_at=?, ranking_quota=?, username=COALESCE(NULLIF(?,''),username)
             WHERE source=? AND user_id=? AND observed_at<=?
             """, wallets.stream().filter(wallet -> previous.containsKey(wallet.id())).toList(), 200, (ps, wallet) -> {
             ps.setLong(1, wallet.quota()); ps.setLong(2, at); ps.setObject(3, rewardTotal(stableRewards, wallet.id()));
-            ps.setString(4, source); ps.setLong(5, wallet.id()); ps.setLong(6, at - 120);
+            ps.setString(4, wallet.username()); ps.setString(5, source); ps.setLong(6, wallet.id()); ps.setLong(7, at - 120);
         });
         db.batchUpdate("""
-            INSERT INTO finance_wallet(source,user_id,quota,observed_at,ranking_quota) VALUES (?,?,?,?,?)
+            INSERT INTO finance_wallet(source,user_id,quota,observed_at,ranking_quota,username) VALUES (?,?,?,?,?,?)
             """, wallets.stream().filter(wallet -> !previous.containsKey(wallet.id())).toList(), 200, (ps, wallet) -> {
             ps.setString(1, source); ps.setLong(2, wallet.id()); ps.setLong(3, wallet.quota()); ps.setLong(4, at);
-            ps.setObject(5, rewardTotal(stableRewards, wallet.id()));
+            ps.setObject(5, rewardTotal(stableRewards, wallet.id())); ps.setString(6, wallet.username());
         });
     }
 
@@ -584,6 +704,92 @@ public class FinanceService {
             at, source, "source:" + dataset);
     }
 
+    void saveUpstream(String source, JsonNode sample) {
+        long id = sample.path("id").asLong(), at = sample.path("checked_at").asLong();
+        if (id <= 0 || at <= 0) throw new IllegalArgumentException("上游渠道或采集时间无效");
+        var previous = db.query("""
+            SELECT payload FROM finance_upstream_observation WHERE source=? AND channel_id=?
+            ORDER BY observed_at DESC LIMIT 1
+            """, (rs,n) -> upstreamJson(rs.getString(1)), source,id);
+        if (!previous.isEmpty()) {
+            var old = previous.get(0);
+            if (at <= old.path("checked_at").asLong()) return;
+            boolean same = sample.path("provider").equals(old.path("provider"))
+                && sample.path("identity").equals(old.path("identity"));
+            if (same) {
+                var changes = new java.util.ArrayList<String>();
+                if (old.has("effective_multiplier") && sample.has("effective_multiplier")
+                    && !old.get("effective_multiplier").equals(sample.get("effective_multiplier"))) {
+                    changes.add("生效倍率 " + old.get("effective_multiplier") + " → " + sample.get("effective_multiplier"));
+                }
+                var before = old.path("group_ratios");
+                var after = sample.path("group_ratios");
+                if (before.isObject() && after.isObject()) {
+                    var groups = new java.util.TreeSet<String>();
+                    before.fieldNames().forEachRemaining(groups::add);
+                    after.fieldNames().forEachRemaining(groups::add);
+                    for (String group : groups) {
+                        String from = groupRatio(before.path(group));
+                        String to = groupRatio(after.path(group));
+                        if (!from.equals(to)) changes.add("分组「" + group + "」：" + from + " → " + to);
+                    }
+                }
+                if (old.has("pricing") && sample.has("pricing") && !old.get("pricing").equals(sample.get("pricing")))
+                    changes.add("模型计费规则已调整");
+                if (!changes.isEmpty())
+                    issue(source,"rate:"+id+":"+at,"UPSTREAM_RATE","REVIEW",null,
+                        channelLabel(id,sample,old) + "计费变更\n" + String.join("\n",changes),at,true);
+                boolean grouped = sample.has("site_id");
+                String balance = grouped ? "site_balance" : "balance";
+                String spend = grouped ? "site_cost" : "key_cost";
+                boolean comparable = !grouped || (sample.path("cost_complete").asBoolean() && old.path("cost_complete").asBoolean()
+                    && sample.path("wallet_channel").equals(old.path("wallet_channel"))
+                    && sample.path("key_set").equals(old.path("key_set")));
+                if (comparable && sample.path(balance).isNumber() && old.path(balance).isNumber()
+                    && sample.path(spend).isNumber() && old.path(spend).isNumber()) {
+                    var decrease = old.get(balance).decimalValue().subtract(sample.get(balance).decimalValue());
+                    var billed = sample.get(spend).decimalValue().subtract(old.get(spend).decimalValue());
+                    if (billed.signum() >= 0 && decrease.subtract(billed).compareTo(BigDecimal.ONE)>0)
+                        issue(source,"upstream-balance:"+id+":"+at,"UPSTREAM_BALANCE","REVIEW",null,
+                            "上游 "+sample.path("site").asText("#"+id)+" 的账户余额减少 "+plainAmount(decrease)+" 刀，同期已关联密钥扣费增加 "+plainAmount(billed)+
+                            " 刀。差额超过 1 刀，请核对余额调整。",at,true);
+                }
+            }
+        }
+        db.update("INSERT INTO finance_upstream_observation VALUES (?,?,?,?)",source,id,at,sample.toString());
+        LocalDate day = Instant.ofEpochSecond(at).atZone(ZONE).toLocalDate();
+        sample.path("model_costs").fields().forEachRemaining(entry -> {
+            var cost = entry.getValue();
+            if (!cost.isNumber() || entry.getKey().length()>512 || cost.decimalValue().signum()<0 ||
+                cost.decimalValue().compareTo(new BigDecimal("1E14"))>=0) return;
+            int changed = db.update("UPDATE finance_observed_rate SET unit_cost=? WHERE source=? AND channel_id=? AND model=? AND observation_date=?",
+                cost.decimalValue(),source,id,entry.getKey(),day);
+            if (changed==0) db.update("INSERT INTO finance_observed_rate VALUES (?,?,?,?,?)",source,id,entry.getKey(),day,cost.decimalValue());
+        });
+    }
+
+    private static String groupRatio(JsonNode value) {
+        return value.isNumber() ? plainAmount(value.decimalValue()) + " 倍" : "未设置";
+    }
+
+    private String channelLabel( long id, JsonNode sample, JsonNode old) {
+        String name = sample.path("name").asText("");
+        if (name.isBlank()) name = old.path("name").asText("");
+        if (name.isBlank()) {
+            var names = db.queryForList("""
+                SELECT email_masked FROM managed_accounts
+                WHERE project_code='new-api' AND external_account_id=?
+                """, String.class, Long.toString(id));
+            name = names.stream().filter(Objects::nonNull).findFirst().orElse("");
+        }
+        return name.isBlank() ? "渠道 #" + id : "渠道「" + name + "」";
+    }
+
+    private JsonNode upstreamJson(String text) throws java.sql.SQLException {
+        try { return mapper.readTree(text); }
+        catch (java.io.IOException e) { throw new java.sql.SQLException("上游快照格式异常",e); }
+    }
+
     private void issue(String source, String key, String rule, String severity, Long user, String evidence,
                        long at, boolean notify) {
         var old = db.query("SELECT severity,resolved_at FROM finance_issue WHERE source=? AND issue_key=?",
@@ -604,9 +810,37 @@ public class FinanceService {
             Long recent = db.queryForObject("""
                 SELECT COUNT(*) FROM finance_issue WHERE source=? AND rule=? AND opened_at BETWEEN ? AND ?
                 """, Long.class, source, rule, at - 300, at);
-            if (recent != null && recent <= 3) alerts.queueFinanceAlert("[PoolGuard] 资金与额度核查",
-                (user == null ? "" : "用户 #" + user + " · ") + evidence + "\n详情：PoolGuard → 资金与额度");
+            if ("MANUAL_CREDIT".equals(rule) || (recent != null && recent <= 3)) alerts.queueFinanceAlert("[PoolGuard] 资金与额度核查",
+                (user == null ? "" : "用户 #" + user + " · ") + displayEvidence(evidence, source, at) + "\n详情：PoolGuard → 资金与额度");
         }
+    }
+
+    private static String plainAmount(BigDecimal amount) {
+        return amount.stripTrailingZeros().toPlainString();
+    }
+
+    private static final java.util.regex.Pattern UPSTREAM_AMOUNT = java.util.regex.Pattern.compile(
+        "(账户余额减少 |扣费增加 )(-?\\d+(?:\\.\\d+)?(?:[Ee][+-]?\\d+)?)(?: 刀)?(?=[，。])");
+
+    static String formatUpstreamEvidence(String evidence) {
+        return UPSTREAM_AMOUNT.matcher(evidence).replaceAll(m ->
+            m.group(1) + plainAmount(new BigDecimal(m.group(2))) + " 刀")
+            .replace("差额超过 1 个上游额度", "差额超过 1 刀");
+    }
+
+    private String displayEvidence(String evidence, String source, long at) {
+        if (!evidence.contains(" quota")) return evidence;
+        var day = Instant.ofEpochSecond(at).atZone(ZONE).toLocalDate();
+        var units = db.query("SELECT quota_per_unit FROM finance_review WHERE source=? AND review_date<=? AND quota_per_unit>0 ORDER BY review_date DESC LIMIT 1",
+            (rs,n) -> rs.getBigDecimal(1),source,day).stream().findFirst().orElse(null);
+        return formatQuotaEvidence(evidence,units);
+    }
+
+    static String formatQuotaEvidence(String evidence, BigDecimal units) {
+        String amounts = evidence.replaceAll("余额由 (-?\\d+) 调整为", "余额由 $1 quota 调整为");
+        return java.util.regex.Pattern.compile("(-?\\d+) quota").matcher(amounts).replaceAll(match ->
+            units == null || units.signum() <= 0 ? "待同步换算比例" : new BigDecimal(match.group(1))
+                .divide(units,10,java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString() + " 刀");
     }
 
     private void resolve(String source, String rule, long before, long at) {
@@ -640,6 +874,17 @@ public class FinanceService {
         var result = new HashMap<String, Object>();
         result.put("day", day);
         result.put("today", today);
+        result.put("channelDailyUsage",db.queryForList("""
+            SELECT channel_id,SUM(CASE WHEN is_probe THEN 0 ELSE quota END) AS user_quota,
+                SUM(CASE WHEN is_probe THEN quota ELSE 0 END) AS probe_quota
+            FROM finance_usage_detail WHERE source=? AND report_date=? GROUP BY channel_id
+            """,source,day));
+        result.put("upstreams", db.query("""
+            SELECT o.payload FROM finance_upstream_observation o JOIN (
+                SELECT channel_id,MAX(observed_at) AS latest FROM finance_upstream_observation
+                WHERE source=? AND observed_at>=? AND observed_at<? GROUP BY channel_id
+            ) d ON o.channel_id=d.channel_id AND o.observed_at=d.latest WHERE o.source=? ORDER BY o.channel_id
+            """, (rs,n) -> upstreamJson(rs.getString(1)),source,from,end,source));
         result.put("automatic", automatic);
         boolean trackRewards = rankingRewards.configuredFor(source);
         result.put("configured", (api.enabled() || liandong.configured() || trackRewards) && !demo);
@@ -665,6 +910,15 @@ public class FinanceService {
         result.put("liandongCoveredDay", liandongState.get("successful_at") instanceof Number last
             && !day.isBefore(Instant.ofEpochSecond(last.longValue()).atZone(ZONE).toLocalDate().minusDays(LIANDONG_LOOKBACK_DAYS))
             && !day.isAfter(Instant.ofEpochSecond(last.longValue()).atZone(ZONE).toLocalDate()));
+        var browserStatements = db.queryForList("SELECT order_day,checked_at,order_count FROM finance_browser_statement WHERE source=? AND order_day=?",source,day);
+        if (!browserStatements.isEmpty()) {
+            var statement=browserStatements.get(0);
+            result.put("browserStatement",statement);
+            result.put("liandongConfigured",true);
+            result.put("liandongConnected",true);
+            result.put("liandongState",Map.of("successful_at",statement.get("checked_at")));
+            result.put("liandongCoveredDay",true);
+        }
         result.put("liandongTotals", db.queryForMap("""
             SELECT COUNT(*) AS orders,
                 COUNT(CASE WHEN upstream_status=1 THEN 1 END) AS paid_orders,
@@ -683,9 +937,9 @@ public class FinanceService {
             SELECT checked_at,wallet_count,redemptions_ready,topups_ready FROM finance_review WHERE source=? AND review_date=?
             """, source, day).stream().findFirst().orElse(Map.of()));
         result.put("quotaPerUnit", db.query("""
-            SELECT quota_per_unit FROM finance_review WHERE source=? AND quota_per_unit IS NOT NULL
+            SELECT quota_per_unit FROM finance_review WHERE source=? AND review_date<=? AND quota_per_unit IS NOT NULL
             ORDER BY checked_at DESC LIMIT 1
-            """, (rs, n) -> rs.getBigDecimal(1), source).stream().findFirst().orElse(null));
+            """, (rs, n) -> rs.getBigDecimal(1), source, day).stream().findFirst().orElse(null));
         result.put("reviewFindings", db.queryForMap("""
             SELECT COUNT(CASE WHEN rule IN ('CARD_MISSING','CARD_QUOTA','REFUNDED_CARD','CARD_BINDING_CONFLICT',
                 'ORDER_SOURCE_CONFLICT','LIANDONG_DELIVERY_CONFLICT') THEN 1 END) AS order_findings,
@@ -745,6 +999,58 @@ public class FinanceService {
             SELECT checked_at, consumption_count, wallet_quota, subscription_quota, unclassified_quota, problem
             FROM finance_report WHERE source=? AND report_date=?
             """, source, day).stream().findFirst().orElse(Map.of()));
+        result.put("userUsage", db.queryForList("""
+            SELECT user_id, COUNT(*) AS requests, SUM(quota) AS quota, SUM(tokens) AS tokens
+            FROM finance_usage_detail WHERE source=? AND report_date=? AND is_probe=FALSE
+            GROUP BY user_id ORDER BY SUM(quota) DESC,user_id LIMIT 25 OFFSET ?
+            """, source, day, (detailPage - 1) * 25));
+        result.put("channelModels", db.queryForList("""
+            SELECT channel_id,model,COUNT(*) AS requests,
+                   SUM(CASE WHEN is_probe THEN 0 ELSE quota END) AS user_quota,
+                   SUM(CASE WHEN is_probe THEN quota ELSE 0 END) AS probe_quota,
+                   SUM(tokens) AS tokens
+            FROM finance_usage_detail WHERE source=? AND report_date=?
+            GROUP BY channel_id,model ORDER BY SUM(quota) DESC,channel_id,model LIMIT 25 OFFSET ?
+            """, source, day, (detailPage - 1) * 25));
+        result.put("channelModelCount", db.queryForObject("""
+            SELECT COUNT(*) FROM (SELECT channel_id,model FROM finance_usage_detail
+                WHERE source=? AND report_date=? GROUP BY channel_id,model) grouped
+            """, Long.class, source, day));
+        var policies = db.queryForList("""
+            SELECT p.channel_id,p.free,p.units_per_yuan,p.effective_date FROM finance_channel_policy p WHERE p.source=?
+            AND p.effective_date=(SELECT MAX(h.effective_date) FROM finance_channel_policy h
+            WHERE h.source=p.source AND h.channel_id=p.channel_id AND h.effective_date<=?)
+            """,source,day);
+        result.put("channelPolicies", policies);
+        result.put("freeChannels", policies.stream().filter(p -> Boolean.TRUE.equals(p.get("free"))).map(p -> p.get("channel_id")).toList());
+        result.put("margin", db.queryForMap("""
+            SELECT COUNT(*) AS total_groups, COUNT(unit_cost) AS priced_groups,
+                SUM(user_quota) AS user_quota, SUM(self_quota) AS self_quota,
+                SUM(CASE WHEN unit_cost IS NOT NULL THEN user_quota ELSE 0 END) AS priced_user_quota,
+                SUM(all_tokens*unit_cost/1000000.0) AS estimated_cost,
+                SUM(self_tokens*unit_cost/1000000.0) AS estimated_self_cost,
+                SUM(probe_tokens*unit_cost/1000000.0) AS estimated_probe_cost
+            FROM (SELECT g.*, CASE WHEN p.free THEN 0 ELSE COALESCE(r.cost_per_million_tokens,a.unit_cost / COALESCE(p.units_per_yuan,1)) END AS unit_cost
+            FROM (SELECT d.source,channel_id,model,
+                         SUM(CASE WHEN is_probe OR owner.user_id IS NOT NULL THEN 0 ELSE d.quota END) AS user_quota,
+                         SUM(CASE WHEN NOT is_probe AND owner.user_id IS NOT NULL THEN d.quota ELSE 0 END) AS self_quota,
+                         SUM(CASE WHEN NOT is_probe AND owner.user_id IS NOT NULL THEN tokens ELSE 0 END) AS self_tokens,
+                         SUM(tokens) AS all_tokens,SUM(CASE WHEN is_probe THEN tokens ELSE 0 END) AS probe_tokens
+                  FROM finance_usage_detail d LEFT JOIN finance_wallet owner
+                    ON owner.source=d.source AND owner.user_id=d.user_id AND owner.username='minghe'
+                  WHERE d.source=? AND report_date=? GROUP BY d.source,channel_id,model) g
+            LEFT JOIN finance_daily_rate r ON g.source=r.source AND g.channel_id=r.channel_id AND g.model=r.model
+                 AND r.effective_date=(SELECT MAX(h.effective_date) FROM finance_daily_rate h
+                     WHERE h.source=g.source AND h.channel_id=g.channel_id AND h.model=g.model AND h.effective_date<=?)
+            LEFT JOIN finance_observed_rate a ON a.source=g.source AND a.channel_id=g.channel_id
+                 AND a.model=g.model AND a.observation_date=?
+            LEFT JOIN finance_channel_policy p ON p.source=g.source AND p.channel_id=g.channel_id
+                AND p.effective_date=(SELECT MAX(h.effective_date) FROM finance_channel_policy h
+                    WHERE h.source=g.source AND h.channel_id=g.channel_id AND h.effective_date<=?)) priced
+            """, source, day, day, day,day));
+        result.put("usageUsers", db.queryForObject("""
+            SELECT COUNT(DISTINCT user_id) FROM finance_usage_detail WHERE source=? AND report_date=? AND is_probe=FALSE
+            """, Long.class, source, day));
         result.put("pendingRisks", db.queryForObject("""
             SELECT COUNT(*) FROM finance_issue WHERE source=? AND severity IN ('HIGH','REVIEW')
             AND resolved_at IS NULL AND acknowledged_at IS NULL
@@ -756,10 +1062,34 @@ public class FinanceService {
             case "all" -> "";
             default -> throw new IllegalArgumentException("异常类型无效");
         };
-        result.put("issues", db.queryForList("""
-            SELECT issue_key,rule,severity,user_id,evidence,opened_at,seen_at,resolved_at,acknowledged_at
-            FROM finance_issue WHERE source=?
-            """ + filter + " ORDER BY seen_at DESC, issue_key LIMIT 30 OFFSET ?", source, (page - 1) * 30));
+        var issues = db.queryForList("""
+            SELECT issue_key,rule,severity,i.user_id,w.username,evidence,opened_at,seen_at,resolved_at,acknowledged_at
+            FROM finance_issue i LEFT JOIN finance_wallet w ON w.source=i.source AND w.user_id=i.user_id
+            WHERE i.source=?
+            """ + filter + " ORDER BY seen_at DESC, issue_key LIMIT 30 OFFSET ?", source, (page - 1) * 30);
+        var channelNames = new HashMap<String,String>();
+        for (var row : issues) {
+            if (List.of("UPSTREAM_RATE", "UPSTREAM_BALANCE").contains(row.get("rule"))) {
+                String[] parts = row.get("issue_key").toString().split(":");
+                if (parts.length == 3 && parts[1].matches("[0-9]{1,18}")) {
+                    row.put("channel_id", parts[1]);
+                    row.put("channel_name", channelNames.computeIfAbsent(parts[1], id -> {
+                        var names = db.query("""
+                            SELECT payload FROM finance_upstream_observation WHERE source=? AND channel_id=?
+                            ORDER BY observed_at DESC LIMIT 1
+                            """, (rs,n) -> upstreamJson(rs.getString(1)).path("name").asText(""), source, Long.parseLong(id));
+                        if (!names.isEmpty() && !names.get(0).isBlank()) return names.get(0);
+                        return db.queryForList("""
+                            SELECT email_masked FROM managed_accounts WHERE project_code='new-api' AND external_account_id=?
+                            """, String.class, id).stream().filter(Objects::nonNull).findFirst().orElse("");
+                    }));
+                }
+            }
+            String evidence = (String)row.get("evidence");
+            row.put("evidence", "UPSTREAM_BALANCE".equals(row.get("rule")) ? formatUpstreamEvidence(evidence)
+                : displayEvidence(evidence,source,((Number)row.get("seen_at")).longValue()));
+        }
+        result.put("issues", issues);
         result.put("issueTotal", db.queryForObject("SELECT COUNT(*) FROM finance_issue WHERE source=?" + filter, Long.class, source));
         return result;
     }
@@ -889,6 +1219,49 @@ public class FinanceService {
     private List<Card> storedDelivery(String source, String fingerprint) {
         return db.query("SELECT order_no,expected_quota FROM finance_delivered_card WHERE source=? AND code_fingerprint=?",
             (rs, row) -> new Card(rs.getString(1), rs.getLong(2)), source, fingerprint);
+    }
+
+    public record DailyRate(long channelId, String model, LocalDate effectiveDate,
+                            BigDecimal costPerMillionTokens) {}
+
+    public record ChannelPolicy(long channelId, LocalDate effectiveDate, Boolean free, BigDecimal unitsPerYuan) {
+        public ChannelPolicy {
+            if (unitsPerYuan == null || Boolean.TRUE.equals(free)) unitsPerYuan = BigDecimal.ONE;
+        }
+    }
+
+    public void saveChannelPolicy(ChannelPolicy policy) {
+        if (policy.unitsPerYuan().signum() <= 0 || policy.unitsPerYuan().scale() > 8 ||
+            policy.unitsPerYuan().compareTo(BigDecimal.TEN.pow(12)) >= 0 || policy.channelId() <= 0 || policy.effectiveDate() == null || policy.free() == null ||
+            policy.effectiveDate().isBefore(LocalDate.of(2000,1,1))) throw new IllegalArgumentException("渠道计费设置无效");
+        String source = client().source();
+        try (var lease = locks.acquireFinance()) {
+            lease.assertHeld();
+            tx.executeWithoutResult(ignored -> {
+                db.update("DELETE FROM finance_channel_policy WHERE source=? AND channel_id=? AND effective_date=?",
+                    source,policy.channelId(),policy.effectiveDate());
+                db.update("INSERT INTO finance_channel_policy(source,channel_id,effective_date,free,units_per_yuan) VALUES (?,?,?,?,?)",source,policy.channelId(),policy.effectiveDate(),policy.free(),policy.unitsPerYuan());
+            });
+        }
+    }
+
+    public void saveRate(DailyRate rate) {
+        if (rate.channelId() <= 0 || rate.model() == null || rate.model().isBlank() || rate.model().length() > 512 ||
+            rate.effectiveDate() == null || rate.effectiveDate().isBefore(LocalDate.of(2000,1,1)))
+            throw new IllegalArgumentException("请填写有效的渠道、模型和生效日期");
+        var price = rate.costPerMillionTokens();
+            if (price == null || price.signum() < 0 || price.scale() > 8 || price.compareTo(new BigDecimal("1E12")) >= 0)
+                throw new IllegalArgumentException("单价必须为非负数，最多支持 8 位小数");
+        String source = client().source();
+        try (var lease = locks.acquireFinance()) {
+            lease.assertHeld();
+            tx.executeWithoutResult(ignored -> {
+                db.update("DELETE FROM finance_daily_rate WHERE source=? AND channel_id=? AND model=? AND effective_date=?",
+                    source,rate.channelId(),rate.model(),rate.effectiveDate());
+                db.update("INSERT INTO finance_daily_rate VALUES (?,?,?,?,?)",source,rate.channelId(),rate.model(),
+                    rate.effectiveDate(),rate.costPerMillionTokens());
+            });
+        }
     }
 
     public void acknowledge(String key) {

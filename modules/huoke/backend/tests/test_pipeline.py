@@ -54,13 +54,7 @@ def test_model_missing_config_does_not_call(monkeypatch):
     with pytest.raises(ValueError,match='未配置'):analyze(1)
 
 
-def test_budget_blocks_before_request(monkeypatch):
-    model_config(monkeypatch);monkeypatch.setattr(settings(),'ai_round_budget',.000001)
-    monkeypatch.setattr('app.analysis.httpx.post',lambda *a,**k:pytest.fail('Budget exceeded external call'))
-    with pytest.raises(ValueError,match='预算'):analyze(1)
-
-
-def test_unknown_usage_keeps_reservation_and_prevents_recall(monkeypatch):
+def test_unknown_usage_prevents_recall(monkeypatch):
     model_config(monkeypatch)
     calls=[]
     def fail(*a,**kw):calls.append(1);raise httpx.ReadTimeout('timeout')
@@ -69,7 +63,7 @@ def test_unknown_usage_keeps_reservation_and_prevents_recall(monkeypatch):
     with pytest.raises(ValueError):analyze(1)
     assert len(calls)==1
     with Session() as s:
-        call=s.scalar(select(AnalysisCall));assert call.estimated_usd is None and call.reserved_usd>0
+        call=s.scalar(select(AnalysisCall));assert call.estimated_usd is None and call.reserved_usd==0
 
 
 @pytest.mark.parametrize('invalid', [False, True])
@@ -104,4 +98,4 @@ def test_structured_analysis_usage_cache_and_validation_diagnostics(monkeypatch,
     with Session() as s:
         call = s.scalar(select(AnalysisCall))
         assert call.input_tokens == 100 and call.output_tokens == 50
-        assert call.estimated_usd == pytest.approx(.0002)
+        assert call.estimated_usd is None and call.reserved_usd == 0

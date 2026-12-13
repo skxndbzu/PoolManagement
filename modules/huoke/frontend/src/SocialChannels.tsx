@@ -97,7 +97,8 @@ export function SocialChannels({api, owner, group}: {api: API, owner: boolean, g
       </>}
     </details>}
     <div className="columns">{visible.map(c=><article className="panel" key={c.platform}>
-      <div className="section-title"><h3>{c.name}</h3><span className="badge">{!c.enabled ? '已停用' : c.routes?.length ? '已启用' : labels[c.status] || c.status}</span></div>
+      <div className="section-title"><h3>{c.name}{['qq','wechat'].includes(c.platform) && " · 旧版执行器"}</h3><span className="badge">{!c.enabled ? '已停用' : c.routes?.length ? '已启用' : labels[c.status] || c.status}</span></div>
+      {['qq','wechat'].includes(c.platform) && <p>自动采集与推送请使用顶部「群聊获客」。以下状态仅适用于旧版执行器。</p>}
       <p>{c.description}</p>
       {c.routes?.length ? <>
         {c.routes.map((route:R) => <ChannelRun key={route.mode} run={route} title={route.mode === 'server_feed' ? '服务器定时读取' : '本地补采（电脑需在线）'} onReview={reviewSample} busy={busy}/>)}

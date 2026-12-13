@@ -626,7 +626,6 @@ def register_workspace(app, role, reviewer):
             points = set(s.scalars(select(ContactPoint.lead_id).where(ContactPoint.verified.is_(True), ContactPoint.kind.in_(CONTACT_KINDS)))) | set(
                 s.scalars(select(Contact.lead_id).where(Contact.verified.is_(True))))
             events = list(s.scalars(select(Touchpoint)))
-            calls = list(s.scalars(select(AnalysisCall)))
             cutoff = threshold(s)
             markets = {m.lead_id: market_state(m, cutoff) for m in s.scalars(select(LeadMarket))}
             promotions = pending_domestic_promotions(s, cutoff)
@@ -647,8 +646,7 @@ def register_workspace(app, role, reviewer):
             for l, w in rows:
                 g = grouped.setdefault(l.source, {'source': l.source, 'candidates': 0, 'reviewed': 0, 'valid': 0, 'invalid': 0,
                     'with_contact': 0, 'with_candidate_contact': 0, 'review_seconds': 0, 'conversation': set(), 'registered': set(), 'first_call': set(), 'paid': set(), 'retained': set(),
-                    'manual_contacted': set(), 'manual_replied': set(),
-                    'estimated_ai_usd': 0, 'unresolved_calls': 0})
+                    'manual_contacted': set(), 'manual_replied': set()})
                 g['candidates'] += 1
                 if w:
                     g['reviewed'] += int(w.qualification != 'pending')
@@ -663,11 +661,6 @@ def register_workspace(app, role, reviewer):
                     grouped[source_by_id[t.lead_id]]['manual_contacted' if t.kind == 'outbound' else 'manual_replied'].add(t.lead_id)
                 if t.lead_id in source_by_id and t.kind in ('conversation', 'registered', 'first_call', 'paid', 'retained'):
                     grouped[source_by_id[t.lead_id]][t.kind].add(t.lead_id)
-            for c in calls:
-                if c.lead_id in source_by_id:
-                    g = grouped[source_by_id[c.lead_id]]
-                    g['estimated_ai_usd'] += c.estimated_usd or 0
-                    g['unresolved_calls'] += int(c.estimated_usd is None)
             for g in grouped.values():
                 replies = len(g['manual_contacted'] & g['manual_replied'])
                 contacted = len(g['manual_contacted'])
@@ -676,7 +669,6 @@ def register_workspace(app, role, reviewer):
                 for k in ('conversation', 'registered', 'first_call', 'paid', 'retained'):
                     g[k] = len(g[k])
                 g['valid_rate'] = g['valid'] / g['reviewed'] if g['reviewed'] else None
-                g['ai_cost_per_valid'] = g['estimated_ai_usd'] / g['valid'] if g['valid'] and not g['unresolved_calls'] else None
             return {'channels': list(grouped.values()),
                 'acquisition': {
                     'total': len(rows),

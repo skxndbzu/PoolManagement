@@ -9,19 +9,22 @@ import {
   DiscoverySources,
 } from "./Workspace";
 import { OwnerAccount, ModelSettings } from "./Settings";
+import { PromptSettings } from "./PromptSettings";
+import { GroupInbox } from "./GroupInbox";
 import { SocialChannels } from "./SocialChannels";
 
 type Row = Record<string, any>;
 const pages = {
   today: { title: "今日待办", description: "核实新需求，处理待回复和到期跟进。" },
+  groups: { title: "群聊获客", description: "选择采集群，核对 AI 识别的需求和 Telegram 推送状态。" },
   leads: { title: "线索库", description: "查找线索、核对原文与联系方式，记录跟进。" },
   review: { title: "消息审核", description: "逐条核对联系人和草稿，跟踪提交结果。群聊由你手动跟进。" },
   channels: { title: "采集渠道", description: "查看平台接入方式、采集配置与实际运行结果。" },
-  settings: { title: "工作台设置", description: "管理独立账号、分析模型、预算和获客统计。" },
+  settings: { title: "工作台设置", description: "管理独立账号、分析模型和获客统计。" },
 };
 type Page = keyof typeof pages;
 const channelSections = [["sources", "公开来源"], ["social", "社交与导入"], ["runs", "运行记录"], ["audit", "审计事件"]];
-const settingSections = [["account", "账号与权限"], ["model", "分析模型"], ["cost", "成本与限额"], ["metrics", "效果统计"]];
+const settingSections = [["account", "账号与权限"], ["model", "分析模型"], ["prompts", "获客提示词"], ["product", "产品信息"], ["metrics", "效果统计"]];
 const names: Row = {
   pending_review: "待审核",
   approved: "已确认",
@@ -51,7 +54,10 @@ const link = (url: string, label = "查看原文 ↗") =>
     <span>链接不可用</span>
   );
 
+const towerEntry = import.meta.env.BASE_URL === '/huoke/' && location.pathname === '/huoke/embed';
+
 function App() {
+  const [tower, setTower] = useState<boolean | null>(towerEntry ? true : null);
   const [loginMode, setLoginMode] = useState("password");
   const [username, setUsername] = useState("");
   const [passwordConfigured, setPasswordConfigured] = useState(false);
@@ -82,7 +88,9 @@ function App() {
     method = "POST",
     authToken = token,
   ) {
-    const r = await fetch(`${import.meta.env.BASE_URL}api${path}`, {
+    if (tower) authToken = sessionStorage.getItem("poolguard-token") || "";
+    const request = () => fetch(`${import.meta.env.BASE_URL}api${path}`, {
+      ...(tower ? { redirect: "error" as const, credentials: "omit" as const } : {}),
       method: body === undefined ? "GET" : method,
       headers: {
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
@@ -90,6 +98,20 @@ function App() {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    let r = await request();
+    if (body === undefined) {
+      for (const delay of [1500, 4000, 10000, 20000]) {
+        if (![500, 502, 503, 504].includes(r.status)) break;
+        await new Promise(resolve => setTimeout(resolve, delay));
+        r = await request();
+      }
+    }
+    if (tower && r.status === 401) {
+      setOverview(null);
+      throw Error("请先登录青鸟塔台，再进入获客工作台。");
+    }
+    if (!r.headers.get("content-type")?.includes("application/json"))
+      throw Error("工作台请求失败（HTTP " + r.status + "），请刷新重试。");
     const data = await r.json();
     if (!r.ok)
       throw Error(
@@ -108,6 +130,7 @@ function App() {
     setOverview(o);
     setMessages(m);
     setActivity(a);
+    setError(old => old.startsWith('工作台请求失败') ? '' : old);
   }
   async function act(fn: () => Promise<unknown>, success = "已保存") {
     setBusy(true);
@@ -132,7 +155,7 @@ function App() {
   }
   const navigate = (p: Page) => {
     setPage(p);
-    setSection(p === "settings" ? "account" : "sources");
+    setSection(p === "settings" ? (tower ? "model" : "account") : "sources");
     setError("");
     setNote("");
     setSelected(null);
@@ -142,12 +165,28 @@ function App() {
   };
   useEffect(() => {
     if (!overview) return;
-    const interval = setInterval(() => {
-      refresh().catch((e) => setError(e.message));
-    }, 15000);
-    return () => clearInterval(interval);
+    let active = true;
+    let timer = window.setTimeout(poll, 15000);
+    async function poll() {
+      try { await refresh(); }
+      catch (e) { if (active) setError((e as Error).message); }
+      if (active) timer = window.setTimeout(poll, 15000);
+    }
+    return () => { active = false; clearTimeout(timer); };
   }, [token, !!overview]);
   useEffect(() => {
+    if (towerEntry) return;
+    api("/auth/mode").then(d => {
+      if (typeof d.tower !== "boolean") throw Error("鉴权配置无效");
+      setTower(d.tower);
+    }).catch(e => setError(e.message));
+  }, []);
+  useEffect(() => {
+    if (tower === null) return;
+    if (tower) {
+      refresh().catch(e => setError(e.message));
+      return;
+    }
     api("/auth/status")
       .then((d) => {
         setPasswordConfigured(d.password_configured);
@@ -155,13 +194,13 @@ function App() {
       })
       .catch(() => {});
     refresh().catch(() => {});
-  }, []);
+  }, [tower]);
   const owner = overview?.role === "reviewer";
   const embedded = location.pathname === `${import.meta.env.BASE_URL}embed`;
   const towerLink = import.meta.env.BASE_URL === "/huoke/" && !embedded ? (
     <a href="/">← 返回青鸟塔台</a>
   ) : null;
-  if (!overview)
+  if (!overview && tower === false)
     return (
       <main className={embedded ? "login embedded-login" : "login"}>
         {towerLink}
@@ -254,14 +293,14 @@ function App() {
       </main>
     );
   const current = pages[page];
-  const sections = page === "channels" ? channelSections : page === "settings" ? settingSections : null;
+  const sections = page === "channels" ? channelSections : page === "settings" ? settingSections.filter(([k]) => (!tower || k !== "account") && (owner || k !== "prompts")) : null;
   const pendingReviews = messages.filter((m) => m.status === "pending_review").length;
   return (
     <div className="workbench">
       <header className="workbench-bar">
         {!embedded && <div className="workbench-brand">青鸟获客 {towerLink}</div>}
         <nav className="workbench-nav" aria-label="获客工作台">
-          {(Object.keys(pages) as Page[]).map((key) => (
+          {(Object.keys(pages) as Page[]).filter(k => owner || k !== "groups").map((key) => (
             <button key={key} aria-current={page === key ? "page" : undefined} onClick={() => {
               setBucket("");
               navigate(key);
@@ -270,12 +309,12 @@ function App() {
             </button>
           ))}
         </nav>
-        <button className="text workbench-exit" onClick={() => {
+        {tower === false && <button className="text workbench-exit" onClick={() => {
           api("/auth/logout", {}).finally(() => {
             setToken("");
             setOverview(null);
           });
-        }}>退出<span className="sr-only">工作台</span></button>
+        }}>退出<span className="sr-only">工作台</span></button>}
       </header>
       <main className="workbench-content" aria-labelledby="workbench-heading">
         <div className="page-heading workbench-heading">
@@ -283,8 +322,12 @@ function App() {
             <h1 id="workbench-heading">{current.title}</h1>
             <p className="muted">{current.description}</p>
           </div>
-          <span className="workbench-role">{owner ? "所有者审核" : "运维权限"}</span>
+          {overview && <span className="workbench-role">{owner ? "所有者审核" : "运维权限"}</span>}
         </div>
+        {!overview && <div role="status">{error || "正在加载工作台数据…"}
+          {error && (error.includes("请先登录") ? <a href="/?from=huoke#huoke" target="_top">返回塔台登录</a> :
+            <button onClick={() => refresh().catch(e => setError(e.message))}>重试</button>)}</div>}
+        {overview && <>
         {sections && <nav className="section-nav" aria-label="页面分区">
           {sections.map(([key, title]) => (
             <button key={key} aria-current={section === key ? "true" : undefined} onClick={() => {
@@ -315,6 +358,8 @@ function App() {
               {note}
             </div>
           )}
+          {page === "groups" && owner && <GroupInbox api={api} openLead={id => {navigate("leads"); act(() => openLead(id), "");}}
+            configure={() => {navigate("settings"); setSection("model");}} />}
           {page === "today" && (
             <Today
               api={api}
@@ -880,6 +925,7 @@ function App() {
                 ))}
               </section>
           )}
+          {page === "settings" && section === "prompts" && owner && <PromptSettings api={api} />}
           {page === "settings" && section === "model" && <ModelSettings api={api} owner={owner} />}
           {page === "settings" && section === "account" && (
               <OwnerAccount
@@ -894,31 +940,8 @@ function App() {
               />
           )}
           {page === "settings" && section === "metrics" && <Metrics api={api} />}
-          {page === "settings" && section === "cost" && (
+          {page === "settings" && section === "product" && (
             <div className="columns">
-              <section className="panel">
-                <h2>运行成本与限额</h2>
-                <div className="cost-number">
-                  ${overview.cost.estimated_usd.toFixed(6)}
-                  <small>按供应商 Token 用量及配置价格估算</small>
-                </div>
-                <p>
-                  费用未决预占：$
-                  {overview.cost.unresolved_reserved_usd.toFixed(6)}
-                </p>
-                <p>
-                  每日试运行上限：${overview.cost.daily_budget} / 每月：$
-                  {overview.cost.monthly_budget}
-                </p>
-                <p className="muted">
-                  用户允许的
-                  $10,000/月为最高上限，不是消费目标。价格缺失时不发起模型调用。
-                </p>
-                <hr />
-                <p>开发迭代费用：{overview.cost.development_cost}</p>
-                <p>客户 API 供给成本：另行核算，当前未接入。</p>
-                <p>有效商机成本 / 转化率：样本和业务事件不足，暂无结论。</p>
-              </section>
               <section className="panel">
                 <h2>已确认产品事实</h2>
                 <p>{overview.product.description}</p>
@@ -961,6 +984,7 @@ function App() {
               </section>
             </div>
           )}
+        </>}
       </main>
     </div>
   );

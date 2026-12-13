@@ -270,6 +270,7 @@ Session = sessionmaker(engine, expire_on_commit=False)
 
 
 def init_db():
+    from . import group_inbox  # Register the group tables before create_all.
     Base.metadata.create_all(engine)
     with Session.begin() as s:
         if not s.get(Control, 1):
@@ -286,4 +287,5 @@ def event(s, kind, entity='', **detail):
 
 
 if __name__ == '__main__':
-    init_db()
+    from .db import init_db as initialize
+    initialize()

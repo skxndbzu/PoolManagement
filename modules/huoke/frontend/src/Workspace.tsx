@@ -1350,7 +1350,6 @@ export function Metrics({ api }: { api: API }) {
                 "首次调用",
                 "付费",
                 "留存",
-                "AI 成本 / 有效客户",
               ].map((x) => (
                 <th key={x}>{x}</th>
               ))}
@@ -1386,14 +1385,6 @@ export function Metrics({ api }: { api: API }) {
                 <td>{c.first_call}</td>
                 <td>{c.paid}</td>
                 <td>{c.retained}</td>
-                <td>
-                  {c.ai_cost_per_valid === null
-                    ? "未确定"
-                    : "$" + c.ai_cost_per_valid.toFixed(4)}
-                  {c.unresolved_calls > 0 && (
-                    <small>{c.unresolved_calls} 次费用未决</small>
-                  )}
-                </td>
               </tr>
             ))}
           </tbody>
@@ -1410,7 +1401,7 @@ export function Metrics({ api }: { api: API }) {
             )
           : "—"}{" "}
         分钟（按打开至保存的时间估算，单次上限 60
-        分钟）。开发成本、人工成本与客户毛利尚未核算，AI 成本按配置价格估算。
+        分钟）。
       </p>
     </section>
   );

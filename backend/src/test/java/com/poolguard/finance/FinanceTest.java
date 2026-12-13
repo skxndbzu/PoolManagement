@@ -46,6 +46,132 @@ class FinanceTest {
     @MockitoBean RankingRewardReader rankingRewards;
     @MockitoBean LiandongOrderClient liandong;
 
+    @Test void upstreamAmountsUsePlainDecimalsForOldAndNewEvidence() {
+        assertThat(FinanceService.formatUpstreamEvidence("渠道 #98 的账户余额减少 1.66228400，同期此密钥累计扣费增加 0E-8。差额超过 1 个上游额度"))
+            .isEqualTo("渠道 #98 的账户余额减少 1.662284 刀，同期此密钥累计扣费增加 0 刀。差额超过 1 刀");
+        assertThat(FinanceService.formatUpstreamEvidence("账户余额减少 1E+1 刀，同期已关联密钥扣费增加 1E-8 刀。"))
+            .isEqualTo("账户余额减少 10 刀，同期已关联密钥扣费增加 0.00000001 刀。");
+    }
+
+    @Test void browserStatementRecordsDayOnlyAfterCompleteImportAndMergesRefunds() {
+        var client=mock(NewApiFinanceClient.class);
+        when(client.source()).thenReturn("browser-statement-test");
+        when(connections.financeClient(anyString(),anyString())).thenReturn(client);
+        var day=LocalDate.now(FinanceService.ZONE).minusDays(2);
+        long at=day.atStartOfDay(FinanceService.ZONE).toEpochSecond()+60;
+        for (long refund : new long[]{0,125,125}) {
+            var order=new FinanceService.BrowserOrder("B-100",at,at+1,500,1,refund,List.of());
+            finance.importBrowserStatement(new FinanceService.BrowserStatement(day,1,List.of(order)));
+        }
+        var data=mapper.valueToTree(finance.dashboard(day,false,1,"all",1,false));
+        assertThat(data.at("/browserStatement/order_count").asInt()).isEqualTo(1);
+        assertThat(data.at("/sales/orders").asInt()).isEqualTo(1);
+        assertThat(data.at("/sales/refund_fen").asLong()).isEqualTo(125);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> finance.importBrowserStatement(
+            new FinanceService.BrowserStatement(day.plusDays(1),1,List.of()))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(finance.dashboard(day.plusDays(1),false,1,"all",1,false)).doesNotContainKey("browserStatement");
+    }
+
+    @Test void rendersBothHistoricalBalancesAndSmallCreditsInDollars() {
+        assertThat(FinanceService.formatQuotaEvidence("用户 #7，余额由 500000 调整为 500001 quota",
+            new java.math.BigDecimal("500000"))).isEqualTo("用户 #7，余额由 1 刀 调整为 1.000002 刀");
+    }
+
+    @Test void unexplainedSmallCreditRemainsVisibleAfterWalletSpend() {
+        String source = "spent-credit-test";
+        long now = Instant.now().getEpochSecond();
+        var client = mock(NewApiFinanceClient.class);
+        when(client.source()).thenReturn(source);
+        when(client.enabled()).thenReturn(true);
+        when(client.wallets()).thenReturn(List.of(new NewApiFinanceClient.Wallet(7, 91)));
+        db.update("INSERT INTO finance_wallet(source,user_id,quota,observed_at,prior_quota,prior_at) VALUES (?,?,?,?,?,?)",
+            source, 7, 91, now - 300, 100, now - 600);
+        var debit = new NewApiFinanceClient.Usage("paid",7,10,"wallet",500,now-450,5,"m",false);
+        when(client.usage(anyLong(),anyLong())).thenReturn(List.of(debit));
+        try (var lease = locks.acquireFinance()) { finance.collect(client, false, lease); }
+        assertThat(db.queryForObject("SELECT evidence FROM finance_issue WHERE source=? AND rule='BALANCE_INCREASE'",
+            String.class, source)).contains("增额至少 1 quota");
+    }
+
+    @Test void upstreamBalanceAndRateChangesAreRecordedOnce() throws Exception {
+        var prior = mapper.readTree("""
+            {"id":15,"provider":"sub2api","checked_at":10,"balance":22,"key_cost":4,"effective_multiplier":1}
+            """);
+        var next = mapper.readTree("""
+            {"id":15,"provider":"sub2api","checked_at":20,"balance":15,"key_cost":5,"effective_multiplier":1.5}
+            """);
+        finance.saveUpstream("test-upstream", prior);
+        finance.saveUpstream("test-upstream", next);
+        finance.saveUpstream("test-upstream", next);
+        assertThat(db.queryForList("SELECT rule FROM finance_issue WHERE source='test-upstream'",String.class))
+            .containsExactlyInAnyOrder("UPSTREAM_RATE","UPSTREAM_BALANCE");
+    }
+
+    @Test void quotaAdjustmentsRemainVisibleEvenWhenSubsequentSpendingHidesTheBalanceRise() {
+        String source = "manual-credit-test";
+        var client = mock(NewApiFinanceClient.class);
+        when(client.source()).thenReturn(source);
+        when(client.enabled()).thenReturn(true);
+        long at = Instant.now().getEpochSecond() - 60;
+        when(client.audit(anyLong(), anyLong())).thenReturn(List.of(
+            new NewApiFinanceClient.Audit("a", 12L, 1, "user.quota_add", at, 100L, 101L),
+            new NewApiFinanceClient.Audit("b", 12L, 1, "user.quota_override", at, 101L, 900L),
+            new NewApiFinanceClient.Audit("c", 12L, 1, "user.quota_override", at, 900L, 30L)));
+        for (int i = 0; i < 2; i++) {
+            try (var lease = locks.acquireFinance()) { finance.collect(client, false, lease); }
+        }
+        assertThat(db.queryForList("SELECT evidence FROM finance_issue WHERE source=? AND rule='MANUAL_CREDIT' ORDER BY issue_key",
+            String.class, source)).hasSize(2).first().asString().contains("100 调整为 101");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM finance_issue WHERE source=? AND rule='ADMIN_OPERATION'",
+            Long.class, source)).isEqualTo(1);
+    }
+
+    @Test void dailyReportExcludesChannelTestsAndRebuildingItDoesNotDuplicateCosts() {
+        String source = "usage-breakdown-test";
+        var day = LocalDate.now(FinanceService.ZONE).minusDays(1);
+        long start = day.atStartOfDay(FinanceService.ZONE).toEpochSecond();
+        var client = mock(NewApiFinanceClient.class);
+        when(client.source()).thenReturn(source);
+        when(client.enabled()).thenReturn(true);
+        when(client.usage(start, start + 86399)).thenReturn(List.of(
+            new NewApiFinanceClient.Usage("owner", 1, 72, "subscription", 20, start, 5, "gpt", false),
+            new NewApiFinanceClient.Usage("customer", 9, 48, "wallet", 25, start, 5, "gpt", false),
+            new NewApiFinanceClient.Usage("test", 9, 80, "wallet", 50, start, 5, "gpt", true)));
+        when(client.wallets()).thenReturn(List.of(new NewApiFinanceClient.Wallet(1, 100, "minghe")));
+        for (int i = 0; i < 2; i++) {
+            try (var lease = locks.acquireFinance()) { finance.collect(client, true, lease); }
+        }
+        assertThat(db.queryForObject("SELECT wallet_quota FROM finance_report WHERE source=? AND report_date=?",
+            Long.class, source, day)).isEqualTo(48);
+        assertThat(db.queryForObject("SELECT SUM(quota) FROM finance_usage_detail WHERE source=? AND is_probe",
+            Long.class, source)).isEqualTo(80);
+        when(connections.financeClient(anyString(), anyString())).thenReturn(client);
+        finance.saveRate(new FinanceService.DailyRate(5, "gpt", day, java.math.BigDecimal.ONE));
+        finance.saveRate(new FinanceService.DailyRate(5, "gpt", day.plusDays(1), java.math.BigDecimal.TEN));
+        var result = mapper.valueToTree(finance.dashboard(day, false, 1, "all", 1, false));
+        assertThat(result.at("/channelModels/0/user_quota").asLong()).isEqualTo(120);
+        assertThat(result.at("/channelModels/0/probe_quota").asLong()).isEqualTo(80);
+        assertThat(result.at("/margin/self_quota").asLong()).isEqualTo(72);
+        assertThat(result.at("/margin/estimated_self_cost").decimalValue()).isEqualByComparingTo("0.00002");
+        assertThat(result.at("/margin/priced_groups").asInt()).isEqualTo(1);
+        assertThat(result.at("/margin/user_quota").decimalValue()).isEqualByComparingTo("48");
+        assertThat(result.at("/margin/estimated_cost").decimalValue()).isEqualByComparingTo("0.000095");
+        assertThat(result.at("/margin/estimated_probe_cost").decimalValue()).isEqualByComparingTo("0.00005");
+        finance.saveChannelPolicy(new FinanceService.ChannelPolicy(5,day,true,null));
+        var free = mapper.valueToTree(finance.dashboard(day,false,1,"all",1,false));
+        assertThat(free.at("/margin/estimated_cost").decimalValue()).isZero();
+        assertThat(free.at("/margin/estimated_probe_cost").decimalValue()).isZero();
+        assertThat(free.at("/margin/priced_user_quota").asLong()).isEqualTo(48);
+        finance.saveChannelPolicy(new FinanceService.ChannelPolicy(5,day,false,java.math.BigDecimal.TEN));
+        var paid = mapper.valueToTree(finance.dashboard(day,false,1,"all",1,false));
+        assertThat(paid.at("/margin/estimated_cost").decimalValue()).isEqualByComparingTo("0.000095");
+        db.update("DELETE FROM finance_daily_rate WHERE source=?",source);
+        db.update("INSERT INTO finance_observed_rate(source,channel_id,model,observation_date,unit_cost) VALUES (?,?,?,?,?)",
+            source,5,"gpt",day,java.math.BigDecimal.ONE);
+        var discounted = mapper.valueToTree(finance.dashboard(day,false,1,"all",1,false));
+        assertThat(discounted.at("/margin/estimated_cost").decimalValue()).isEqualByComparingTo("0.0000095");
+    }
+
     @Test void readsAndMatchesCardsWithoutPersistingSecretsOrTrustingAnIncompleteRead() throws Exception {
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         var yesterday = LocalDate.now(FinanceService.ZONE).minusDays(1);

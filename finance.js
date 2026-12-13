@@ -1,4 +1,4 @@
-const columns = ['order_no', 'paid_at', 'paid_fen', 'refund_fen', 'redemption_id', 'expected_quota'];
+const columns = ['order_no', 'paid_at', 'paid_fen', 'refund_fen', 'redemption_id', 'expected_dollars'];
 const deliveryColumn = 'card_code';
 const sourceNames = {
   REDEMPTIONS: '兑换码', TOPUPS: '在线充值', WALLETS: '用户余额',
@@ -6,6 +6,8 @@ const sourceNames = {
   RANKING_REWARDS: '巅峰排行榜奖励', LIANDONG_DETAILS: '链动发货与退款明细',
 };
 const ruleNames = {
+  UPSTREAM_RATE: '上游计费调整', UPSTREAM_BALANCE: '上游余额差额',
+  MANUAL_CREDIT: '管理员手动调整额度 · 请核对增额',
   CARD_QUOTA: '发货面额不符', REFUNDED_CARD: '退款订单的卡已兑换', CARD_MISSING: '兑换码待核实',
   CARD_BINDING_CONFLICT: '发货绑定冲突', ORDER_SOURCE_CONFLICT: '链动付款数据冲突',
   LIANDONG_DELIVERY_CONFLICT: '同一张卡出现在多个链动订单',
@@ -13,7 +15,8 @@ const ruleNames = {
 };
 const severityNames = { HIGH: '高风险', REVIEW: '待复核', DATA: '数据异常', INFO: '审计记录' };
 
-let report, selectedDay, poll;
+let report, selectedDay, poll, cancelLiandong;
+let liandongProgress='';
 let onlyOpen = true, page = 1;
 let issueKind = 'risk';
 let detailTab = 'redemptions', detailPage = 1, onlyUnmatched = false;
@@ -26,12 +29,12 @@ const number = value => value == null ? '—' : new Intl.NumberFormat('zh-CN').f
 const yuan = value => value == null ? '—' : new Intl.NumberFormat('zh-CN', {
   style: 'currency', currency: 'CNY',
 }).format(value / 100);
-const usd = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 4 });
-function quota(value, unit = '站内额度') {
+const amountFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 10 });
+const dollars = value => value == null ? '—' : amountFormat.format(value) + ' 刀';
+function quota(value, label = '') {
   if (value == null) return '—';
-  return report.quotaPerUnit > 0
-    ? usd.format(value / report.quotaPerUnit) + ' ' + unit
-    : number(value) + ' quota';
+  if (!(report.quotaPerUnit > 0)) return '待同步换算比例';
+  return dollars(value / report.quotaPerUnit) + (label ? ' · ' + label : '');
 }
 const dateTime = value => value ? new Date(value * 1000).toLocaleString('zh-CN', {
   timeZone: 'Asia/Shanghai', hour12: false,
@@ -49,6 +52,8 @@ export async function loadFinance(api) {
 }
 
 export function clearFinance() {
+  cancelLiandong?.();
+  liandongProgress='';
   requestId++;
   clearTimeout(poll);
   report = selectedDay = undefined;
@@ -63,9 +68,12 @@ export function clearFinance() {
 
 function issueRows(items) {
   return items.map(row => {
+    const id = row.channel_id ?? row.user_id;
+    const name = row.channel_id != null ? row.channel_name : row.username;
+    const subject = id == null ? '—' : `${row.channel_id != null ? '渠道' : '用户'} ${name ? html(name) + ' ' : ''}#${html(id)}`;
     const state = row.resolved_at ? (row.rule === 'BALANCE_INCREASE' ? '已关闭' : '已恢复') : row.acknowledged_at ? '已确认' : '待处理';
     return `<tr><td><strong>${html(ruleNames[row.rule] || row.rule)}</strong><small>${html(severityNames[row.severity])} · ${state}</small></td>
-      <td>${row.user_id ? '#' + number(row.user_id) : '—'}</td><td>${html(row.evidence)}</td>
+      <td>${subject}</td><td>${html(row.evidence)}</td>
       <td>${dateTime(row.seen_at)}</td><td>${state === '待处理' ? `<button class="text-button" data-finance-ack="${html(row.issue_key)}">确认</button>` : '—'}</td></tr>`;
   }).join('') || '<tr><td colspan="5">没有符合筛选条件的记录。</td></tr>';
 }
@@ -81,7 +89,7 @@ function redemptionTable(data, ready) {
   const rows = data.redemptionDetails.map(row => {
     const status = !row.order_no ? '待匹配' : row.refund_fen > 0 ? '订单有退款' : row.expected_quota > 0 && row.expected_quota !== row.quota ? '面额不符' : '已匹配';
     return `<tr><td>${dateTime(row.redeemed_at)}</td><td>#${html(row.user_id)}</td><td>#${html(row.redemption_id)}</td>
-      <td><strong>${quota(row.quota)}</strong>${report.quotaPerUnit ? `<small>${number(row.quota)} quota</small>` : ''}</td>
+      <td><strong>${quota(row.quota)}</strong></td>
       <td>${quota(row.wallet_quota)}${row.wallet_observed_at ? `<small>${dateTime(row.wallet_observed_at)}</small>` : ''}</td>
       <td><strong>${status}</strong>${row.order_no ? `<small>${html(row.order_no)}</small>` : ''}</td></tr>`;
   }).join('');
@@ -101,6 +109,107 @@ function orderTable(data, redemptionReady) {
     ${detailPager(data.sales.orders, detailPage, 'data-finance-detail-page', 25)}`;
 }
 
+function channelModelTable(data) {
+  const upstreams = new Map(data.upstreams.map(row => [row.id, row]));
+  const rows = data.channelModels.map(row => {
+    const perMillion = row.tokens > 0 ? (Number(row.user_quota) + Number(row.probe_quota)) * 1e6 / row.tokens : null;
+    const upstream = upstreams.get(row.channel_id);
+    const ratio = upstream?.model_multipliers?.[row.model];
+    const pricing = upstream?.pricing?.[row.model];
+    let billing = '待上游提供';
+    if (Number.isFinite(ratio)) billing = `实扣 / 标准费用 ${number(ratio)} 倍`;
+    else if (pricing?.billing_expr) billing = `<details><summary>分段计费表达式</summary>${html(pricing.billing_expr)}</details>`;
+    else if (pricing?.quota_type === 1) billing = `每次 ${dollars(pricing.model_price)}`;
+    else if (Number.isFinite(pricing?.model_ratio)) billing = `模型倍率 ${number(pricing.model_ratio)}，输出倍率 ${number(pricing.completion_ratio)}`;
+    if (data.freeChannels.includes(row.channel_id)) billing = '上游免费 · 0 刀';
+    return `<tr><td>#${number(row.channel_id)}</td><td>${html(row.model || '未记录')}</td>
+      <td>${number(row.requests)}</td><td>${quota(row.user_quota)}</td><td>${quota(row.probe_quota)}</td>
+      <td>${quota(perMillion)}</td><td>${billing}</td></tr>`;
+  }).join('');
+  return `<div class="table-wrap"><table class="finance-data-table"><thead><tr><th>渠道 ID</th><th>模型</th>
+    <th>请求数</th><th>用户消费</th><th>检测日志额度</th><th>每百万 Token 平均站内计费</th><th>上游模型倍率或计费规则</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="7">${html(data.usage.problem || '该账日暂无渠道流水')}</td></tr>`}</tbody></table></div>
+    ${detailPager(data.channelModelCount, detailPage, 'data-finance-detail-page', 25)}`;
+}
+
+function marginPanel(data) {
+  const m = data.margin;
+  const revenue = data.usage.consumption_count != null && data.quotaPerUnit > 0
+    ? Number(m.user_quota) / data.quotaPerUnit : null;
+  const complete = revenue != null && m.total_groups > 0 && m.priced_groups === m.total_groups && !data.usage.problem;
+  const pricedRevenue = data.quotaPerUnit > 0 && m.priced_groups > 0
+    ? Number(m.priced_user_quota) / data.quotaPerUnit : null;
+  const money = value => new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY',
+    maximumFractionDigits: 4 }).format(value);
+  return `<section class="panel finance-panel"><h3>当日预估毛利</h3>
+    <p>${complete ? money(revenue - m.estimated_cost) : '待核算'} · 已定价 ${number(m.priced_groups)} / ${number(m.total_groups)} 个渠道模型</p>
+    <p>对外消费收入 ${revenue == null ? '待核算' : money(revenue)} · 站内 1 刀折合 1 元</p>
+    ${revenue != null ? `<p>minghe 自用 ${(m.self_quota / data.quotaPerUnit).toLocaleString('zh-CN', { maximumFractionDigits: 4 })} 刀，已从收入剔除。</p>` : ''}
+    ${!complete && pricedRevenue != null ? `<p>已定价渠道模型的预估毛利 ${money(pricedRevenue - m.estimated_cost)}，对应对外消费收入 ${money(pricedRevenue)}。</p>` : ''}
+    ${m.priced_groups ? `<p>已定价部分的上游成本 ${money(m.estimated_cost)}，其中 minghe 自用 ${money(m.estimated_self_cost)}，渠道检测 ${money(m.estimated_probe_cost)}。</p>` : ''}
+    <details><summary>渠道计费方式</summary><form id="finance-policy">
+      <label>渠道 ID <input name="channelId" type="number" min="1" required></label>
+      <label>计费方式 <select name="mode"><option value="priced">按采购价计费</option><option value="free">上游免费（全部模型 0 刀）</option></select></label>
+      <label>实付 1 元到账的上游额度（刀）<input name="unitsPerYuan" type="number" min="0.00000001" max="999999999999.99999999" step="0.00000001" value="1" required></label>
+      <label>生效账日 <input name="effectiveDate" type="date" value="${html(data.day)}" required></label>
+      <button type="submit" class="primary-button small">保存计费方式</button>
+    </form>
+    ${data.channelPolicies.map(p => `<p>渠道 #${html(p.channel_id)} · ${p.free ? '上游免费' : '实付 1 元到账 ' + html(p.units_per_yuan) + ' 刀'} · ${html(p.effective_date)} 起</p>`).join('')}
+    </details>
+    <details><summary>配置估算单价</summary><form id="finance-rate">
+      <label>渠道 ID <input name="channelId" type="number" min="1" required></label>
+      <label>模型 <input name="model" maxlength="512" required></label>
+      <label>生效账日 <input name="effectiveDate" type="date" value="${html(data.day)}" required></label>
+      <label>每百万输入及输出 Token 的平均采购价（元）<input name="costPerMillionTokens" type="number" min="0" step="0.00000001" required></label>
+      <button type="submit" class="primary-button small">保存单价</button>
+    </form></details></section>`;
+}
+
+function upstreamPanel(data) {
+  const groups = new Map();
+  const usage = new Map(data.channelDailyUsage.map(row => [row.channel_id,row]));
+  for (const row of data.upstreams) {
+    if (row.ignored) continue;
+    const key = row.site_id || row.id;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  const rows = [...groups.values()].map(members => {
+    const leader = members.find(row => row.site_leader) || members[0];
+    const free = members.every(row => data.freeChannels.includes(row.id));
+    const user = members.reduce((sum,row) => sum + Number(usage.get(row.id)?.user_quota || 0), 0);
+    const probe = members.reduce((sum,row) => sum + Number(usage.get(row.id)?.probe_quota || 0), 0);
+    const details = members.map(row => {
+      const note = data.freeChannels.includes(row.id) ? '免费试用 · 成本 0 刀' :
+        [row.effective_multiplier != null ? number(row.effective_multiplier) + ' 倍' : '',
+         row.limit_remaining != null ? '密钥余量 ' + dollars(row.limit_remaining) : '',
+         row.problem || ''].filter(Boolean).join(' · ');
+      return `<div>#${number(row.id)} ${html(row.name || row.provider)} <small>${html(note)}</small>
+        ${row.available_models ? `<details><summary>${number(row.available_models.length)} 个可用模型</summary>${row.available_models.map(html).join('、')}</details>` : ''}</div>`;
+    }).join('');
+    return `<tr><td>${html(leader.site || leader.provider)}<small>${number(members.length)} 个渠道</small></td>
+      <td>${details}</td><td>${free ? '免费' : dollars(leader.site_leader ? leader.site_balance : leader.balance)}</td>
+      <td>${free ? dollars(0) : dollars(leader.site_leader ? leader.site_cost : leader.key_cost)}
+      ${!free && leader.site_cost != null && !leader.cost_complete ? '<small>部分密钥已采集</small>' : ''}</td>
+      <td>${data.usage.consumption_count == null ? '—' : quota(user)}</td><td>${data.usage.consumption_count == null ? '—' : quota(probe)}</td>
+      <td>${dateTime(leader.checked_at)}</td></tr>`;
+  }).join('');
+  return `<section class="panel finance-panel"><h3>按上游对账</h3><p>同一上游的钱包余额取最近一次有效读数，累计消费按密钥去重。</p>
+    <div class="table-wrap"><table class="finance-data-table"><thead><tr><th>上游</th><th>渠道与分组</th><th>钱包余额</th>
+    <th>密钥累计消费</th><th>当日用户消费</th><th>当日检测额度</th><th>采集时间</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7">该账日暂无上游快照。</td></tr>'}</tbody></table></div></section>`;
+}
+
+function userUsageTable(data) {
+  const rows = data.userUsage.map(row => `<tr><td>#${number(row.user_id)}</td><td>${number(row.requests)}</td>
+    <td>${quota(row.quota)}</td><td>${number(row.tokens)}</td></tr>`).join('');
+  const empty = data.usage.problem || '该账日暂无用户消费明细';
+  return `<div class="table-wrap"><table class="finance-data-table"><thead><tr><th>用户 ID</th>
+    <th>请求次数</th><th>消费额度</th><th>Tokens</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="4">${html(empty)}</td></tr>`}</tbody></table></div>
+    ${detailPager(data.usageUsers, detailPage, 'data-finance-detail-page', 25)}`;
+}
+
 function liandongTable(data) {
   const rows = data.liandongOrders.map(row => `<tr><td>${html(row.order_no)}</td><td>${dateTime(row.created_at)}</td>
     <td>${dateTime(row.paid_at)}</td><td>${yuan(row.amount_fen)}</td>
@@ -115,7 +224,7 @@ function liandongTable(data) {
 
 function rankingRewardTable(data, status, problem) {
   const rows = data.rankingRewardDetails.map(row => `<tr><td>${html(data.day)}</td><td>${number(row.position)}</td>
-    <td>#${html(row.user_id)}</td><td>${dateTime(row.awarded_at)}</td><td>${number(row.awarded_quota)} quota</td></tr>`).join('');
+    <td>#${html(row.user_id)}</td><td>${dateTime(row.awarded_at)}</td><td>${quota(row.awarded_quota)}</td></tr>`).join('');
   return `${rows && problem ? `<p class="finance-note muted">${html(problem)}，当前显示上次同步的记录。</p>` : ''}
     <div class="table-wrap"><table class="finance-data-table"><thead><tr>
     <th>榜单日期</th><th>名次</th><th>用户 ID</th><th>到账时间</th><th>实发额度</th></tr></thead>
@@ -141,7 +250,7 @@ function reviewPanel(data, usageProblem, rankingProblem, detailProblem) {
       <strong class="finance-review-status">${hasData ? (incomplete ? '部分数据待补' : '审核已运行') : '等待审核'}</strong>
     </div>
     <dl class="finance-totals finance-review-totals">
-      <div><dt>链动商家连接</dt><dd>${data.liandongConnected ? '已连接' : data.liandongConfigured ? '待同步' : '未授权'}</dd><small>${html(data.liandongState.problem || (data.liandongState.successful_at ? '最近同步 ' + dateTime(data.liandongState.successful_at) : '授权后每 15 分钟同步'))}</small></div>
+      <div><dt>链动商家连接</dt><dd>${data.liandongConnected ? '已连接' : data.liandongConfigured ? '待同步' : '未授权'}</dd><small>${html(data.liandongState.problem || (data.liandongState.successful_at ? '最近同步 ' + dateTime(data.liandongState.successful_at) : '登录链动后同步所选账日'))}</small></div>
       <div><dt>订单检查</dt><dd>${orderStatus}</dd><small>${html(sales.orders ? '已入账 ' + number(sales.orders) + ' 笔 · ' + number(sales.orders - sales.bound_orders) + ' 笔待关联发货卡' : '收到订单和发货信息后检查匹配与退款')}${detailProblem ? `<br>${html(detailProblem)}` : ''}</small></div>
       <div><dt>用户余额检查</dt><dd>${review.wallet_count != null ? number(review.wallet_count) + ' 个账户' : '等待余额快照'}</dd><small>${html(rankingProblem && data.rankingRewardsConfigured ? rankingProblem : ready && review.topups_ready
         ? '已读取充值和兑换' + (data.rankingRewardsConfigured ? '，余额核查计入实发奖励' : '') : '需要充值、兑换和余额数据')}</small></div>
@@ -165,7 +274,7 @@ export function financeView() {
   const rankingStatus = rankingProblem || '所选榜单日期暂无奖励记录';
   const detailProblem = sources.find(source => source.dataset === 'LIANDONG_DETAILS')?.problem;
   const liandongStatus = report.liandongState.problem || (!report.liandongConfigured
-    ? '需要商家授权' : report.liandongConnected ? '' : '等待订单同步');
+    ? '等待链动登录授权' : report.liandongConnected ? '' : '等待订单同步');
   const hasSales = sales.orders > 0 || report.liandongCoveredDay;
   const missingRefunds = sales.orders - sales.known_refunds;
   const refundNote = missingRefunds ? `${number(missingRefunds)} 笔退款信息待核实` : '已核对全部订单退款';
@@ -210,22 +319,26 @@ export function financeView() {
       <div class="ledger-title"><h4>New API · 站内额度</h4></div>
       <dl class="finance-totals">
         <div><dt>New API 兑换面额</dt><dd>${redemptionReady ? quota(redemptions.quota) : '—'}</dd>
-          <small>${redemptionReady ? `${number(redemptions.codes)} 张卡 · ${number(redemptions.users)} 个用户${report.quotaPerUnit > 0 ? ' · ' + number(redemptions.quota) + ' quota' : ''}` : '等待兑换记录'}</small></div>
+          <small>${redemptionReady ? `${number(redemptions.codes)} 张卡 · ${number(redemptions.users)} 个用户` : '等待兑换记录'}</small></div>
         <div><dt>已匹配订单的兑换卡</dt><dd>${redemptionReady ? number(redemptions.codes - redemptions.unmatched) + ' / ' + number(redemptions.codes) : '—'}</dd>
           ${redemptionReady ? `<button class="text-button" data-finance-detail="redemptions" data-unmatched>${number(redemptions.unmatched)} 张待匹配</button>` : '<small>等待兑换记录</small>'}</div>
         <div><dt>巅峰排行榜实发奖励</dt><dd>${rankingRewards.records ? quota(rankingRewards.quota) : '—'}</dd>
-          <small>${rankingRewards.records ? number(rankingRewards.users) + ' 位获奖用户' + (report.quotaPerUnit > 0 ? ' · ' + number(rankingRewards.quota) + ' quota' : '') : html(rankingStatus)}</small>
+          <small>${rankingRewards.records ? number(rankingRewards.users) + ' 位获奖用户' : html(rankingStatus)}</small>
           ${rankingRewards.records ? '<button type="button" class="text-button" data-finance-detail="ranking">查看奖励明细</button>' : ''}</div>
         <div><dt>消费日志额度</dt><dd>${usage.wallet_quota != null ? quota(usage.wallet_quota, '钱包额度') : usageProblem ? '暂不可用' : '待同步'}</dd>
           <small>${usage.wallet_quota != null ? `${quota(usage.subscription_quota, '套餐')} · ${quota(usage.unclassified_quota, '未分类')}` : html(usageProblem || '等待读取用量')}</small></div>
       </dl>
-      ${report.quotaPerUnit > 0 ? `<p class="muted finance-note">站内额度按当前 New API 比例显示，${number(report.quotaPerUnit)} quota = $1 站内额度。链动实收按订单人民币金额统计。</p>` : ''}
+      ${report.quotaPerUnit > 0 ? `<p class="muted finance-note">站内额度以刀显示，1 刀折算 1 元收入。链动实收按订单人民币金额统计。</p>` : ''}
       ${usage.wallet_quota != null ? `<p class="muted finance-note">消费汇总更新于 ${dateTime(usage.checked_at)} · ${number(usage.consumption_count)} 条日志</p>` : ''}
     </section>
+    ${marginPanel(report)}
+    ${upstreamPanel(report)}
     ${reviewPanel(report, usageProblem, rankingProblem, detailProblem)}
     <section class="panel finance-panel" id="finance-details">
       <div class="panel-heading finance-heading"><div><h3>对账明细</h3><p>兑换按兑换时间，订单按付款时间。钱包余额显示最近一次快照。</p></div>
         <div class="finance-controls" role="group" aria-label="明细类型">
+          <button type="button" class="secondary-button small" data-finance-detail="models" aria-pressed="${detailTab === 'models'}">渠道与模型</button>
+          <button type="button" class="secondary-button small" data-finance-detail="users" aria-pressed="${detailTab === 'users'}">用户消费</button>
           <button type="button" class="secondary-button small" data-finance-detail="redemptions" aria-pressed="${detailTab === 'redemptions'}">兑换明细</button>
           <button type="button" class="secondary-button small" data-finance-detail="orders" aria-pressed="${detailTab === 'orders'}">链动订单</button>
           <button type="button" class="secondary-button small" data-finance-detail="liandong" aria-pressed="${detailTab === 'liandong'}">链动同步</button>
@@ -233,6 +346,8 @@ export function financeView() {
         </div>
       </div>
       ${detailTab === 'redemptions' ? `<label class="finance-filter"><input type="checkbox" id="finance-unmatched" ${onlyUnmatched ? 'checked' : ''}> 仅待匹配</label>${redemptionTable(report, redemptionReady)}`
+        : detailTab === 'models' ? channelModelTable(report)
+        : detailTab === 'users' ? userUsageTable(report)
         : detailTab === 'ranking' ? rankingRewardTable(report, rankingStatus, rankingProblem)
           : detailTab === 'liandong' ? liandongTable(report) : orderTable(report, redemptionReady)}
     </section>
@@ -245,7 +360,7 @@ export function financeView() {
           <label><input type="checkbox" id="finance-open" ${onlyOpen ? 'checked' : ''}> 仅待处理</label>
         </div>
       </div>
-      <div class="table-wrap"><table class="finance-data-table"><thead><tr><th>类型</th><th>用户 ID</th><th>证据</th><th>最近发现</th><th>处理</th></tr></thead>
+      <div class="table-wrap"><table class="finance-data-table"><thead><tr><th>类型</th><th>关联对象</th><th>证据</th><th>最近发现</th><th>处理</th></tr></thead>
         <tbody>${issueRows(issues)}</tbody></table></div>
       ${detailPager(report.issueTotal, page, 'data-finance-page', 30)}
     </section>
@@ -255,11 +370,13 @@ export function financeView() {
       <div class="table-wrap"><table class="finance-data-table"><thead><tr><th>来源</th><th>最近成功</th><th>状态</th></tr></thead>
         <tbody>${sourceRows}</tbody></table></div></details>
     <details class="panel finance-panel" id="finance-connect-section" data-preserve="finance-liandong"><summary>链动商家授权</summary>
-      <form id="finance-liandong-connect">
-        <p class="muted">在链动商家后台完成登录后填写新会话的 Merchant-Token。验证成功后，每 15 分钟自动同步并对账。会话过期时更新授权。</p>
-        <label class="setting-label">链动商家令牌<input type="password" name="merchantToken" minlength="16" maxlength="256" required autocomplete="new-password" spellcheck="false"></label>
-        <button type="submit" class="primary-button small">验证并连接</button>
-      </form>
+      <p>首次使用，先在浏览器启用 Tampermonkey 或 Violentmonkey，再<a href="/liandong-connect.user.js" target="_blank" rel="noopener">安装或更新链动对账助手 1.1</a>。</p>
+      <p>选定账日为北京时间 ${html(report.day)}。自动对账滚动复核最近若干天，需保持塔台和链动窗口打开。</p>
+      <label>同步范围 <select id="liandong-days"><option value="1">1 天</option><option value="3">3 天</option><option value="7" selected>7 天</option><option value="14">14 天</option><option value="30">30 天</option></select></label>
+      <label><input type="checkbox" id="liandong-auto" ${report.day===report.today?'checked':''}> 每 15 分钟自动复核（截至今天）</label>
+      <button type="button" class="primary-button small" id="finance-liandong-connect">登录链动并授权同步</button>
+      <button type="button" class="secondary-button small" id="liandong-stop" ${cancelLiandong?'':'hidden'}>停止同步</button>
+      <p id="liandong-progress" role="status">${html(liandongProgress || (report.browserStatement ? '最近同步 '+dateTime(report.browserStatement.checked_at)+' · '+number(report.browserStatement.order_count)+' 笔订单' : '等待授权'))}</p>
     </details>
     <details class="panel finance-panel" id="finance-import-section" data-preserve="finance-import"><summary>历史订单补录（CSV）</summary>
       <form id="finance-import"><p class="muted">每行填一张卡。金额填人民币分，付款时间带时区。填写 New API 兑换码 ID 或发货卡密，二选一。卡密会在浏览器转成指纹后用于匹配。只导入订单时，发货字段留空。</p>
@@ -275,6 +392,8 @@ async function parseCsv(value) {
   const lines = value.replace(/^\uFEFF/, '').trim().split(/\r?\n/).filter(line => line.trim());
   const fields = line => line.split(',').map(part => part.trim().replace(/^"([^"]*)"$/, '$1'));
   const heading = fields(lines.shift() || '');
+  const legacy = heading[5] === 'expected_quota';
+  if (legacy) heading[5] = columns[5];
   const includesCode = heading.join(',') === [...columns, deliveryColumn].join(',');
   if (!includesCode && heading.join(',') !== columns.join(',')) throw new Error('CSV 表头不匹配，请下载模板。');
   if (!lines.length || lines.length > 5000) throw new Error('每次导入 1–5000 行。');
@@ -283,10 +402,21 @@ async function parseCsv(value) {
     if (parts.length !== heading.length) throw new Error(`第 ${index + 2} 行列数与表头不一致。`);
     const [orderNo, paidAt, paid, refunded, id, quota, code] = parts;
     if (![paid, refunded].every(part => /^\d+$/.test(part) && Number.isSafeInteger(Number(part)))
-      || ![id, quota].every(part => part === '' || /^\d+$/.test(part) && Number.isSafeInteger(Number(part))))
+      || (id && (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id))))
+      || (quota && !(legacy ? /^\d+$/ : /^\d+(\.\d{1,10})?$/).test(quota)))
       throw new Error(`第 ${index + 2} 行金额、ID 或额度格式有误。`);
+    let expectedQuota = null;
+    if (quota) {
+      if (!legacy && !(report.quotaPerUnit > 0)) throw new Error('请先同步站内额度换算比例。');
+      const [whole, fraction = ''] = quota.split('.');
+      const [rateWhole, rateFraction = ''] = String(legacy ? 1 : report.quotaPerUnit).split('.');
+      const scaled = BigInt(whole + fraction) * BigInt(rateWhole + rateFraction);
+      const divisor = 10n ** BigInt(fraction.length + rateFraction.length);
+      if (scaled % divisor || scaled / divisor > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`第 ${index + 2} 行兑换额度超出可记录精度或范围。`);
+      expectedQuota = Number(scaled / divisor);
+    }
     const row = { orderNo, paidAt, paidFen: Number(paid), refundFen: Number(refunded),
-      redemptionId: id ? Number(id) : null, expectedQuota: quota ? Number(quota) : null };
+      redemptionId: id ? Number(id) : null, expectedQuota };
     if (code) {
       if (id || !/^[a-f0-9]{32}$/.test(code)) throw new Error(`第 ${index + 2} 行请单独填写 32 位 New API 发货卡密。`);
       if (!globalThis.crypto?.subtle) throw new Error('请通过 HTTPS 打开塔台，以便在浏览器生成卡密指纹。');
@@ -304,6 +434,36 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
     if (document.querySelector('.finance-view')) render();
   };
   document.querySelector('#finance-refresh').onclick = () => perform(refresh);
+  const policyForm = document.querySelector('#finance-policy');
+  policyForm.elements.channelId.oninput = () => {
+    const policy = report.channelPolicies.find(p => p.channel_id === Number(policyForm.elements.channelId.value));
+    policyForm.elements.mode.value = policy?.free ? 'free' : 'priced';
+    policyForm.elements.unitsPerYuan.value = policy?.units_per_yuan ?? 1;
+    policyForm.elements.unitsPerYuan.disabled = !!policy?.free;
+  };
+  policyForm.elements.mode.onchange = () => {
+    policyForm.elements.unitsPerYuan.disabled = policyForm.elements.mode.value === 'free';
+  };
+  policyForm.onsubmit = event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    perform(async () => {
+      await api('/finance/channel-policy','PUT',{channelId:Number(form.get('channelId')),
+        effectiveDate:form.get('effectiveDate'),free:form.get('mode') === 'free',unitsPerYuan:form.get('unitsPerYuan')});
+      await refresh();
+      notice('渠道计费方式已生效。');
+    });
+  };
+  document.querySelector('#finance-rate').onsubmit = event => {
+    event.preventDefault();
+    const input = Object.fromEntries(new FormData(event.currentTarget));
+    input.channelId = Number(input.channelId);
+    perform(async () => {
+      await api('/finance/rates', 'PUT', input);
+      await refresh();
+      notice('估算单价已保存。');
+    });
+  };
   document.querySelector('#finance-sync').onclick = () => perform(async () => {
     const result = await api('/finance/sync', 'POST');
     await refresh();
@@ -412,22 +572,98 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
       notice(`已导入 ${result.orders} 笔订单和 ${result.cards} 条发货记录。`);
     });
   };
-  document.querySelector('#finance-liandong-connect').onsubmit = event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const field = form.elements.namedItem('merchantToken');
-    const merchantToken = field.value.trim();
-    field.value = '';
-    perform(async () => {
-      if (location.protocol !== 'https:') throw new Error('请通过 HTTPS 打开塔台后绑定链动。');
-      await api('/finance/liandong/connection', 'PUT', { merchantToken });
-      await refresh();
-      notice('链动订单读取已验证，正在同步。');
-    });
+  document.querySelector('#liandong-stop').onclick=()=>cancelLiandong?.();
+  document.querySelector('#finance-liandong-connect').onclick = () => {
+    cancelLiandong?.();
+    const merchant='https://wzyp.cn';
+    const days=Number(document.querySelector('#liandong-days').value);
+    const rolling=document.querySelector('#liandong-auto').checked;
+    const end=report.day;
+    const nonce=crypto.randomUUID();
+    const popup=window.open(merchant+'/merchant/order/list','poolguard_liandong');
+    if (!popup) {notice('请允许塔台打开链动窗口。',true);return;}
+    const progress=text=>{
+      liandongProgress=text;
+      const el=document.querySelector('#liandong-progress');
+      if (el) el.textContent=text;
+    };
+    const checkpoint='liandong-progress-v2:'+days+':'+(rolling?'rolling':end);
+    const send=(type,data={})=>popup.postMessage({type,nonce,...data},merchant);
+    let cursor=0, cycleEnd, day, nextRun=0, writing=false, stopped=false, approved=false;
+    function beginCycle() {
+      cycleEnd=rolling?new Date(Date.now()+8*3600000).toISOString().slice(0,10):end;
+      const saved=localStorage.getItem(checkpoint)?.split('|');
+      cursor=saved?.[0]===cycleEnd && Number.isInteger(Number(saved[1])) && Number(saved[1])>=0 && Number(saved[1])<days ? Number(saved[1]) : 0;
+    }
+    beginCycle();
+    function tick() {
+      if (stopped) return;
+      if (popup.closed) {cancelLiandong();progress('链动窗口已关闭，已入账日期保留。');return;}
+      if (writing || Date.now()<nextRun) return;
+      if (!approved) {send('pg-range-init',{end,days,rolling});return;}
+      if (cursor>=days) beginCycle();
+      day=new Date(Date.parse(cycleEnd)-cursor*86400000).toISOString().slice(0,10);
+      progress('正在同步 '+day+'（'+(cursor+1)+' / '+days+'）');
+      send('pg-read',{day});
+      nextRun=Date.now()+30000;
+    }
+    async function receive(event) {
+      const msg=event.data;
+      if (stopped || event.origin!==merchant || event.source!==popup) return;
+      if (msg?.type==='pg-helper-loaded') {send('pg-range-init',{end,days,rolling});return;}
+      if (msg?.nonce!==nonce) return;
+      if (msg.type==='pg-ready') {progress('请在链动窗口确认授权。');return;}
+      if (msg.type==='pg-approved') {if (!approved) {approved=true;nextRun=0;tick();}return;}
+      if (msg.type==='pg-read-error' && msg.day===day) {
+        progress(day+' 暂停：'+msg.message+'。恢复登录或网络后自动重试。');
+        nextRun=Date.now()+60000;return;
+      }
+      if (msg.type!=='pg-statement' || writing || msg.statement?.day!==day || !approved) return;
+      writing=true;
+      try {
+        await api('/finance/liandong/browser-statement','POST',msg.statement);
+        if (stopped) return;
+        cursor++;
+        localStorage.setItem(checkpoint,cycleEnd+'|'+cursor);
+        const done=cursor===days;
+        const text=done?'已同步 '+days+' 个账日'+(rolling?'，15 分钟后自动复核。':'。'):day+' 已入账。';
+        send('pg-saved',{day,text});day=null;progress(text);
+        nextRun=done && rolling ? Date.now()+900000 : 0;
+        if (done) {
+          localStorage.removeItem(checkpoint);
+          if (!rolling) {cancelLiandong();progress(text);}
+          await refresh();
+        }
+      } catch(e) {
+        if (!stopped) {progress('同步暂缓：'+e.message+'。已完成的账日保留，稍后重试。');nextRun=Date.now()+60000;}
+      } finally {writing=false;}
+    }
+    const timer=setInterval(tick,1500);
+    cancelLiandong=()=>{
+      stopped=true;clearInterval(timer);window.removeEventListener('message',receive);
+      if (!popup.closed) send('pg-stop');
+      cancelLiandong=null;progress('同步已停止，已入账日期保留。');
+      const stop=document.querySelector('#liandong-stop');if(stop)stop.hidden=true;
+    };
+    document.querySelector('#liandong-stop').hidden=false;
+    progress('等待链动窗口连接。请确认已更新对账助手至 1.1。');
+    window.addEventListener('message',receive);
+    tick();
   };
   clearTimeout(poll);
-  if (report.running) poll = setTimeout(() => {
-    if (document.querySelector('.finance-view') && !document.activeElement?.matches('input, textarea, select'))
-      refresh().catch(error => notice(error.message, true));
-  }, 3500);
+  if (report.running || report.day === report.today) {
+    const check = () => {
+      const view = document.querySelector('.finance-view');
+      if (!view) return;
+      if (document.hidden || view.querySelector('details[open]') || document.activeElement?.matches('input, textarea, select')) {
+        poll = setTimeout(check, 15000);
+        return;
+      }
+      refresh().catch(error => {
+        notice(error.message, true);
+        poll = setTimeout(check, 60000);
+      });
+    };
+    poll = setTimeout(check, report.running ? 3500 : 60000);
+  }
 }
