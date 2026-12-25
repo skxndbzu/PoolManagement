@@ -288,7 +288,8 @@ public class DetectionService {
             pauseControl(account, adapter.projectCode()+" 缺少隔离回执，请手工确认后恢复监测");
             return false;
         }
-        switch (adapter.isolationState(account.getExternalAccountId(), account.getGuardOperationId())) {
+        var receipt=adapter.isolationReceipt(account.getExternalAccountId(), account.getGuardOperationId());
+        switch (receipt.state()) {
             case ISOLATED -> {
                 if (!account.getDisabledByGuard()) {
                     account.setStatus(AccountStatus.DEGRADED);
@@ -304,11 +305,30 @@ public class DetectionService {
             }
             case NONE -> { account.setGuardOperationId(null); account.setDisabledByGuard(false); account.setRemoteEnabled(true); }
             case CONFLICT -> {
+                if(Boolean.TRUE.equals(receipt.enabled())) {
+                    resumeAfterConflict(account);
+                    log.warn("[冲突后恢复自动监测] account={} New API 当前已启用，已清除旧隔离归属",label(account));
+                    return true;
+                }
                 pauseControl(account, adapter.projectCode()+" 启停已被其他操作改变或隔离回执失效，请手工确认后恢复监测");
                 return false;
             }
         }
         return true;
+    }
+    private void resumeAfterConflict(ManagedAccount account) {
+        account.setRemoteEnabled(true);
+        account.setMonitoring(true);
+        account.setDisabledByGuard(false);
+        account.setGuardOperationId(null);
+        account.setPassStreak(0);
+        account.setFailStreak(0);
+        account.setConsecutiveErrors(0);
+        account.setEvaluationFingerprint(null);
+        account.setPauseCause(null);
+        account.setPauseReason(null);
+        account.setLastFailureReason(null);
+        account.setStatus(AccountStatus.UNTESTED);
     }
     private void pauseControl(ManagedAccount account, String reason) {
         account.setPauseCause("CONFLICT");

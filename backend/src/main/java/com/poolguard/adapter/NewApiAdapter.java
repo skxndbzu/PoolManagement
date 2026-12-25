@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpMethod;
+import org.springframework.web.client.RestClient;
 import org.springframework.stereotype.Component;
 import java.util.*;
 
@@ -12,6 +13,7 @@ import java.util.*;
 @Profile("!demo")
 public class NewApiAdapter extends AbstractHttpProjectAdapter {
     private final String endpointType;
+    private final String baseUrl;
     public NewApiAdapter(ObjectMapper mapper,
             @Value("${poolguard.adapters.new-api.base-url:http://127.0.0.1:3000}") String url,
             @Value("${poolguard.adapters.new-api.internal-token:}") String key,
@@ -19,6 +21,7 @@ public class NewApiAdapter extends AbstractHttpProjectAdapter {
             @Value("${poolguard.adapters.new-api.endpoint-type:auto}") String endpointType) {
         super(mapper, url, key, enabled, "", Map.of("Authorization", "Bearer " + key));
         this.endpointType = endpointType;
+        this.baseUrl = url.strip().replaceAll("/+$", "");
     }
     public String projectCode() { return "new-api"; }
     public String capability() { return "文字 API 渠道降智检测、隔离期间复检及回执恢复；需 New API PoolGuard 扩展和管理员个人访问令牌"; }
@@ -93,6 +96,21 @@ public class NewApiAdapter extends AbstractHttpProjectAdapter {
         if (!id.equals(detail.path("id").asText())) throw new AdapterException("New API 渠道详情与请求不匹配");
         return detail;
     }
+    public Map<String,Integer> qualityChannels(String group, String probeKey) {
+        if (probeKey == null || probeKey.isBlank()) return Map.of();
+        try {
+            var result = RestClient.builder().baseUrl(baseUrl).build().get().uri("/api/log/token")
+                .header("Authorization","Bearer "+probeKey).retrieve().body(JsonNode.class);
+            var rows = result == null ? null : result.path("data");
+            if(rows==null||!rows.isArray())return Map.of();
+            Map<String,Integer> channels=new HashMap<>();
+            for(var row:rows)
+                if(group.equals(row.path("group").asText())&&!row.path("request_id").asText().isBlank())
+                    channels.put(row.path("request_id").asText(),row.path("channel").asInt());
+            return channels;
+        } catch (RuntimeException e) { return Map.of(); }
+    }
+    @Override
     public Answer ask(String id, String model, String question) {
         long started = System.nanoTime();
         var data = json(HttpMethod.POST, "/api/channel/poolguard/probe",
@@ -106,6 +124,10 @@ public class NewApiAdapter extends AbstractHttpProjectAdapter {
         return new Answer(text, (int)Math.min(Integer.MAX_VALUE, (System.nanoTime()-started)/1_000_000), version);
     }
     public IsolationState isolationState(String id, String operationId) { return control(id, operationId, "inspect", null).state(); }
+    @Override public IsolationReceipt isolationReceipt(String id,String operationId) {
+        var receipt=control(id,operationId,"inspect",null);
+        return new IsolationReceipt(receipt.state(),receipt.enabled());
+    }
     public void isolate(String id, String operationId, String version) {
         if (version == null || !version.matches("[0-9]+")) throw new AdapterException("New API 答题缺少控制版本");
         try {

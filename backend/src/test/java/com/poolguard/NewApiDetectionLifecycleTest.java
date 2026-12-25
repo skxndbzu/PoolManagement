@@ -225,7 +225,7 @@ class NewApiDetectionLifecycleTest {
         assertThat(remote.authorization).containsOnly("Bearer mock-admin-pat");
         assertThat(remote.prompts).allMatch(p -> !p.isBlank());
     }
-    @Test void nativeRecoveryResumesButManualPauseAndReceiptConflictPersist() {
+    @Test void nativeRecoveryResumesManualPausePersistsAndEnabledReceiptConflictRejoinsControl() {
         service.sync();
         var id=accounts.findByProjectCodeAndExternalAccountId("new-api","7").orElseThrow().getId();
         remote.enabled=false;service.sync();
@@ -242,12 +242,19 @@ class NewApiDetectionLifecycleTest {
         account.setGuardOperationId("old-receipt");account.setDisabledByGuard(true);accounts.save(account);
         remote.conflict=true;check();
         account=accounts.findById(id).orElseThrow();
-        assertThat(account.getPauseCause()).isEqualTo("CONFLICT");
-        assertThat(account.getPauseReason()).contains("new-api").doesNotContain("CPR");
+        assertThat(account.getMonitoring()).isTrue();
+        assertThat(account.getGuardOperationId()).isNull();
+        assertThat(account.getPauseCause()).isNull();
+        account.setGuardOperationId("old-disabled-receipt");account.setDisabledByGuard(true);accounts.save(account);
+        remote.enabled=false;remote.conflict=true;check();
+        account=accounts.findById(id).orElseThrow();
         assertThat(account.getMonitoring()).isFalse();
-        remote.enabled=false;service.sync();remote.enabled=true;service.sync();
-        assertThat(accounts.findById(id).orElseThrow().getPauseCause()).isEqualTo("CONFLICT");
-        service.action(id,new AccountDtos.AccountActionRequest("resume"));
+        assertThat(account.getPauseCause()).isEqualTo("CONFLICT");
+        service.sync();
+        assertThat(accounts.findById(id).orElseThrow().getMonitoring()).isFalse();
+        remote.enabled=true;service.sync();
+        assertThat(accounts.findById(id).orElseThrow().getPauseCause()).isNull();
+        assertThat(accounts.findById(id).orElseThrow().getMonitoring()).isTrue();
         assertThat(accounts.findById(id).orElseThrow().getLastFailureReason()).isNull();
     }
     private void check() {

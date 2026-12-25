@@ -1,4 +1,6 @@
-import { loadFinance, financeView, bindFinanceEvents, clearFinance } from './finance.js?v=recharge-1213';
+import {mount} from './workspace.js?v=1';
+import { qualityView,bindQuality,clearQuality,loadQuality } from './quality.js?v=1224';
+import { loadFinance, financeView, bindFinanceEvents, clearFinance } from './finance.js?v=workspace-1';
 import { loadIntegrationStandard, integrationStandardView, bindIntegrationStandardEvents } from './integration-standard.js';
 import { loadAlerts, alertsView, bindAlertEvents, hasAlertDraft } from './alerts.js?v=ops-1212-accounts';
 
@@ -9,8 +11,10 @@ const workspaces = [
   { key: 'finance', label: '资金与额度', icon: 'wallet', summary: '核对订单、兑换和额度异常' },
 ];
 const navigation = [
+  ...['todo','channels','pool','groups','grouphealth','health','balance','profit','operations'].map(key=>({key})),
   { key: 'overview', label: '运营概览', icon: 'grid' },
   ...workspaces,
+  { key:'quality', label:'模型质量中心', icon:'pulse' },
   { key: 'checks', label: '检测策略', icon: 'sliders' },
   { key: 'history', label: '检测记录', icon: 'clock' },
   { key: 'huoke', label: '获客工作台', icon: 'users' },
@@ -45,7 +49,7 @@ async function api(path, method = 'GET', data) {
   }); } catch { throw new Error('无法连接服务，请检查网络后重试'); }
   if (response.status === 401) {
     if (path === '/auth/login') throw new Error('账号或密码错误，请重新输入');
-    token = ''; sessionStorage.removeItem('poolguard-token'); state.loggedIn = false; clearFinance(); clearTimeout(pollTimer);
+    token = ''; sessionStorage.removeItem('poolguard-token'); state.loggedIn = false; clearFinance(); clearQuality(); clearTimeout(pollTimer);
     document.querySelectorAll('dialog').forEach(dialog => dialog.close()); render();
     throw new Error('登录已过期，请重新登录');
   }
@@ -94,7 +98,7 @@ async function navigate(view, replace = false) {
   state.currentView = view;
   if (location.hash !== `#${view}`) window.history[replace ? 'replaceState' : 'pushState'](null, '', `#${view}`);
   if (view === 'history') state.historyLoading = true;
-  const reloadDirectory = view === 'accounts' || (view === 'overview' && (renderedView || !state.overview));
+  const reloadDirectory = view === 'operations' || view === 'accounts' || (view === 'overview' && (renderedView || !state.overview));
   if (reloadDirectory) {
     state.loadingDirectory = true;
     state.directoryError = '';
@@ -104,6 +108,7 @@ async function navigate(view, replace = false) {
     if (reloadDirectory) await loadData(false);
     if (view === 'history') await loadHistory();
     if (view === 'alerts') await loadAlerts(api);
+    if (view === 'quality') await loadQuality(api);
     if (view === 'finance') await loadFinance(api);
     if (view === 'integration') await loadIntegrationStandard(api);
     if (request === navigationRequest && state.loggedIn) render();
@@ -150,7 +155,7 @@ function formatAccount(a) {
 
 async function loadData(full = true) {
   const request = ++accountRequest;
-  const overview = state.currentView === 'overview';
+  const overview = ['overview','operations'].includes(state.currentView);
   if (channelMode()) {
     const [channels, runs, catalog] = await Promise.all([api(channelPath),api('/detection-runs'),api('/accounts/catalog')]);
     if (request !== accountRequest) return;
@@ -209,7 +214,7 @@ function schedulePoll() {
       const wasRunning = state.running;
       await loadData(false);
       if (state.currentView === 'history') await loadHistory();
-      if (!busy && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input, textarea, select') && ['overview', 'accounts', 'history'].includes(state.currentView)) render();
+      if (!busy && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input, textarea, select') && ['overview', 'operations','accounts', 'history'].includes(state.currentView)) render();
       else refreshLiveStatus();
       if (wasRunning && !state.running) notice('检测已结束，可打开检测详情查看结果');
       const resultsDialog = document.querySelector('#results-dialog');
@@ -277,7 +282,19 @@ function render() {
     tables: [...previous.querySelectorAll('.table-wrap')].map(el => [el.scrollLeft, el.scrollTop]),
     details: [...previous.querySelectorAll('details[data-preserve][open]')].map(el => el.dataset.preserve),
   });
-  document.querySelector('#app').innerHTML = state.loggedIn ? dashboardTemplate() : loginTemplate();
+  if (state.loggedIn) {
+    mount({view:state.currentView,api,demo:state.mode==='DEMO',go:navigate,
+      manage:a=>openAccount(formatAccount(a)),
+      logout:()=>perform(async()=>{
+        if(hasDrafts()&&!confirm('退出后未保存的修改会丢失，继续退出？'))return;
+        await api('/auth/logout','POST');token='';sessionStorage.removeItem('poolguard-token');
+        state.loggedIn=false;clearFinance();clearQuality();clearTimeout(pollTimer);render()
+      }),
+      run:()=>confirmAction('发起巡检','按当前策略巡检全部监测对象，正式环境可能触发自动隔离。',()=>perform(startInspection))
+    });
+    const host=document.querySelector('#legacy');
+    host.innerHTML=host.hidden?'':dashboardTemplate();
+  } else {mount(null);document.querySelector('#app').innerHTML=loginTemplate();}
   renderedView = state.loggedIn ? state.currentView : '';
   const saved = viewPositions.get(renderedView);
   const current = document.querySelector('.view-scroll');
@@ -336,35 +353,21 @@ function acquisitionView() {
 
 function dashboardTemplate() {
   const active = state.currentView;
-  const title = navigation.find(item => item.key === active).label;
+
   const views = {
-    overview: overviewView, accounts: accountsView, checks: checksView, history: historyView,
-    alerts: () => alertsView(state.accountCatalog, state.projects), finance: financeView,
+    operations: overviewView, accounts: accountsView, checks: checksView, history: historyView,
+    alerts: () => alertsView(state.accountCatalog, state.projects), finance: financeView, quality: qualityView,
     integration: integrationStandardView, settings: settingsView, huoke: acquisitionView,
   };
-  return `<a class="skip-link" href="#main-view">跳到主要内容</a>
-  <main class="app-shell">
-    <aside class="sidebar">${brandMark()}
-      <nav aria-label="主导航">${navigation.map(({ key, label, icon: name }) => `
-        <button class="nav-item ${active === key ? 'active' : ''}" data-view="${key}" title="${label}" aria-label="${label}" ${active === key ? 'aria-current="page"' : ''}>
-          ${icon(name)}<span>${label}</span>${key === 'accounts' ? `<b class="nav-count">${state.accountSummary.total || 0}</b>` : ''}
-        </button>`).join('')}
-      </nav>
-      <div class="sidebar-bottom"><button id="logout" class="nav-item logout">${icon('logout')}<span>退出登录</span></button></div>
-    </aside>
-    <section class="main-content">
-      ${channelMode() ? channelHeader() : `<header class="topbar">
-        <div><p class="breadcrumb">${brandName}</p><h1>${title}</h1></div>
-        <div class="top-actions" id="live-status">${liveStatusView()}</div>
-      </header>`}
+  if (active==='huoke' && state.mode==='DEMO') return '<div class="panel">本地演示未连接独立获客服务。</div>';
+  return `${channelMode()?channelHeader():''}
       <div class="view-scroll" id="main-view" tabindex="-1">
         ${state.mode === 'DEMO' ? '<div class="mode-banner">演示模式：账号、回答和禁用动作均为模拟；数据在服务重启后重置。</div>' : ''}
         ${state.loadingDirectory && ['accounts','overview'].includes(active)
           ? `<div class="view-body" role="status">${state.directoryError ? `${escapeHtml(state.directoryError)} <button class="text-button" data-view="${active}">重新加载</button>` : '正在读取监测数据…'}</div>`
           : views[active]()}
       </div>
-    </section>
-  </main>`;
+`;
 }
 
 const amount = value => Number(value).toLocaleString('zh-CN');
@@ -923,6 +926,7 @@ function bindEvents() {
   document.querySelector('#preview-checks')?.addEventListener('click',()=>perform(async()=>{if(checksDirty())throw new Error('请先保存题库');const run=await api('/detection-runs?diagnostic=true','POST');await loadData(false);render();schedulePoll();openResults(run.id);}));
   document.querySelectorAll('[data-audit-page]').forEach(b=>b.onclick=()=>perform(async()=>{state.audit=await api('/operations/audit?page='+b.dataset.auditPage);render();}));
   document.querySelectorAll('[data-archive]').forEach(b=>b.onclick=()=>perform(async()=>{const response=await fetch('/api/operations/archives/'+encodeURIComponent(b.dataset.archive),{headers:{Authorization:'Bearer '+token}});if(!response.ok)throw new Error('下载归档失败');const url=URL.createObjectURL(await response.blob());const a=document.createElement('a');a.href=url;a.download=b.dataset.archive;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}));
+  bindQuality({api,perform,render,notice});
   bindFinanceEvents({ api, perform, render, notice });
   bindAlertEvents({ api, perform, notice, render, accounts: state.accountCatalog });
   bindIntegrationStandardEvents({ perform, notice, reload: async () => { await loadIntegrationStandard(api); render(); } });
@@ -955,7 +959,7 @@ function bindEvents() {
     state.historyLoading = true; render(); await loadHistory(page); render();
   })));
   document.querySelectorAll('[data-project]').forEach(button => button.addEventListener('click', () => { state.projectFilter = button.dataset.project; state.accountPage = 1; refreshAccountPage(); }));
-  document.querySelector('#logout')?.addEventListener('click', () => perform(async () => { await api('/auth/logout', 'POST'); token = ''; sessionStorage.removeItem('poolguard-token'); state.loggedIn = false; clearFinance(); clearTimeout(pollTimer); render(); }));
+  document.querySelector('#logout')?.addEventListener('click', () => perform(async () => { await api('/auth/logout', 'POST'); token = ''; sessionStorage.removeItem('poolguard-token'); state.loggedIn = false; clearFinance(); clearQuality(); clearTimeout(pollTimer); render(); }));
   document.querySelector('#login-form')?.addEventListener('submit', event => { event.preventDefault(); perform(async () => {
     const login = await api('/auth/login', 'POST', { username: document.querySelector('#login-user').value, password: document.querySelector('#login-password').value });
     token = login.token; sessionStorage.setItem('poolguard-token', token); await loadData(); state.loggedIn = true; await navigate(location.hash.slice(1)); schedulePoll();
@@ -991,14 +995,16 @@ function bindEvents() {
     notice(reports.length ? reports.map(r => `${r.project}：${r.success ? `同步 ${r.accounts} 个账号` : r.message}`).join('；') : '尚未配置项目管理 API Key', !reports.length || reports.some(r => !r.success));
   }));
   document.querySelectorAll('[data-edit-models]').forEach(button => button.addEventListener('click', () => editAccountModels(state.accounts.find(a => a.id === button.dataset.editModels))));
-  document.querySelector('#run-check')?.addEventListener('click', () => perform(async () => {
-    if (state.running) throw new Error('已有检测正在执行，请等待当前批次结束');
-    if (checksDirty()) throw new Error('问题集有未保存修改，请先保存再开始检测');
-    const run = await api('/detection-runs', 'POST'); await loadData(false); render(); schedulePoll(); notice('检测批次已开始'); openResults(run.id);
-  }));
+  document.querySelector('#run-check')?.addEventListener('click', () => perform(startInspection));
+
   document.querySelectorAll('button[data-run-id]').forEach(button => button.addEventListener('click', () => openResults(button.dataset.runId)));
 }
 
+async function startInspection(){
+    if (state.running) throw new Error('已有检测正在执行，请等待当前批次结束');
+    if (checksDirty()) throw new Error('问题集有未保存修改，请先保存再开始检测');
+    const run = await api('/detection-runs', 'POST'); await loadData(false); render(); schedulePoll(); notice('检测批次已开始'); openResults(run.id);
+}
 function advancedSettings() { return {schedulerEnabled:document.querySelector('#scheduler-enabled').checked,parallelism:Number(document.querySelector('#parallelism').value),maxRunMinutes:Number(document.querySelector('#max-run-minutes').value),maxChecks:Number(document.querySelector('#max-checks').value),retentionDays:Number(document.querySelector('#retention-days').value)}; }
 function bindUsabilityEvents() {
   document.querySelectorAll('#app .table-wrap').forEach(table => { table.tabIndex = 0; table.setAttribute('role', 'region'); table.setAttribute('aria-label', '数据列表，可滚动查看'); });
@@ -1075,6 +1081,10 @@ render();
 (async () => {
   try {
     const system = await api('/system'); Object.assign(state, system);
+    if(!token && state.mode==='DEMO' && window.__towerPreview && location.hostname==='127.0.0.1'){
+      token=(await api('/auth/login','POST',window.__towerPreview)).token;
+      sessionStorage.setItem('poolguard-token',token);
+    }
     if (token) { await loadData(); state.loggedIn = true; schedulePoll(); }
     if (state.loggedIn) await navigate(location.hash.slice(1), true);
   } catch (error) { notice(error.message, true); }

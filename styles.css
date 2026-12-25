@@ -659,6 +659,45 @@ tbody tr:hover,tbody tr:hover .row-operations { background:#f3f8ff; }
 .finance-panel td { white-space:normal; min-width:105px; overflow-wrap:anywhere; }
 #finance-findings td:nth-child(3) { min-width:250px; line-height:1.7; }
 .finance-filter { margin:12px 0 0; }
+.finance-balance-alert-panel { border-top: 1px solid #e8edf4; }
+.finance-status { display:inline-flex; align-items:center; padding:5px 10px; border-radius:999px; font-size:12px; font-weight:700; white-space:nowrap; }
+.finance-status.ready { background:#e9f7f0; color:#16734d; }
+.finance-status.warning { background:#fff3df; color:#936016; }
+.finance-status.muted { background:#f0f3f7; color:#68758a; }
+.finance-inline-note { margin:10px 0 0; color:#68758a; font-size:12px; line-height:1.6; }
+.finance-balance-alert-form { display:grid; grid-template-columns:minmax(180px,1.2fr) minmax(145px,.8fr) minmax(200px,1fr) auto auto; align-items:end; gap:12px; margin:18px 0 0; padding:16px; border:1px solid #e6ebf3; border-radius:12px; background:#f8faff; }
+.finance-balance-alert-form label { min-width:0; margin:0; }
+.finance-balance-alert-form input:not([type="checkbox"]), .finance-balance-alert-form select { box-sizing:border-box; width:100%; height:42px; margin-top:7px; padding:0 11px; border:1px solid #dce3ed; border-radius:8px; background:#fff; color:var(--ink); }
+.finance-balance-alert-form .finance-balance-enabled { display:flex; align-items:center; gap:7px; height:42px; white-space:nowrap; }
+.finance-balance-alert-form .primary-button { height:42px; white-space:nowrap; }
+.finance-balance-global-form { display:grid; grid-template-columns:minmax(210px,1fr) minmax(110px,.55fr) minmax(110px,.55fr) minmax(150px,.7fr) auto; align-items:end; gap:12px; margin:12px 0 0; padding:14px 16px; border:1px solid #e9edf3; border-radius:10px; background:#fff; }
+.finance-balance-global-form>div { display:grid; gap:4px; align-self:center; }
+.finance-balance-global-form>div strong { font-size:13px; }
+.finance-balance-global-form>div small { color:#778399; font-size:11px; line-height:1.5; }
+.finance-balance-global-form label { min-width:0; margin:0; }
+.finance-balance-global-form input,.finance-balance-global-form select { box-sizing:border-box; width:100%; height:38px; margin-top:7px; padding:0 9px; border:1px solid #dce3ed; border-radius:8px; background:#fff; color:var(--ink); }
+.finance-balance-global-form .secondary-button { height:38px; white-space:nowrap; }
+.finance-balance-rules { display:grid; gap:8px; margin-top:14px; }
+.finance-balance-rule { display:grid; grid-template-columns:minmax(180px,1fr) minmax(150px,.55fr) auto; align-items:center; gap:16px; padding:12px 14px; border:1px solid #e9edf3; border-radius:10px; background:#fff; }
+.finance-balance-rule-main { display:grid; grid-template-columns:minmax(120px,max-content) auto; align-items:center; justify-content:start; gap:4px 10px; min-width:0; }
+.finance-balance-rule-main strong { overflow-wrap:anywhere; }
+.finance-balance-rule-main small,.finance-balance-rule-meta small { grid-column:1 / -1; color:#778399; font-size:12px; overflow-wrap:anywhere; }
+.finance-balance-rule-meta { display:grid; gap:3px; }
+@media(max-width:900px) {
+  .finance-balance-alert-form { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .finance-balance-alert-form .primary-button { justify-self:start; }
+  .finance-balance-global-form { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .finance-balance-global-form>div { grid-column:1 / -1; }
+  .finance-balance-global-form .secondary-button { justify-self:start; }
+}
+@media(max-width:560px) {
+  .finance-balance-alert-form { grid-template-columns:minmax(0,1fr); }
+  .finance-balance-global-form { grid-template-columns:minmax(0,1fr); }
+  .finance-balance-rule { grid-template-columns:minmax(0,1fr) auto; gap:10px; }
+  .finance-balance-rule-main { grid-column:1 / -1; }
+  .finance-balance-rule-meta { grid-column:1; }
+  .finance-balance-rule>button { grid-column:2; grid-row:2; }
+}
 @media(max-width:1210px) {
   .ops-grid { grid-template-columns:minmax(0,1fr); }
   .ops-section+.ops-section { border-left:0; border-top:1px solid var(--line); }
@@ -870,3 +909,18 @@ tbody tr:hover,tbody tr:hover .row-operations { background:#f3f8ff; }
   .channel-head h1 { margin:0; font-size:14px; }
   .channel-tabs button { font-size:11px; }
 }
+
+#quality{display:grid;gap:12px;align-content:start}
+#quality .qt-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 0}
+#quality button,#quality select{background:white;border:1px solid #d6deea;border-radius:8px;padding:8px 12px;color:#1c3559;cursor:pointer;max-width:100%;width:auto}
+#quality button:disabled{opacity:.48;cursor:default}
+#quality button.qt-on{background:#165edf;color:white}
+#quality .qt-card,#quality .qt-intro{padding:18px;border:1px solid #dfe6f2;border-radius:12px;background:white}
+#quality .qt-intro{background:linear-gradient(112deg,#edf5ff,#f7fbff)}
+#quality .qt-intro strong{font-size:18px}
+#quality .qt-intro p,#quality small{display:block;color:#596d87;margin:6px 0;font-size:13px}
+#quality summary{display:grid;grid-template-columns:1.45fr 1.35fr repeat(3,1fr) 1.1fr;gap:10px;align-items:center;cursor:pointer;overflow-wrap:anywhere}
+#quality .qt-card .qt-actions{margin-top:12px;border-top:1px solid #e9edf2}
+#quality dialog{width:min(760px,95vw);max-height:82vh;overflow:auto;padding:20px}
+#quality pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
+@media(max-width:950px){#quality summary{grid-template-columns:1fr 1fr}}

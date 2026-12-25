@@ -72,12 +72,14 @@ class CprDetectionLifecycleTest {
         doNothing().when(adapter).isolate(eq("demo-good"),anyString(),eq("14"));
         check();check();
         operation=account().getGuardOperationId();
-        doReturn(ProjectAdapter.IsolationState.CONFLICT).when(adapter).isolationState("demo-good",operation);
+        doReturn(new ProjectAdapter.IsolationReceipt(ProjectAdapter.IsolationState.CONFLICT,true))
+            .when(adapter).isolationReceipt("demo-good",operation);
         check();
-        assertThat(account().getMonitoring()).isFalse();
+        assertThat(account().getMonitoring()).isTrue();
         assertThat(account().getDisabledByGuard()).isFalse();
-        verify(adapter,never()).restoreIsolation("demo-good",operation);
-        assertThat(output).contains("[自动管控暂停]");
+        assertThat(account().getGuardOperationId()).isNull();
+        assertThat(account().getPauseCause()).isNull();
+        assertThat(output).contains("[冲突后恢复自动监测]");
 
         // 禁用响应丢失后同步到停用状态，仍需保留监测并使用已持久化的操作 ID 对账。
         service.action(account().getId(),new com.poolguard.dto.AccountDtos.AccountActionRequest("restore"));

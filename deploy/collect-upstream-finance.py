@@ -67,9 +67,9 @@ def collect(channel, bill_day=None):
         path = url.path.rstrip("/").removesuffix("/v1")
         result["site"] = host
         result["site_id"] = hashlib.sha256((host + path).encode()).hexdigest()
-    if channel.get("skip_finance"):
+    balance_only = bool(channel.get("skip_finance"))
+    if balance_only:
         result["ignored"] = True
-        return result
     key = (channel["key"] or "").strip()
     local_http = url.scheme == "http" and url.hostname in ("localhost","127.0.0.1","::1")
     if (url.scheme != "https" and not local_http) or not url.hostname or url.username or url.password or url.query or url.fragment:
@@ -92,6 +92,8 @@ def collect(channel, bill_day=None):
         elif number(sub.get("remaining")):
             result["limit_remaining"] = sub["remaining"]
             result["problem"] = "该密钥仅返回可用余量，账户钱包余额未公开"
+        if balance_only:
+            return result
         total = (sub.get("usage") or {}).get("total", {})
         if number(total.get("actual_cost")):
             result["key_cost"] = total["actual_cost"]
@@ -114,6 +116,8 @@ def collect(channel, bill_day=None):
     if not isinstance(status, dict) or not number(status.get("quota_per_unit")) or status["quota_per_unit"] <= 0:
         if fetch(base, "/").get("message") == "CLI Proxy API Server":
             result["provider"] = "CLIProxyAPI"
+            if balance_only:
+                return result
             models = fetch(base, "/v1/models", key).get("data")
             if isinstance(models, list):
                 result["available_models"] = sorted({m["id"] for m in models
@@ -124,13 +128,14 @@ def collect(channel, bill_day=None):
         return dict(result, problem="未取得可识别的用量或额度单位")
     result["provider"] = "New API"
     units = status["quota_per_unit"]
-    logs = fetch(base, "/api/log/token", key).get("data")
-    if isinstance(logs, list):
-        if bill_day is not None:
-            start = datetime.combine(bill_day, datetime.min.time(), timezone(timedelta(hours=8))).timestamp()
-            logs = [r for r in logs if isinstance(r, dict) and number(r.get("created_at"))
-                    and start <= r["created_at"] < start + 86400]
-        result["model_costs"] = new_api_costs(logs, units)
+    if not balance_only:
+        logs = fetch(base, "/api/log/token", key).get("data")
+        if isinstance(logs, list):
+            if bill_day is not None:
+                start = datetime.combine(bill_day, datetime.min.time(), timezone(timedelta(hours=8))).timestamp()
+                logs = [r for r in logs if isinstance(r, dict) and number(r.get("created_at"))
+                        and start <= r["created_at"] < start + 86400]
+            result["model_costs"] = new_api_costs(logs, units)
     token = fetch(base, "/api/usage/token/", key).get("data") or {}
     if isinstance(token, dict):
         wallet = token.get("user_quota") or {}
@@ -147,6 +152,8 @@ def collect(channel, bill_day=None):
                 result["problem"] = "上游仅公开密钥用量，请在上游开启账户余额查询"
             else:
                 result["problem"] = "上游未返回账户钱包余额或密钥额度"
+    if balance_only:
+        return result
     pricing = fetch(base, "/api/pricing")
     fields = ("model_ratio", "completion_ratio", "cache_ratio", "quota_type", "model_price", "cache_creation_ratio", "billing_expr")
     if isinstance(pricing.get("data"), list):

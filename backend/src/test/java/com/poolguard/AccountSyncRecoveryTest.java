@@ -43,12 +43,21 @@ class AccountSyncRecoveryTest {
         assertThat(account.getPauseReason()).isNull();assertThat(account.getStatus()).isEqualTo(AccountStatus.UNTESTED);
         assertThat(account.getDisabledByGuard()).isFalse();assertThat(account.getUpstreamStatus()).isEqualTo(1);
     }
-    @ParameterizedTest @ValueSource(strings={"MANUAL","CONFLICT","LEGACY","UPSTREAM_MANUAL"})
+    @ParameterizedTest @ValueSource(strings={"MANUAL","LEGACY","UPSTREAM_MANUAL"})
     void upstreamChangesNeverOverrideAnExplicitOrUncertainPause(String cause) {
         account.setMonitoring(false);account.setPauseCause(cause);account.setPauseReason("preserve");
         status(3);status(2);status(1);
         assertThat(account.getMonitoring()).isFalse();assertThat(account.getPauseCause()).isEqualTo(cause);
         assertThat(account.getPauseReason()).isEqualTo("preserve");
+    }
+    @Test void conflictPauseResumesWhenDirectoryConfirmsChannelEnabled() {
+        account.setMonitoring(false);account.setPauseCause("CONFLICT");account.setPauseReason("old receipt conflict");
+        account.setFailStreak(0);account.setPassStreak(0);
+        status(1);
+        assertThat(account.getMonitoring()).isTrue();
+        assertThat(account.getPauseCause()).isNull();
+        assertThat(account.getPauseReason()).isNull();
+        assertThat(account.getStatus()).isEqualTo(AccountStatus.UNTESTED);
     }
     @Test void manualDisableAfterAutomaticDisableCancelsAutomaticResume() {
         status(3);status(2);status(1);

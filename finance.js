@@ -17,6 +17,15 @@ const severityNames = { HIGH: '高风险', REVIEW: '待复核', DATA: '数据异
 
 let report, selectedDay, poll, cancelLiandong;
 let liandongProgress='';
+let financeSection='summary'
+function showSection(section){
+  financeSection=section
+  document.querySelectorAll('.finance-view [data-ledger]').forEach(el=>el.hidden=el.dataset.ledger!==section)
+  document.querySelectorAll('[data-ledger-tab]').forEach(el=>{
+    el.setAttribute('aria-pressed',String(el.dataset.ledgerTab===section))
+    el.onclick=()=>showSection(el.dataset.ledgerTab)
+  })
+}
 let onlyOpen = true, page = 1;
 let issueKind = 'risk';
 let detailTab = 'redemptions', detailPage = 1, onlyUnmatched = false;
@@ -52,6 +61,7 @@ export async function loadFinance(api) {
 }
 
 export function clearFinance() {
+  financeSection='summary';
   cancelLiandong?.();
   liandongProgress='';
   requestId++;
@@ -134,27 +144,35 @@ function channelModelTable(data) {
 
 function marginPanel(data) {
   const m = data.margin;
+  const channelNames = financeChannelNames(data);
+  const channelOptions = [...channelNames.entries()].sort((a,b) =>
+    a[1].localeCompare(b[1], 'zh-CN') || a[0].localeCompare(b[0], 'zh-CN', {numeric:true}));
+  const channelLabel = id => `${channelNames.get(String(id)) || `渠道 #${id}`} · #${id}`;
   const revenue = data.usage.consumption_count != null && data.quotaPerUnit > 0
     ? Number(m.user_quota) / data.quotaPerUnit : null;
-  const complete = revenue != null && m.total_groups > 0 && m.priced_groups === m.total_groups && !data.usage.problem;
+  const feeRate = data.liandongFeePercent / 100;
+  const fee = revenue == null ? null : revenue * feeRate;
+  const complete = fee != null && revenue != null && m.total_groups > 0 && m.priced_groups === m.total_groups && !data.usage.problem;
   const pricedRevenue = data.quotaPerUnit > 0 && m.priced_groups > 0
     ? Number(m.priced_user_quota) / data.quotaPerUnit : null;
   const money = value => new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY',
     maximumFractionDigits: 4 }).format(value);
-  return `<section class="panel finance-panel"><h3>当日预估毛利</h3>
-    <p>${complete ? money(revenue - m.estimated_cost) : '待核算'} · 已定价 ${number(m.priced_groups)} / ${number(m.total_groups)} 个渠道模型</p>
+  return `<section data-ledger="cost" class="panel finance-panel"><h3>当日预估毛利</h3>
+    <p>${complete ? money(revenue - m.estimated_cost - fee) : '待核算'} · 已定价 ${number(m.priced_groups)} / ${number(m.total_groups)} 个渠道模型</p>
     <p>对外消费收入 ${revenue == null ? '待核算' : money(revenue)} · 站内 1 刀折合 1 元</p>
     ${revenue != null ? `<p>minghe 自用 ${(m.self_quota / data.quotaPerUnit).toLocaleString('zh-CN', { maximumFractionDigits: 4 })} 刀，已从收入剔除。</p>` : ''}
-    ${!complete && pricedRevenue != null ? `<p>已定价渠道模型的预估毛利 ${money(pricedRevenue - m.estimated_cost)}，对应对外消费收入 ${money(pricedRevenue)}。</p>` : ''}
+    ${m.priced_groups < m.total_groups && pricedRevenue != null && !data.usage.problem ? `<p>已定价部分预估毛利 ${money(pricedRevenue - m.estimated_cost - pricedRevenue * feeRate)}（已扣预估手续费 ${money(pricedRevenue * feeRate)}），对应对外消费收入 ${money(pricedRevenue)}。</p>` : ''}
     ${m.priced_groups ? `<p>已定价部分的上游成本 ${money(m.estimated_cost)}，其中 minghe 自用 ${money(m.estimated_self_cost)}，渠道检测 ${money(m.estimated_probe_cost)}。</p>` : ''}
+    <p>预估链动手续费 ${fee == null ? '待核算' : money(fee)} · 对外消费收入 × ${html(data.liandongFeePercent)}%</p>
     <details><summary>渠道计费方式</summary><form id="finance-policy">
-      <label>渠道 ID <input name="channelId" type="number" min="1" required></label>
+      <label>渠道<select name="channelId" required><option value="">请选择渠道</option>${channelOptions.map(([id,name]) => `<option value="${html(id)}">${html(name)} · #${html(id)}</option>`).join('')}</select></label>
       <label>计费方式 <select name="mode"><option value="priced">按采购价计费</option><option value="free">上游免费（全部模型 0 刀）</option></select></label>
       <label>实付 1 元到账的上游额度（刀）<input name="unitsPerYuan" type="number" min="0.00000001" max="999999999999.99999999" step="0.00000001" value="1" required></label>
       <label>生效账日 <input name="effectiveDate" type="date" value="${html(data.day)}" required></label>
+      <label class="remember"><input name="excludedFromProfit" type="checkbox">排除毛利统计（收入与成本一并排除）</label>
       <button type="submit" class="primary-button small">保存计费方式</button>
     </form>
-    ${data.channelPolicies.map(p => `<p>渠道 #${html(p.channel_id)} · ${p.free ? '上游免费' : '实付 1 元到账 ' + html(p.units_per_yuan) + ' 刀'} · ${html(p.effective_date)} 起</p>`).join('')}
+    ${data.channelPolicies.map(p => `<p>${html(channelLabel(p.channel_id))} · ${p.excluded_from_profit ? '已排除毛利统计' : p.free ? '上游免费' : '实付 1 元到账 ' + html(p.units_per_yuan) + ' 刀'} · ${html(p.effective_date)} 起</p>`).join('')}
     </details>
     <details><summary>配置估算单价</summary><form id="finance-rate">
       <label>渠道 ID <input name="channelId" type="number" min="1" required></label>
@@ -163,6 +181,70 @@ function marginPanel(data) {
       <label>每百万输入及输出 Token 的平均采购价（元）<input name="costPerMillionTokens" type="number" min="0" step="0.00000001" required></label>
       <button type="submit" class="primary-button small">保存单价</button>
     </form></details></section>`;
+}
+
+function financeChannelNames(data) {
+  const names = new Map();
+  for (const row of data.financeChannels || []) names.set(String(row.channel_id), row.channel_name);
+  for (const row of data.upstreams || []) {
+    if (row.id != null && row.name && !names.has(String(row.id))) names.set(String(row.id), row.name);
+  }
+  for (const row of data.channelDailyUsage || []) {
+    if (!names.has(String(row.channel_id))) names.set(String(row.channel_id), `渠道 #${row.channel_id}`);
+  }
+  for (const policy of data.channelPolicies || []) {
+    if (!names.has(String(policy.channel_id))) names.set(String(policy.channel_id), `渠道 #${policy.channel_id}`);
+  }
+  for (const alert of data.balanceAlerts || []) {
+    if (!names.has(String(alert.channel_id))) names.set(String(alert.channel_id), `渠道 #${alert.channel_id}`);
+  }
+  return names;
+}
+
+function balanceAlertPanel(data) {
+  const channelNames = financeChannelNames(data);
+  const channelOptions = [...channelNames.entries()].sort((a,b) =>
+    a[1].localeCompare(b[1], 'zh-CN') || a[0].localeCompare(b[0], 'zh-CN', {numeric:true}));
+  const rules = data.balanceAlerts || [];
+  const settings = data.balanceAlertSettings || {startTime:'00:00',endTime:'23:59',repeatMinutes:1440};
+  const transport = data.balanceAlertTransport || {};
+  const configured = !!transport.emailReady && !!transport.workerEnabled;
+  const ruleRows = rules.map(rule => {
+    const state = !rule.enabled ? '已暂停' : rule.below_threshold ? '低于阈值' : '监控中';
+    const stateClass = !rule.enabled ? 'muted' : rule.below_threshold ? 'warning' : 'ready';
+    return `<article class="finance-balance-rule">
+      <div class="finance-balance-rule-main"><strong>${html(channelNames.get(String(rule.channel_id)) || `渠道 #${rule.channel_id}`)}</strong>
+        <span class="finance-status ${stateClass}">${state}</span>
+        <small>低于 ${dollars(rule.threshold)} 时通知 ${html(rule.recipient || '未填写邮箱')}</small></div>
+      <div class="finance-balance-rule-meta"><span>最近余额 ${dollars(rule.last_balance)}</span>
+        <small>${rule.last_observed_at ? '采集于 ' + dateTime(rule.last_observed_at) : '等待首次余额采集'}${rule.last_notified_at ? ' · 上次邮件 ' + dateTime(rule.last_notified_at) : ''}</small></div>
+      <button type="button" class="secondary-button small" data-edit-balance-alert="${html(rule.channel_id)}">编辑</button>
+    </article>`;
+  }).join('');
+  return `<section data-ledger="upstream" class="panel finance-panel finance-balance-alert-panel">
+    <div class="panel-heading finance-heading"><div><h3>渠道余额告警</h3>
+      <p>余额首次低于阈值时发送邮件，恢复后再次跌破会重新提醒。</p></div>
+      <span class="finance-status ${configured ? 'ready' : 'muted'}">${configured ? '邮件服务已就绪' : '邮件服务未就绪'}</span>
+    </div>
+    ${!configured ? '<p class="finance-inline-note">请先在系统设置中配置并启用 SMTP 邮件服务，余额告警才会投递。</p>' : ''}
+    <form id="finance-balance-alert" class="finance-balance-alert-form">
+      <label>监控渠道<select name="channelId" required><option value="">选择渠道</option>${channelOptions.map(([id,name]) => `<option value="${html(id)}">${html(name)} · #${html(id)}</option>`).join('')}</select></label>
+      <label>余额低于（刀）<input name="threshold" type="number" min="0" max="9999999999999999" step="0.00000001" placeholder="例如 20" required></label>
+      <label>通知邮箱<input name="recipient" type="email" maxlength="320" placeholder="name@example.com" autocomplete="email" required></label>
+      <label class="remember finance-balance-enabled"><input name="enabled" type="checkbox" checked>启用告警</label>
+      <button type="submit" class="primary-button small">保存告警</button>
+    </form>
+    <form id="finance-balance-alert-settings" class="finance-balance-global-form">
+      <div><strong>全局发送时段</strong><small>按北京时间生效。时段外的告警会等到时段内发送。</small></div>
+      <label>开始时间<input name="startTime" type="time" value="${html(settings.startTime)}" required></label>
+      <label>结束时间<input name="endTime" type="time" value="${html(settings.endTime)}" required></label>
+      <label>重复提醒间隔<select name="repeatMinutes">${[[60,'每 1 小时'],[180,'每 3 小时'],[360,'每 6 小时'],[720,'每 12 小时'],[1440,'每天'],[2880,'每 2 天'],[10080,'每周']].map(([value,label]) => `<option value="${value}" ${Number(settings.repeatMinutes)===value?'selected':''}>${label}</option>`).join('')}</select></label>
+      <button type="submit" class="secondary-button small">保存全局设置</button>
+    </form>
+    <p class="finance-inline-note">开始时间和结束时间相同时表示全天发送。渠道余额恢复到阈值以上后，重新跌破会立即开启下一轮提醒。</p>
+    <p class="finance-inline-note">仅当上游返回账户钱包余额时触发。密钥余量不会作为账户余额判断。</p>
+    <div class="finance-balance-rules">${ruleRows || '<p class="muted">还没有设置渠道余额告警。</p>'}</div>
+  </section>`;
 }
 
 function upstreamPanel(data) {
@@ -194,7 +276,7 @@ function upstreamPanel(data) {
       <td>${data.usage.consumption_count == null ? '—' : quota(user)}</td><td>${data.usage.consumption_count == null ? '—' : quota(probe)}</td>
       <td>${dateTime(leader.checked_at)}</td></tr>`;
   }).join('');
-  return `<section class="panel finance-panel"><h3>按上游对账</h3><p>同一上游的钱包余额取最近一次有效读数，累计消费按密钥去重。</p>
+  return `<section data-ledger="upstream" class="panel finance-panel"><h3>按上游对账</h3><p>同一上游的钱包余额取最近一次有效读数，累计消费按密钥去重。</p>
     <div class="table-wrap"><table class="finance-data-table"><thead><tr><th>上游</th><th>渠道与分组</th><th>钱包余额</th>
     <th>密钥累计消费</th><th>当日用户消费</th><th>当日检测额度</th><th>采集时间</th></tr></thead>
     <tbody>${rows || '<tr><td colspan="7">该账日暂无上游快照。</td></tr>'}</tbody></table></div></section>`;
@@ -245,7 +327,7 @@ function reviewPanel(data, usageProblem, rankingProblem, detailProblem) {
     || (data.rankingRewardsConfigured && rankingProblem)
     || usage.consumption_count == null || !data.liandongConnected || !data.liandongCoveredDay
     || !completeOrderRows || sales.known_refunds < sales.orders || !!detailProblem;
-  return `<section class="panel finance-panel">
+  return `<section data-ledger="review" class="panel finance-panel">
     <div class="panel-heading finance-heading"><div><h3>每日自动审核</h3><p>${review.checked_at ? '最近审核 ' + dateTime(review.checked_at) : '所选日期暂无自动审核记录'}</p></div>
       <strong class="finance-review-status">${hasData ? (incomplete ? '部分数据待补' : '审核已运行') : '等待审核'}</strong>
     </div>
@@ -294,7 +376,8 @@ export function financeView() {
         <button type="button" id="finance-sync" class="primary-button small" ${report.running || !report.configured ? 'disabled' : ''}>${report.running ? '正在同步…' : '立即同步'}</button>
       </div>
     </div>
-    <section class="panel finance-panel">
+    <div class="ledger-tabs">${Object.entries({summary:'收支概览',cost:'利润与成本',upstream:'上游与预警',detail:'订单与兑换',review:'异常与审计',source:'数据与授权'}).map(([key,label])=>`<button type="button" data-ledger-tab="${key}">${label}</button>`).join('')}</div>
+    <section data-ledger="summary" class="panel finance-panel">
       <div class="panel-heading finance-heading"><div><h3>${html(report.day)} 对账概览</h3>
         <p>${redemptionReady ? `New API 兑换最近同步于 ${dateTime(redemption.successful_at)}${redemptionStale ? ' · 数据待更新' : ''}` : '等待 New API 兑换数据'}</p>
       </div><div class="finance-controls">
@@ -307,7 +390,7 @@ export function financeView() {
       </div>
       <dl class="finance-totals cash-totals">
         <div><dt>订单净收款</dt><dd>${hasSales ? yuan(sales.net_fen) : '—'}</dd>
-          <small>${hasSales ? refundNote : '等待所选日期数据'}</small></div>
+          <small>${hasSales ? refundNote + ' · 手续费 ' + yuan(sales.fee_fen) : '等待所选日期数据'}</small></div>
         <div><dt>订单收款</dt><dd>${hasSales ? yuan(sales.paid_fen) : '—'}</dd>
           <button class="text-button" data-finance-detail="orders">${number(sales.orders)} 笔已入账订单</button></div>
         <div><dt>已核实退款</dt><dd>${hasSales && !sales.orders ? yuan(0) : yuan(sales.refund_fen)}</dd>
@@ -315,6 +398,11 @@ export function financeView() {
         <div><dt>待处理风险 · 全部日期</dt><dd>${number(report.pendingRisks)}</dd>
           <button class="text-button" id="finance-pending">查看待处理</button></div>
       </dl>
+      <details><summary>链动手续费 · ${html(report.liandongFeePercent)}%</summary>
+        <p>当日已入账订单手续费 ${hasSales ? yuan(sales.fee_fen) : '待同步'}。按每笔订单支付金额计费，四舍五入到分。退款按原订单手续费核算。</p>
+        <form id="liandong-fee"><label>手续费率（%）<input name="percent" type="number" min="0" max="100" step="0.0001" value="${html(report.liandongFeePercent)}" required></label>
+          <label>生效账日 <input name="effectiveDate" type="date" value="${html(report.day)}" required></label>
+          <button class="primary-button small" type="submit">保存手续费率</button></form></details>
       ${liandongStatus ? `<p class="inline-warning">${html(liandongStatus)}</p>` : ''}
       <div class="ledger-title"><h4>New API · 站内额度</h4></div>
       <dl class="finance-totals">
@@ -332,9 +420,10 @@ export function financeView() {
       ${usage.wallet_quota != null ? `<p class="muted finance-note">消费汇总更新于 ${dateTime(usage.checked_at)} · ${number(usage.consumption_count)} 条日志</p>` : ''}
     </section>
     ${marginPanel(report)}
+    ${balanceAlertPanel(report)}
     ${upstreamPanel(report)}
     ${reviewPanel(report, usageProblem, rankingProblem, detailProblem)}
-    <section class="panel finance-panel" id="finance-details">
+    <section class="panel finance-panel" id="finance-details" data-ledger="detail">
       <div class="panel-heading finance-heading"><div><h3>对账明细</h3><p>兑换按兑换时间，订单按付款时间。钱包余额显示最近一次快照。</p></div>
         <div class="finance-controls" role="group" aria-label="明细类型">
           <button type="button" class="secondary-button small" data-finance-detail="models" aria-pressed="${detailTab === 'models'}">渠道与模型</button>
@@ -351,7 +440,7 @@ export function financeView() {
         : detailTab === 'ranking' ? rankingRewardTable(report, rankingStatus, rankingProblem)
           : detailTab === 'liandong' ? liandongTable(report) : orderTable(report, redemptionReady)}
     </section>
-    <section class="panel finance-panel" id="finance-findings">
+    <section class="panel finance-panel" id="finance-findings" data-ledger="review">
       <div class="panel-heading finance-heading"><div><h3>异常与审计</h3><p>跨日期显示，按最近发现时间排序。</p></div>
         <div class="finance-controls">
           <button type="button" class="secondary-button small" data-finance-issue="risk" aria-pressed="${issueKind === 'risk'}">账务异常</button>
@@ -364,12 +453,12 @@ export function financeView() {
         <tbody>${issueRows(issues)}</tbody></table></div>
       ${detailPager(report.issueTotal, page, 'data-finance-page', 30)}
     </section>
-    <details class="panel finance-panel" data-preserve="finance-source"><summary>数据来源</summary><p class="muted">
+    <details class="panel finance-panel" data-preserve="finance-source" data-ledger="source"><summary>数据来源</summary><p class="muted">
       ${report.configured ? (report.automatic ? 'New API 自动同步已开启。' : 'New API 可手动同步。') : '等待在系统设置中配置 New API 连接。'}
       链动已付款订单同步后直接计入对账。<a href="https://wzyp.cn/merchant/order/list" rel="noopener noreferrer" target="_blank">打开链动商家订单</a></p>
       <div class="table-wrap"><table class="finance-data-table"><thead><tr><th>来源</th><th>最近成功</th><th>状态</th></tr></thead>
         <tbody>${sourceRows}</tbody></table></div></details>
-    <details class="panel finance-panel" id="finance-connect-section" data-preserve="finance-liandong"><summary>链动商家授权</summary>
+    <details class="panel finance-panel" id="finance-connect-section" data-ledger="source" data-preserve="finance-liandong"><summary>链动商家授权</summary>
       <p>首次使用，先在浏览器启用 Tampermonkey 或 Violentmonkey，再<a href="/liandong-connect.user.js" target="_blank" rel="noopener">安装或更新链动对账助手 1.1</a>。</p>
       <p>选定账日为北京时间 ${html(report.day)}。自动对账滚动复核最近若干天，需保持塔台和链动窗口打开。</p>
       <label>同步范围 <select id="liandong-days"><option value="1">1 天</option><option value="3">3 天</option><option value="7" selected>7 天</option><option value="14">14 天</option><option value="30">30 天</option></select></label>
@@ -378,7 +467,7 @@ export function financeView() {
       <button type="button" class="secondary-button small" id="liandong-stop" ${cancelLiandong?'':'hidden'}>停止同步</button>
       <p id="liandong-progress" role="status">${html(liandongProgress || (report.browserStatement ? '最近同步 '+dateTime(report.browserStatement.checked_at)+' · '+number(report.browserStatement.order_count)+' 笔订单' : '等待授权'))}</p>
     </details>
-    <details class="panel finance-panel" id="finance-import-section" data-preserve="finance-import"><summary>历史订单补录（CSV）</summary>
+    <details class="panel finance-panel" id="finance-import-section" data-ledger="source" data-preserve="finance-import"><summary>历史订单补录（CSV）</summary>
       <form id="finance-import"><p class="muted">每行填一张卡。金额填人民币分，付款时间带时区。填写 New API 兑换码 ID 或发货卡密，二选一。卡密会在浏览器转成指纹后用于匹配。只导入订单时，发货字段留空。</p>
         <button type="button" id="finance-template" class="text-button">下载 CSV 模板</button>
         <label class="setting-label" for="finance-file">读取本地 CSV<input id="finance-file" type="file" accept=".csv,text/csv"></label>
@@ -429,17 +518,28 @@ async function parseCsv(value) {
 
 export function bindFinanceEvents({ api, perform, render, notice }) {
   if (!document.querySelector('.finance-view')) return;
+  showSection(financeSection);
   const refresh = async () => {
     await loadFinance(api);
     if (document.querySelector('.finance-view')) render();
   };
   document.querySelector('#finance-refresh').onclick = () => perform(refresh);
+  document.querySelector('#liandong-fee').onsubmit = event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    perform(async () => {
+      await api('/finance/liandong/fee','PUT',{percent:form.get('percent'),effectiveDate:form.get('effectiveDate')});
+      await refresh();
+      notice('链动手续费率已保存。');
+    });
+  };
   const policyForm = document.querySelector('#finance-policy');
-  policyForm.elements.channelId.oninput = () => {
+  policyForm.elements.channelId.onchange = () => {
     const policy = report.channelPolicies.find(p => p.channel_id === Number(policyForm.elements.channelId.value));
     policyForm.elements.mode.value = policy?.free ? 'free' : 'priced';
     policyForm.elements.unitsPerYuan.value = policy?.units_per_yuan ?? 1;
     policyForm.elements.unitsPerYuan.disabled = !!policy?.free;
+    policyForm.elements.excludedFromProfit.checked = !!policy?.excluded_from_profit;
   };
   policyForm.elements.mode.onchange = () => {
     policyForm.elements.unitsPerYuan.disabled = policyForm.elements.mode.value === 'free';
@@ -449,11 +549,50 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
     const form = new FormData(event.currentTarget);
     perform(async () => {
       await api('/finance/channel-policy','PUT',{channelId:Number(form.get('channelId')),
-        effectiveDate:form.get('effectiveDate'),free:form.get('mode') === 'free',unitsPerYuan:form.get('unitsPerYuan')});
+        effectiveDate:form.get('effectiveDate'),free:form.get('mode') === 'free',unitsPerYuan:form.get('unitsPerYuan'),
+        excludedFromProfit:form.get('excludedFromProfit') === 'on'});
       await refresh();
       notice('渠道计费方式已生效。');
     });
   };
+  const balanceAlertForm = document.querySelector('#finance-balance-alert');
+  balanceAlertForm.elements.channelId.onchange = () => {
+    const rule = report.balanceAlerts?.find(item => item.channel_id === Number(balanceAlertForm.elements.channelId.value));
+    balanceAlertForm.elements.threshold.value = rule?.threshold ?? '';
+    balanceAlertForm.elements.recipient.value = rule?.recipient ?? '';
+    balanceAlertForm.elements.enabled.checked = rule ? !!rule.enabled : true;
+  };
+  balanceAlertForm.onsubmit = event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    perform(async () => {
+      await api('/finance/balance-alert','PUT',{
+        channelId:Number(form.get('channelId')), threshold:form.get('threshold'),
+        recipient:form.get('recipient'), enabled:form.get('enabled') === 'on'
+      });
+      await refresh();
+      notice('渠道余额告警已保存。');
+    });
+  };
+  const balanceAlertSettingsForm = document.querySelector('#finance-balance-alert-settings');
+  balanceAlertSettingsForm.onsubmit = event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    perform(async () => {
+      await api('/finance/balance-alert-settings','PUT',{
+        startTime:form.get('startTime'),endTime:form.get('endTime'),repeatMinutes:Number(form.get('repeatMinutes'))
+      });
+      await refresh();
+      notice('全局余额告警时间和频率已保存。');
+    });
+  };
+  document.querySelectorAll('[data-edit-balance-alert]').forEach(button => {
+    button.onclick = () => {
+      balanceAlertForm.elements.channelId.value = button.dataset.editBalanceAlert;
+      balanceAlertForm.elements.channelId.dispatchEvent(new Event('change'));
+      balanceAlertForm.scrollIntoView({behavior:'smooth',block:'center'});
+    };
+  });
   document.querySelector('#finance-rate').onsubmit = event => {
     event.preventDefault();
     const input = Object.fromEntries(new FormData(event.currentTarget));
@@ -486,6 +625,7 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
       if (detailTab === 'redemptions') onlyUnmatched = button.hasAttribute('data-unmatched');
       detailPage = 1;
       await refresh();
+      if(showDetails) showSection('detail');
       if (showDetails) document.querySelector('#finance-details')?.scrollIntoView({ block: 'start' });
     });
   });
@@ -513,6 +653,7 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
     onlyOpen = pending;
     page = 1;
     await refresh();
+    showSection('review');
     document.querySelector('#finance-findings')?.scrollIntoView({ block: 'start' });
   });
   document.querySelector('#finance-show-findings').onclick = () => showRisks(false);
@@ -520,6 +661,7 @@ export function bindFinanceEvents({ api, perform, render, notice }) {
   document.querySelectorAll('[data-finance-connect-open]').forEach(button => {
     button.onclick = () => {
       const section = document.querySelector('#finance-connect-section');
+      showSection('source');
       section.open = true;
       section.scrollIntoView({ block: 'start' });
       section.querySelector('summary').focus({ preventScroll: true });

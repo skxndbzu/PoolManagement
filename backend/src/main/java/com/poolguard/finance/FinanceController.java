@@ -80,12 +80,35 @@ public class FinanceController {
             + " 采购价 " + rate.costPerMillionTokens());
     }
 
+    @PutMapping("/liandong/fee")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void saveLiandongFee(@RequestBody FinanceService.LiandongFee fee) {
+        finance.saveLiandongFee(fee);
+        audit.record("SET_LIANDONG_FEE", "liandong", fee.effectiveDate() + " 起手续费率 " + fee.percent() + "%");
+    }
+
     @PutMapping("/channel-policy")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void saveChannelPolicy(@RequestBody FinanceService.ChannelPolicy policy) {
         finance.saveChannelPolicy(policy);
         audit.record("SET_FINANCE_CHANNEL_POLICY", Long.toString(policy.channelId()), policy.effectiveDate()
             + (policy.free() ? " 上游免费" : " 实付 1 元到账 " + policy.unitsPerYuan() + " 刀"));
+    }
+
+    @PutMapping("/balance-alert")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void saveBalanceAlert(@RequestBody FinanceService.BalanceAlert alert) {
+        finance.saveBalanceAlert(alert);
+        audit.record("SET_FINANCE_BALANCE_ALERT",Long.toString(alert.channelId()),
+            (alert.enabled()?"启用":"停用")+"余额告警，阈值 "+alert.threshold());
+    }
+
+    @PutMapping("/balance-alert-settings")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void saveBalanceAlertSettings(@RequestBody FinanceService.BalanceAlertSettings settings) {
+        finance.saveBalanceAlertSettings(settings);
+        audit.record("SET_FINANCE_BALANCE_ALERT_SETTINGS","global",
+            settings.startTime()+"–"+settings.endTime()+"，重复间隔 "+settings.repeatMinutes()+" 分钟");
     }
 
     @PostMapping("/issues/acknowledge")

@@ -83,7 +83,8 @@ public class AccountSyncService {
             account.setUpstreamStatus(item.upstreamStatus());
             account.setSourcePresent(true);
             if (!account.getDisabledByGuard() && account.getGuardOperationId() == null) {
-                if (item.schedulable() && "UPSTREAM_AUTO".equals(account.getPauseCause())) {
+                if (item.schedulable() && ("UPSTREAM_AUTO".equals(account.getPauseCause())
+                        || "new-api".equals(adapter.projectCode()) && "CONFLICT".equals(account.getPauseCause()))) {
                     if (Objects.equals(account.getLastFailureReason(),account.getPauseReason())) account.setLastFailureReason(null);
                     account.setMonitoring(true); account.setPauseCause(null); account.setPauseReason(null);
                     account.setStatus(AccountStatus.UNTESTED); account.setPassStreak(0); account.setFailStreak(0);

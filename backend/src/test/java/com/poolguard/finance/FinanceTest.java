@@ -107,6 +107,31 @@ class FinanceTest {
             .containsExactlyInAnyOrder("UPSTREAM_RATE","UPSTREAM_BALANCE");
     }
 
+    @Test void channelBalanceAlertQueuesOnceAndRearmsAfterRecovery() throws Exception {
+        String source="channel-balance-alert-test";
+        var client=mock(NewApiFinanceClient.class);
+        when(client.source()).thenReturn(source);
+        when(connections.financeClient(anyString(),anyString())).thenReturn(client);
+        finance.saveBalanceAlertSettings(new FinanceService.BalanceAlertSettings("00:00","00:00",360));
+        assertThat(db.queryForObject("SELECT repeat_minutes FROM finance_balance_alert_settings WHERE source=?",
+            Integer.class,source)).isEqualTo(360);
+        finance.saveBalanceAlert(new FinanceService.BalanceAlert(92,true,new java.math.BigDecimal("20"),"owner@example.com"));
+        long at=Instant.now().getEpochSecond();
+        for (var sample : List.of(
+                mapper.readTree(String.format("{\"id\":92,\"name\":\"qidian7\",\"provider\":\"sub2api\",\"checked_at\":%d,\"balance\":19.5,\"key_cost\":2}",at)),
+                mapper.readTree(String.format("{\"id\":92,\"name\":\"qidian7\",\"provider\":\"sub2api\",\"checked_at\":%d,\"balance\":18,\"key_cost\":3}",at+1)),
+                mapper.readTree(String.format("{\"id\":92,\"name\":\"qidian7\",\"provider\":\"sub2api\",\"checked_at\":%d,\"balance\":20,\"key_cost\":3}",at+2)),
+                mapper.readTree(String.format("{\"id\":92,\"name\":\"qidian7\",\"provider\":\"sub2api\",\"checked_at\":%d,\"balance\":19.99,\"key_cost\":4}",at+3)))) {
+            finance.saveUpstream(source,sample);
+        }
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM alert_deliveries WHERE recipient='owner@example.com' AND channel='EMAIL'",
+            Long.class)).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT below_threshold FROM finance_balance_alert WHERE source=? AND channel_id=92",
+            Boolean.class,source)).isTrue();
+        assertThat(db.queryForObject("SELECT last_balance FROM finance_balance_alert WHERE source=? AND channel_id=92",
+            java.math.BigDecimal.class,source)).isEqualByComparingTo("19.99");
+    }
+
     @Test void quotaAdjustmentsRemainVisibleEvenWhenSubsequentSpendingHidesTheBalanceRise() {
         String source = "manual-credit-test";
         var client = mock(NewApiFinanceClient.class);
@@ -133,30 +158,44 @@ class FinanceTest {
         var client = mock(NewApiFinanceClient.class);
         when(client.source()).thenReturn(source);
         when(client.enabled()).thenReturn(true);
-        when(client.usage(start, start + 86399)).thenReturn(List.of(
+        var entries=List.of(
             new NewApiFinanceClient.Usage("owner", 1, 72, "subscription", 20, start, 5, "gpt", false),
             new NewApiFinanceClient.Usage("customer", 9, 48, "wallet", 25, start, 5, "gpt", false),
-            new NewApiFinanceClient.Usage("test", 9, 80, "wallet", 50, start, 5, "gpt", true)));
+            new NewApiFinanceClient.Usage("test", 9, 80, "wallet", 50, start, 5, "gpt", true),
+            new NewApiFinanceClient.Usage("excluded-channel", 9, 24, "wallet", 100, start, 6, "other", false));
+        when(client.usage(anyLong(),anyLong())).thenAnswer(invocation -> {
+            long from=invocation.getArgument(0),to=invocation.getArgument(1);
+            return entries.stream().filter(entry -> entry.at()>=from && entry.at()<=to).toList();
+        });
         when(client.wallets()).thenReturn(List.of(new NewApiFinanceClient.Wallet(1, 100, "minghe")));
         for (int i = 0; i < 2; i++) {
             try (var lease = locks.acquireFinance()) { finance.collect(client, true, lease); }
         }
         assertThat(db.queryForObject("SELECT wallet_quota FROM finance_report WHERE source=? AND report_date=?",
-            Long.class, source, day)).isEqualTo(48);
+            Long.class, source, day)).isEqualTo(72);
         assertThat(db.queryForObject("SELECT SUM(quota) FROM finance_usage_detail WHERE source=? AND is_probe",
             Long.class, source)).isEqualTo(80);
         when(connections.financeClient(anyString(), anyString())).thenReturn(client);
         finance.saveRate(new FinanceService.DailyRate(5, "gpt", day, java.math.BigDecimal.ONE));
         finance.saveRate(new FinanceService.DailyRate(5, "gpt", day.plusDays(1), java.math.BigDecimal.TEN));
+        finance.saveRate(new FinanceService.DailyRate(6, "other", day, java.math.BigDecimal.TEN));
         var result = mapper.valueToTree(finance.dashboard(day, false, 1, "all", 1, false));
         assertThat(result.at("/channelModels/0/user_quota").asLong()).isEqualTo(120);
         assertThat(result.at("/channelModels/0/probe_quota").asLong()).isEqualTo(80);
         assertThat(result.at("/margin/self_quota").asLong()).isEqualTo(72);
         assertThat(result.at("/margin/estimated_self_cost").decimalValue()).isEqualByComparingTo("0.00002");
-        assertThat(result.at("/margin/priced_groups").asInt()).isEqualTo(1);
-        assertThat(result.at("/margin/user_quota").decimalValue()).isEqualByComparingTo("48");
-        assertThat(result.at("/margin/estimated_cost").decimalValue()).isEqualByComparingTo("0.000095");
+        assertThat(result.at("/margin/total_groups").asInt()).isEqualTo(2);
+        assertThat(result.at("/margin/priced_groups").asInt()).isEqualTo(2);
+        assertThat(result.at("/margin/user_quota").decimalValue()).isEqualByComparingTo("72");
+        assertThat(result.at("/margin/estimated_cost").decimalValue()).isEqualByComparingTo("0.001095");
         assertThat(result.at("/margin/estimated_probe_cost").decimalValue()).isEqualByComparingTo("0.00005");
+        finance.saveChannelPolicy(new FinanceService.ChannelPolicy(6,day,false,java.math.BigDecimal.ONE,true));
+        var excluded = mapper.valueToTree(finance.dashboard(day,false,1,"all",1,false));
+        assertThat(excluded.at("/margin/total_groups").asInt()).isEqualTo(1);
+        assertThat(excluded.at("/margin/priced_groups").asInt()).isEqualTo(1);
+        assertThat(excluded.at("/margin/user_quota").decimalValue()).isEqualByComparingTo("48");
+        assertThat(excluded.at("/margin/estimated_cost").decimalValue()).isEqualByComparingTo("0.000095");
+        assertThat(excluded.at("/channelModelCount").asInt()).isEqualTo(2);
         finance.saveChannelPolicy(new FinanceService.ChannelPolicy(5,day,true,null));
         var free = mapper.valueToTree(finance.dashboard(day,false,1,"all",1,false));
         assertThat(free.at("/margin/estimated_cost").decimalValue()).isZero();
@@ -228,7 +267,8 @@ class FinanceTest {
             }
             var dashboard = mvc.perform(get("/api/finance").header("Authorization", auth).param("day", yesterday.toString()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.sales.paid_fen").value(1000))
-                .andExpect(jsonPath("$.sales.net_fen").value(1000))
+                .andExpect(jsonPath("$.sales.fee_fen").value(30))
+                .andExpect(jsonPath("$.sales.net_fen").value(970))
                 .andExpect(jsonPath("$.pendingRisks").value(1))
                 .andExpect(jsonPath("$.cards.redeemed").value(1)).andExpect(jsonPath("$.redemptions.unmatched").value(0))
                 .andExpect(jsonPath("$.redemptionDetails[0].order_no").value("ORDER-100"))

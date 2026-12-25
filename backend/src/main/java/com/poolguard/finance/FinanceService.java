@@ -28,6 +28,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -141,6 +142,14 @@ public class FinanceService {
             """, Long.class) == 0)
             new ResourceDatabasePopulator(new ClassPathResource("db/migration/V20__liandong_finance_reconciliation.sql"))
                 .execute(Objects.requireNonNull(db.getDataSource()));
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V30__liandong_fee.sql"))
+            .execute(Objects.requireNonNull(db.getDataSource()));
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V31__finance_excluded_channels.sql"))
+            .execute(Objects.requireNonNull(db.getDataSource()));
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V32__finance_balance_alerts.sql"))
+            .execute(Objects.requireNonNull(db.getDataSource()));
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V33__finance_balance_alert_timing.sql"))
+            .execute(Objects.requireNonNull(db.getDataSource()));
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V29__channel_recharge_ratio.sql"))
             .execute(Objects.requireNonNull(db.getDataSource()));
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V28__finance_wallet_username.sql"))
@@ -757,6 +766,8 @@ public class FinanceService {
             }
         }
         db.update("INSERT INTO finance_upstream_observation VALUES (?,?,?,?)",source,id,at,sample.toString());
+        if(sample.path("balance").isNumber()) evaluateBalanceAlert(source,id,
+            sample.path("name").asText(""),sample.path("balance").decimalValue(),at);
         LocalDate day = Instant.ofEpochSecond(at).atZone(ZONE).toLocalDate();
         sample.path("model_costs").fields().forEachRemaining(entry -> {
             var cost = entry.getValue();
@@ -955,13 +966,19 @@ public class FinanceService {
         result.put("sources", db.queryForList("""
             SELECT dataset, checked_at, successful_at, problem FROM finance_sync WHERE source=? ORDER BY dataset
             """, source));
+        BigDecimal feePercent = db.queryForList("""
+            SELECT percent_rate FROM finance_liandong_fee WHERE source=? AND effective_date<=?
+            ORDER BY effective_date DESC LIMIT 1
+            """, BigDecimal.class, source, day).stream().findFirst().orElse(BigDecimal.valueOf(3));
+        result.put("liandongFeePercent",feePercent);
         result.put("sales", db.queryForMap("""
             SELECT COUNT(*) AS orders, COALESCE(SUM(s.paid_fen),0) AS paid_fen, SUM(s.refund_fen) AS refund_fen,
-                COUNT(s.refund_fen) AS known_refunds,
-                CASE WHEN COUNT(*) = COUNT(s.refund_fen) THEN COALESCE(SUM(s.paid_fen - s.refund_fen),0) END AS net_fen,
+                COUNT(s.refund_fen) AS known_refunds, COALESCE(SUM(s.fee_fen),0) AS fee_fen,
+                CASE WHEN COUNT(*) = COUNT(s.refund_fen) THEN COALESCE(SUM(s.paid_fen - s.refund_fen - s.fee_fen),0) END AS net_fen,
                 COUNT(CASE WHEN EXISTS (SELECT 1 FROM finance_card c WHERE c.source=s.source AND c.order_no=s.order_no) THEN 1 END) AS bound_orders
-            FROM finance_sale s WHERE s.source=? AND s.paid_at>=? AND s.paid_at<?
-            """, source, from, end));
+            FROM (SELECT sale.*, ROUND(paid_fen * CAST(? AS NUMERIC(7,4)) / 100, 0) AS fee_fen
+                  FROM finance_sale sale WHERE source=? AND paid_at>=? AND paid_at<?) s
+            """, feePercent, source, from, end));
         result.put("cards", db.queryForMap("""
             SELECT COUNT(*) AS cards, COUNT(CASE WHEN r.redeemed_at>0 THEN 1 END) AS redeemed,
                 COUNT(CASE WHEN r.redemption_id IS NULL THEN 1 END) AS missing
@@ -1016,13 +1033,27 @@ public class FinanceService {
             SELECT COUNT(*) FROM (SELECT channel_id,model FROM finance_usage_detail
                 WHERE source=? AND report_date=? GROUP BY channel_id,model) grouped
             """, Long.class, source, day));
+        result.put("financeChannels",db.queryForList("""
+            SELECT external_account_id AS channel_id,
+                   COALESCE(NULLIF(MAX(email_masked),''),'渠道 #' || external_account_id) AS channel_name
+            FROM managed_accounts
+            WHERE project_code='new-api' AND source_present=TRUE
+            GROUP BY external_account_id
+            ORDER BY LOWER(MAX(email_masked)),external_account_id
+            """));
         var policies = db.queryForList("""
-            SELECT p.channel_id,p.free,p.units_per_yuan,p.effective_date FROM finance_channel_policy p WHERE p.source=?
+            SELECT p.channel_id,p.free,p.units_per_yuan,p.excluded_from_profit,p.effective_date FROM finance_channel_policy p WHERE p.source=?
             AND p.effective_date=(SELECT MAX(h.effective_date) FROM finance_channel_policy h
             WHERE h.source=p.source AND h.channel_id=p.channel_id AND h.effective_date<=?)
             """,source,day);
         result.put("channelPolicies", policies);
         result.put("freeChannels", policies.stream().filter(p -> Boolean.TRUE.equals(p.get("free"))).map(p -> p.get("channel_id")).toList());
+        result.put("balanceAlerts", db.queryForList("""
+            SELECT channel_id,enabled,threshold,recipient,below_threshold,last_balance,last_observed_at,last_notified_at
+            FROM finance_balance_alert WHERE source=? ORDER BY channel_id
+            """,source));
+        result.put("balanceAlertSettings",balanceAlertSettings(source));
+        result.put("balanceAlertTransport",alerts.transportStatus());
         result.put("margin", db.queryForMap("""
             SELECT COUNT(*) AS total_groups, COUNT(unit_cost) AS priced_groups,
                 SUM(user_quota) AS user_quota, SUM(self_quota) AS self_quota,
@@ -1038,7 +1069,13 @@ public class FinanceService {
                          SUM(tokens) AS all_tokens,SUM(CASE WHEN is_probe THEN tokens ELSE 0 END) AS probe_tokens
                   FROM finance_usage_detail d LEFT JOIN finance_wallet owner
                     ON owner.source=d.source AND owner.user_id=d.user_id AND owner.username='minghe'
-                  WHERE d.source=? AND report_date=? GROUP BY d.source,channel_id,model) g
+                  WHERE d.source=? AND report_date=? AND NOT EXISTS (
+                      SELECT 1 FROM finance_channel_policy excluded
+                      WHERE excluded.source=d.source AND excluded.channel_id=d.channel_id
+                        AND excluded.effective_date=(SELECT MAX(h.effective_date) FROM finance_channel_policy h
+                            WHERE h.source=d.source AND h.channel_id=d.channel_id AND h.effective_date<=?)
+                        AND excluded.excluded_from_profit=TRUE)
+                  GROUP BY d.source,channel_id,model) g
             LEFT JOIN finance_daily_rate r ON g.source=r.source AND g.channel_id=r.channel_id AND g.model=r.model
                  AND r.effective_date=(SELECT MAX(h.effective_date) FROM finance_daily_rate h
                      WHERE h.source=g.source AND h.channel_id=g.channel_id AND h.model=g.model AND h.effective_date<=?)
@@ -1047,7 +1084,7 @@ public class FinanceService {
             LEFT JOIN finance_channel_policy p ON p.source=g.source AND p.channel_id=g.channel_id
                 AND p.effective_date=(SELECT MAX(h.effective_date) FROM finance_channel_policy h
                     WHERE h.source=g.source AND h.channel_id=g.channel_id AND h.effective_date<=?)) priced
-            """, source, day, day, day,day));
+            """, source, day, day, day, day, day));
         result.put("usageUsers", db.queryForObject("""
             SELECT COUNT(DISTINCT user_id) FROM finance_usage_detail WHERE source=? AND report_date=? AND is_probe=FALSE
             """, Long.class, source, day));
@@ -1224,9 +1261,151 @@ public class FinanceService {
     public record DailyRate(long channelId, String model, LocalDate effectiveDate,
                             BigDecimal costPerMillionTokens) {}
 
-    public record ChannelPolicy(long channelId, LocalDate effectiveDate, Boolean free, BigDecimal unitsPerYuan) {
+    public record LiandongFee(LocalDate effectiveDate, BigDecimal percent) {}
+
+    public record BalanceAlert(long channelId, boolean enabled, BigDecimal threshold, String recipient) {}
+
+    private record BalanceAlertState(boolean enabled, BigDecimal threshold, String recipient, boolean belowThreshold,
+                                     Long lastNotifiedAt) {}
+
+    public record BalanceAlertSettings(String startTime, String endTime, int repeatMinutes) {}
+
+    public void saveBalanceAlert(BalanceAlert alert) {
+        if(alert.channelId()<=0 || alert.threshold()==null || alert.threshold().signum()<0
+            || alert.threshold().scale()>8 || alert.threshold().compareTo(new BigDecimal("1E16"))>=0)
+            throw new IllegalArgumentException("请填写有效渠道和非负余额阈值，最多 8 位小数");
+        var recipient=alert.recipient()==null?"":alert.recipient().strip();
+        if(alert.enabled() && com.poolguard.alert.NotificationSender.addresses(recipient).size()!=1)
+            throw new IllegalArgumentException("启用告警时请填写一个有效收件邮箱");
+        if(!recipient.isEmpty() && com.poolguard.alert.NotificationSender.addresses(recipient).size()!=1)
+            throw new IllegalArgumentException("请填写一个有效收件邮箱");
+        String source=client().source();
+        try(var lease=locks.acquireFinance()) {
+            lease.assertHeld();
+            tx.executeWithoutResult(ignored -> {
+                long now=Instant.now().getEpochSecond();
+                int updated=db.update("""
+                    UPDATE finance_balance_alert SET enabled=?,threshold=?,recipient=?,
+                        below_threshold=CASE WHEN ? THEN below_threshold ELSE FALSE END,updated_at=?
+                    WHERE source=? AND channel_id=?
+                    """,alert.enabled(),alert.threshold(),recipient,alert.enabled(),now,source,alert.channelId());
+                if(updated==0) db.update("""
+                    INSERT INTO finance_balance_alert(source,channel_id,enabled,threshold,recipient,updated_at)
+                    VALUES (?,?,?,?,?,?)
+                    """,source,alert.channelId(),alert.enabled(),alert.threshold(),recipient,now);
+                evaluateLatestBalanceAlert(source,alert.channelId());
+            });
+        }
+    }
+
+    public void saveBalanceAlertSettings(BalanceAlertSettings settings) {
+        java.time.LocalTime start=parseAlertTime(settings.startTime());
+        java.time.LocalTime end=parseAlertTime(settings.endTime());
+        if(settings.repeatMinutes()<15 || settings.repeatMinutes()>10080)
+            throw new IllegalArgumentException("重复提醒间隔需为 15 分钟至 7 天");
+        String source=client().source();
+        try(var lease=locks.acquireFinance()) {
+            lease.assertHeld();
+            tx.executeWithoutResult(ignored -> {
+                int updated=db.update("""
+                    UPDATE finance_balance_alert_settings SET start_time=?,end_time=?,repeat_minutes=?,updated_at=? WHERE source=?
+                    """,start.toString(),end.toString(),settings.repeatMinutes(),Instant.now().getEpochSecond(),source);
+                if(updated==0) db.update("""
+                    INSERT INTO finance_balance_alert_settings(source,start_time,end_time,repeat_minutes,updated_at)
+                    VALUES (?,?,?,?,?)
+                    """,source,start.toString(),end.toString(),settings.repeatMinutes(),Instant.now().getEpochSecond());
+                for(Long channelId:db.queryForList("SELECT channel_id FROM finance_balance_alert WHERE source=? AND enabled=TRUE",Long.class,source))
+                    evaluateLatestBalanceAlert(source,channelId);
+            });
+        }
+    }
+
+    private BalanceAlertSettings balanceAlertSettings(String source) {
+        var saved=db.query("""
+            SELECT start_time,end_time,repeat_minutes FROM finance_balance_alert_settings WHERE source=?
+            """,(rs,n)->new BalanceAlertSettings(rs.getString(1),rs.getString(2),rs.getInt(3)),source);
+        return saved.isEmpty()?new BalanceAlertSettings("00:00","23:59",1440):saved.get(0);
+    }
+
+    private java.time.LocalTime parseAlertTime(String value) {
+        try { return java.time.LocalTime.parse(value); }
+        catch(RuntimeException e) { throw new IllegalArgumentException("告警时段请填写有效时间"); }
+    }
+
+    private void evaluateLatestBalanceAlert(String source,long channelId) {
+        var latest=db.query("""
+            SELECT payload FROM finance_upstream_observation WHERE source=? AND channel_id=?
+            ORDER BY observed_at DESC LIMIT 1
+            """,(rs,n)->upstreamJson(rs.getString(1)),source,channelId);
+        if(latest.isEmpty()) return;
+        var sample=latest.get(0);
+        long checked=sample.path("checked_at").asLong();
+        if(checked>0 && checked>=Instant.now().getEpochSecond()-1800 && sample.path("balance").isNumber())
+            evaluateBalanceAlert(source,channelId,sample.path("name").asText(""),sample.path("balance").decimalValue(),checked);
+    }
+
+    private void evaluateBalanceAlert(String source,long channelId,String channelName,BigDecimal balance,long observedAt) {
+        var rules=db.query("""
+            SELECT enabled,threshold,recipient,below_threshold,last_notified_at FROM finance_balance_alert
+            WHERE source=? AND channel_id=?
+            """,(rs,n)->new BalanceAlertState(rs.getBoolean(1),rs.getBigDecimal(2),rs.getString(3),
+                rs.getBoolean(4),rs.getObject(5)==null?null:rs.getLong(5)),source,channelId);
+        if(rules.isEmpty()) return;
+        var rule=rules.get(0);
+        boolean below=rule.enabled() && balance.compareTo(rule.threshold())<0;
+        long now=Instant.now().getEpochSecond();
+        var window=balanceAlertSettings(source);
+        var start=java.time.LocalTime.parse(window.startTime());
+        var end=java.time.LocalTime.parse(window.endTime());
+        var localNow=Instant.ofEpochSecond(now).atZone(ZONE).toLocalTime();
+        boolean inWindow=start.equals(end) || (start.isBefore(end)
+            ? !localNow.isBefore(start) && localNow.isBefore(end)
+            : !localNow.isBefore(start) || localNow.isBefore(end));
+        boolean entered=below && !rule.belowThreshold();
+        boolean reminderDue=rule.lastNotifiedAt()==null || now-rule.lastNotifiedAt()>=(long)window.repeatMinutes()*60;
+        if(below && inWindow && (entered || reminderDue)) {
+            String name=channelName==null || channelName.isBlank()?"渠道 #"+channelId:channelName.replaceAll("[\\p{Cntrl}]"," ").strip();
+            String subject=("[青鸟塔台] 上游余额低于阈值 · "+name).replace('\r',' ').replace('\n',' ');
+            String body="上游渠道余额告警\n渠道："+name+"（#"+channelId+")\n当前余额："+plainAmount(balance)+" 刀\n告警阈值："+
+                plainAmount(rule.threshold())+" 刀\n采集时间："+Instant.ofEpochSecond(observedAt).atZone(ZONE).toOffsetDateTime()+
+                "\n余额恢复到阈值或以上后再次跌破时，系统会重新发送告警。";
+            db.update("""
+                INSERT INTO alert_deliveries(id,account_id,run_id,channel,recipient,subject,body,status,attempts,
+                    next_attempt_at,created_at)
+                VALUES (?,?,?,'EMAIL',?,?,?,'PENDING',0,?,?)
+                """,java.util.UUID.randomUUID(),null,null,rule.recipient(),subject,body,
+                java.time.OffsetDateTime.now(ZoneOffset.UTC),java.time.OffsetDateTime.now(ZoneOffset.UTC));
+        }
+        db.update("""
+            UPDATE finance_balance_alert SET below_threshold=?,last_balance=?,last_observed_at=?,
+                last_notified_at=CASE WHEN ? THEN ? ELSE last_notified_at END,updated_at=?
+            WHERE source=? AND channel_id=?
+            """,below,balance,observedAt,below && inWindow && (entered || reminderDue),now,now,source,channelId);
+    }
+
+    public void saveLiandongFee(LiandongFee fee) {
+        if (fee.effectiveDate() == null || fee.percent() == null || fee.percent().signum() < 0
+            || fee.percent().compareTo(BigDecimal.valueOf(100)) > 0 || fee.percent().scale() > 4)
+            throw new IllegalArgumentException("请填写生效账日及 0 至 100 之间的手续费率，最多四位小数");
+        String source = client().source();
+        try (var lease = locks.acquireFinance()) {
+            lease.assertHeld();
+            tx.executeWithoutResult(ignored -> {
+                db.update("DELETE FROM finance_liandong_fee WHERE source=? AND effective_date=?",source,fee.effectiveDate());
+                db.update("INSERT INTO finance_liandong_fee(source,effective_date,percent_rate) VALUES (?,?,?)",
+                    source,fee.effectiveDate(),fee.percent());
+            });
+        }
+    }
+
+    public record ChannelPolicy(long channelId, LocalDate effectiveDate, Boolean free, BigDecimal unitsPerYuan,
+                               Boolean excludedFromProfit) {
         public ChannelPolicy {
             if (unitsPerYuan == null || Boolean.TRUE.equals(free)) unitsPerYuan = BigDecimal.ONE;
+            if (excludedFromProfit == null) excludedFromProfit = false;
+        }
+        public ChannelPolicy(long channelId, LocalDate effectiveDate, Boolean free, BigDecimal unitsPerYuan) {
+            this(channelId, effectiveDate, free, unitsPerYuan, false);
         }
     }
 
@@ -1240,7 +1419,8 @@ public class FinanceService {
             tx.executeWithoutResult(ignored -> {
                 db.update("DELETE FROM finance_channel_policy WHERE source=? AND channel_id=? AND effective_date=?",
                     source,policy.channelId(),policy.effectiveDate());
-                db.update("INSERT INTO finance_channel_policy(source,channel_id,effective_date,free,units_per_yuan) VALUES (?,?,?,?,?)",source,policy.channelId(),policy.effectiveDate(),policy.free(),policy.unitsPerYuan());
+                db.update("INSERT INTO finance_channel_policy(source,channel_id,effective_date,free,units_per_yuan,excluded_from_profit) VALUES (?,?,?,?,?,?)",
+                    source,policy.channelId(),policy.effectiveDate(),policy.free(),policy.unitsPerYuan(),policy.excludedFromProfit());
             });
         }
     }
