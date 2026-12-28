@@ -452,7 +452,8 @@ def deliver_notifications(owner, limit=NOTIFY_BATCH):
     """Send at most one queued message at a time, outside claim transactions.
 
     A 429 has explicit non-acceptance and is retried at Telegram's requested
-    time. Timeouts/unexpected replies are marked unknown and never auto-replayed.
+    time. 5xx replies, timeouts and unexpected replies are marked unknown and
+    never auto-replayed.
     """
     sent = unknown = rejected = rate_limited = 0
     for _ in range(limit):
@@ -492,7 +493,12 @@ def deliver_notifications(owner, limit=NOTIFY_BATCH):
             elif reply.get('ok') is True:
                 state, error_code = 'sent', ''
             elif reply.get('ok') is False:
-                state, error_code = 'rejected', f"telegram_{reply.get('error_code', 'error')}"
+                error = reply.get('error_code')
+                if isinstance(error, int) and 500 <= error <= 599:
+                    # A Telegram-side 5xx does not prove the send was not accepted.
+                    state, error_code = 'unknown', f"telegram_{error}"
+                else:
+                    state, error_code = 'rejected', f"telegram_{error or 'error'}"
             else:
                 state = 'unknown'
         except Exception:
@@ -524,7 +530,7 @@ def deliver_notifications(owner, limit=NOTIFY_BATCH):
                     b.cursors = {**b.cursors, 'report_status': '汇总被平台拒绝'}
                 rejected += 1
             else:
-                row.status, row.last_error = 'unknown', 'transport_unknown'
+                row.status, row.last_error = 'unknown', error_code or 'transport_unknown'
                 if kind == 'summary':
                     b = bridge(s, 'telegram')
                     b.cursors = {**b.cursors, 'report_status': '汇总结果未知 · 请核对'}

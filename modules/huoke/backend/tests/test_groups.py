@@ -484,6 +484,33 @@ def test_owner_alert_rejected_is_recorded_without_retry(client, monkeypatch):
     assert len(sent) == 1
 
 
+def test_owner_alert_telegram_5xx_is_unknown_without_retry(client, monkeypatch):
+    setup_group(client)
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    monkeypatch.setenv('TG_TOKEN', 'mock')
+    upload(count=1, body='需要购买 API')
+    model(monkeypatch, all_hits)
+    worker.analyze_batch()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        notice_id, lead_id = notice.id, notice.lead_id
+    sent = []
+
+    def fake(method, **params):
+        sent.append(params)
+        return {'ok': False, 'error_code': 500, 'description': 'server error'}
+    monkeypatch.setattr(worker, 'telegram', fake)
+    assert '未知' in worker.notify()
+    with Session() as s:
+        notice = s.get(GroupNotification, notice_id)
+        assert notice.status == 'unknown' and notice.attempts == 1
+        assert notice.last_error == 'telegram_500' and notice.retry_at == 0
+        assert s.scalar(select(Inbox).where(Inbox.lead_id == lead_id)).state == 'unknown'
+    worker.notify()
+    assert len(sent) == 1
+
+
 def test_owner_alert_429_then_success_uses_retry(client, monkeypatch):
     setup_group(client)
     with Session.begin() as s:

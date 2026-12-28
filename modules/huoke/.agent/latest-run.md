@@ -203,3 +203,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 工作台来源卡显示绑定账号，并提供二次确认的解除按钮；文案要求同时轮换采集令牌。
 - 验证：后端全量 **238 passed, 1 skipped**；前端 `HUOKE_UI_BASE=/huoke/ npm run build` 通过；新增旧/新设备绑定、错版本、无绑定、改账号拒绝和重置后重新绑定测试。采集器本轮未改，仍 63 项通过。
 - 未解决：解除后若旧设备和 token 未轮换可能先占用空位；没有多设备独立凭据；409 被拒未单独持久化告警，采集器 409 本地队列清理未实现。
+
+## 2026-12-29 Telegram 5xx 与 Chromium UI fixture
+
+- Telegram 返回 JSON `ok:false` 且错误码为 5xx 时，通知改记 `unknown`（`telegram_<code>`），不再当成明确拒绝；4xx 仍 rejected，429 仍按 retry_after 重试；新增假 5xx 测试，确认不自动重放。
+- 扩展 `tests/check-huoke-ui.py`：加入 `/groups` fixture，在 1440/390 下检查设备/账号、绑定模式、解除按钮、选择群聊面板、最近读屏/最近新消息/本机积压/基线以及无横向溢出；原工作台导航/队列/审核/来源/设置检查保持通过。
+- 运行 Vite dev server（base `/huoke/`）并以 Chrome 执行 fixture 检查，退出码 0，无页面错误/writes。全量后端 **239 passed, 1 skipped**；定向群/社交测试 77 passed。
+- 本地预览检查尝试失败：`deploy/huoke-local.ps1 start` 成功（使用 JDK17 构建 jar），但 `check` 等待 `#login-user` 超时。干净工作树 Java 根页的 `app.js` 导入 `./workspace.js`、HTML 引用 `workspace.css`，两文件仅存在于主工作树未跟踪状态，jar/干净工作树缺失；并非本次 huoke 改动。未合并主工作树中无关的财务/渠道/巡检/前端重构。预览已停止。
+- 未解决：`deploy/huoke-local.ps1 check` 与真实 Java iframe SSO 仍受阻；需先处理基线 workspace 资源和 demo iframe 最小差异。真实 Telegram 5xx/投递、PostgreSQL、真实双群与生产观察仍缺。
