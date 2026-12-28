@@ -62,6 +62,20 @@ class Gap(Strict):
     legacy_baseline: StrictBool = False
 
 
+class RoomHealth(Strict):
+    room: Identifier
+    last_read: AwareDatetime | None = None
+    last_new: AwareDatetime | None = None
+    baseline: StrictBool = False
+    pending: int = Field(strict=True, ge=0, le=1000000)
+
+
+class DeviceHealth(Strict):
+    binding_mode: Literal['bound', 'foreground', 'error', 'unknown'] = 'unknown'
+    bound_rooms: list[Identifier] = Field(default_factory=list, max_length=500)
+    rooms: list[RoomHealth] = Field(default_factory=list, max_length=500)
+
+
 class Batch(Strict):
     device_id: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,64}$')
     platform: Literal['qq', 'wechat', 'telegram']
@@ -71,6 +85,7 @@ class Batch(Strict):
     cursor: int = Field(strict=True, ge=0, le=2**63 - 1)
     messages: list[Message] = Field(max_length=100)
     gaps: list[Gap] = Field(default_factory=list, max_length=100)
+    health: DeviceHealth | None = None
 
 
 def message_key(platform, account, room, mid):
@@ -159,6 +174,8 @@ def persist(data):
         gaps_accepted = 0
         if data.gaps and data.messages:
             raise HTTPException(422, '读取缺口只能随心跳上报')
+        if data.health is not None and data.messages:
+            raise HTTPException(422, '健康状态只能随心跳上报')
         if data.gaps and not same_source:
             raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
         if not data.messages:
@@ -167,13 +184,29 @@ def persist(data):
             groups = {room.id: {'name': redact(room.name)} for room in data.groups}
             if len(groups) != len(data.groups):
                 raise HTTPException(422, '群标识重复')
-            if not same_source or groups != source.groups:
+            stable = same_source and groups == source.groups
+            if not stable:
                 source.selected = [r for r in source.selected if r in groups
                                    and groups[r] == source.groups.get(r)] if same_source else []
                 source.account, source.cursors = data.account, {'_device': data.device_id}
                 source.groups = groups
                 source.version += 1
                 event(s, 'collector_discovery', platform, device=data.device_id, count=len(groups))
+            if data.health is not None:
+                health_rooms = [item.room for item in data.health.rooms]
+                if (len(set(health_rooms)) != len(health_rooms)
+                        or not set(health_rooms).issubset(groups)
+                        or not set(data.health.bound_rooms).issubset(groups)):
+                    raise HTTPException(422, '健康状态与群列表不一致')
+                if stable:
+                    cursors = dict(source.cursors)
+                    cursors['health'] = {
+                        'binding_mode': data.health.binding_mode,
+                        'bound_rooms': data.health.bound_rooms,
+                        'rooms': {item.room: item.model_dump(mode='json', exclude={'room'})
+                                  for item in data.health.rooms},
+                    }
+                    source.cursors = cursors
             source.status = STATUS[data.reader_status]
             if data.gaps:
                 gaps_accepted = append_gaps(s, source, data)

@@ -193,6 +193,8 @@ class Spool:
             self.set("last:" + room, checkpoint)
             if observed is not None:
                 self.set("last_at:" + room, observed)
+            if events:
+                self.set("last_new:" + room, observed or now())
             if gap is not None:
                 self.db.execute(
                     "INSERT OR IGNORE INTO gaps(gid,room,observed,previous_observed,reason,detail)"
@@ -214,6 +216,9 @@ class Spool:
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
+
+    def pending_room(self, room):
+        return self.db.execute("SELECT count(*) FROM queue WHERE room=?", (room,)).fetchone()[0]
 
     def gaps(self, room=None):
         query = "SELECT gid,room,observed,previous_observed,reason,detail FROM gaps"
@@ -243,6 +248,30 @@ class Spool:
     def ack_gaps(self, ids):
         with self.db:
             self.db.executemany("DELETE FROM gaps WHERE gid=?", [(gid,) for gid in ids])
+
+
+def health_payload(spool, source):
+    groups = source.get("groups", [])
+    allowed = {row["id"] for row in groups}
+    binding = spool.get("binding", {}) or {}
+    if not isinstance(binding, dict):
+        binding = {}
+    binding_mode = binding.get("mode", "unknown")
+    if binding_mode not in ("bound", "foreground", "error", "unknown"):
+        binding_mode = "unknown"
+    bound_rooms = [room for room in binding.get("rooms", [])
+                   if isinstance(room, str) and room in allowed]
+    rooms = []
+    for row in groups:
+        room = row["id"]
+        rooms.append(dict(
+            room=room,
+            last_read=spool.get("last_read:" + room),
+            last_new=spool.get("last_new:" + room),
+            baseline=spool.get("last:" + room) is not None,
+            pending=spool.pending_room(room),
+        ))
+    return dict(binding_mode=binding_mode, bound_rooms=bound_rooms, rooms=rooms)
 
 
 def push(api, spool, base, selected, cursor):
@@ -283,7 +312,7 @@ def push_gaps(api, spool, base, selected, status):
             break
         payload = [_gap_payload(gap) for gap in gaps]
         reply = api.post(dict(base, messages=[], gaps=payload, cursor=0,
-                              reader_status=status))
+                              reader_status=status, health=health_payload(spool, base)))
         if reply.get("gaps_accepted", 0) + reply.get("gaps_duplicates", 0) != len(payload):
             raise ValueError("unconfirmed gap receipt")
         spool.ack_gaps(ids)
@@ -306,7 +335,8 @@ async def cycle(api, source, spool, reader):
     pong = None
     if retry_until <= time.time():
         try:
-            pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
+            pong = api.post(dict(base, messages=[], cursor=0, reader_status=status,
+                                 health=health_payload(spool, source)))
             with spool.db:
                 spool.set("retry_until", 0)
         except (PermissionError, ssl.SSLError):
@@ -342,7 +372,8 @@ async def cycle(api, source, spool, reader):
     if pong is not None:
         try:
             if status != previous:
-                pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
+                pong = api.post(dict(base, messages=[], cursor=0, reader_status=status,
+                                     health=health_payload(spool, source)))
                 selected &= set(pong["selected"])
                 with spool.db:
                     spool.set("selected", sorted(selected))

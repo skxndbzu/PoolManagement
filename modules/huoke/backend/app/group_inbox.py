@@ -141,11 +141,15 @@ def bridge(s, name):
 def reader_status(row, timestamp):
     if row is None or not row.cursors.get('_device'):
         return dict(device_id='', online=False, checked='', status='等待本机采集器上报',
-                    groups={}, selected=[], version=0, stats={})
+                    groups={}, selected=[], version=0, stats={}, health={},
+                    binding_mode='unknown', bound_rooms=[])
     online = timestamp - datetime.fromisoformat(row.checked) < HEARTBEAT_TTL
+    health = row.cursors.get('health') if isinstance(row.cursors.get('health'), dict) else {}
     return dict(device_id=row.cursors['_device'], online=online, checked=row.checked,
                 status=row.status if online else '本机采集器离线', groups=row.groups,
-                selected=row.selected, version=row.version, stats={})
+                selected=row.selected, version=row.version, stats={},
+                health=health.get('rooms', {}), binding_mode=health.get('binding_mode', 'unknown'),
+                bound_rooms=health.get('bound_rooms', []))
 
 
 class PrivateChat(Strict):

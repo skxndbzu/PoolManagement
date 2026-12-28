@@ -16,6 +16,7 @@ import local_protection
 import readers
 import window_bind
 import window_bindings
+from collector import Spool
 from window_targets import WindowTarget
 
 QQ = r"C:\Program Files\Tencent\QQNT\QQ.exe"
@@ -150,6 +151,20 @@ class BoundReaderTests(unittest.TestCase):
             self.assertEqual(asyncio.run(readers.read(SOURCE, object(), {"r", "s"})), "ready")
         self.assertEqual(fake.await_count, 2)
         self.assertEqual({call.args[3].hwnd for call in fake.await_args_list}, {101, 202})
+
+    def test_read_records_binding_health_mode_and_bound_rooms(self):
+        first = make_target(101, pid=201)
+        second = make_target(202, pid=202)
+        window_bindings.save_bindings(
+            SOURCE, [binding("r", "测试一群", first), binding("s", "测试二群", second)],
+            account_confirmed=True)
+        spool = Spool(str(Path(self.directory) / "spool.sqlite"))
+        self.addCleanup(spool.db.close)
+        fake = AsyncMock(return_value="ready")
+        with patch.object(readers.window_bindings, "target_is_current", return_value=True), \
+                patch.object(readers, "read_window_target", fake):
+            self.assertEqual(asyncio.run(readers.read(SOURCE, spool, {"r", "s"})), "ready")
+        self.assertEqual(spool.get("binding"), {"mode": "bound", "rooms": ["r", "s"]})
 
     def test_read_fails_if_selected_group_is_not_bound(self):
         window_bindings.save_bindings(

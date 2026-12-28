@@ -9,6 +9,8 @@ type Source = {
   groups: Record<string, { name: string; unread?: number }>;
   selected: string[];
   device_id?: string; online?: boolean;
+  health?: Record<string, {last_read?: string|null; last_new?: string|null; baseline?: boolean; pending?: number}>;
+  binding_mode?: string; bound_rooms?: string[];
   stats?: Record<string, {today:number; pending:number; oldest:string|null; leads:number}>;
   gaps?: Record<string, {count:number; last:string}>;
 };
@@ -39,6 +41,7 @@ type Dashboard = {
 const readers = ["qq","wechat","telegram_reader"];
 const titles: Record<string, string> = { qq: "QQ", wechat: "微信", telegram_reader: "Telegram 群聊", ai: "AI 分析", telegram: "Telegram Bot 通知" };
 const methods: Record<string, string> = {qq:"官方客户端 · UIA 只读（人工绑定窗口优先；未绑定为前台单群）", wechat:"可见窗口 · 本地 OCR（人工绑定窗口优先；未绑定为前台单群）", telegram_reader:"个人账号 · 官方 API"};
+const bindingLabel: Record<string, string> = {bound:"人工绑定窗口", foreground:"前台单群读取", error:"绑定读取异常", unknown:"窗口绑定未上报"};
 const delivery: Record<string, string> = { ready: "待推送", sending: "推送中", sent: "已推送", unknown: "结果未知", rejected: "推送被拒" };
 const noticeStatus: Record<string, string> = { blocked: "未入待发", pending: "待发送", sending: "发送中", sent: "平台已接受", unknown: "结果未知", rejected: "平台拒绝" };
 const when = (date: string) => date ? new Date(date).toLocaleString("zh-CN", { hour12: false }) : "时间未知";
@@ -131,6 +134,7 @@ export function GroupInbox({api, openLead, configure}: {
               {source?.online ? "采集器在线" : source?.device_id ? "采集器离线" : "等待接入"}
               {source?.online && " · "+source.status}</p>
             <small>{source?.device_id ? <>设备 {source.device_id}<br/>上次心跳 {when(source.checked)}</> : "请先在本机配置测试群并上报列表。"}</small>
+            {key !== "telegram_reader" && <small>{bindingLabel[source?.binding_mode || "unknown"]} · 已绑定 {source?.bound_rooms?.length || 0} 个窗口</small>}
             <button className="secondary" disabled={!count || busy} onClick={() => {
               setQuery(""); setEditing({key, version:source.version, ids:source.selected});
             }}>选择群聊 · 已选 {source?.selected?.length || 0} / {count}</button>
@@ -185,11 +189,16 @@ export function GroupInbox({api, openLead, configure}: {
     </section>}
     <details className="panel"><summary>各群采集与审核进度</summary>
       {readers.flatMap(key => (sources[key]?.selected || []).map(id => {
-        const source = sources[key], stat = source.stats?.[id], gap = source.gaps?.[id];
-        return <p key={key+id}><strong>{titles[key]} · {source.groups[id]?.name || id}</strong> · 今日采集 {stat?.today || 0}
+        const source = sources[key], stat = source.stats?.[id], gap = source.gaps?.[id], health = source.health?.[id];
+        const bound = source.bound_rooms?.includes(id) ? "已绑定" : source.binding_mode === "bound" ? "未绑定" : source.binding_mode === "foreground" ? "前台读取" : source.binding_mode === "error" ? "读取异常" : "未上报";
+        return <div key={key+id}><p><strong>{titles[key]} · {source.groups[id]?.name || id}</strong> · 今日采集 {stat?.today || 0}
           {" · 待审 "+(stat?.pending || 0)+" · 累计线索 "+(stat?.leads || 0)}
           {gap?.count ? " · 读取缺口 "+gap.count+"（最近 "+when(gap.last)+"）" : ""}
-          {stat?.oldest && " · 最久等待 "+Math.max(0,Math.floor((Date.now()-Date.parse(stat.oldest))/1000))+" 秒"}</p>;
+          {stat?.oldest && " · 最久等待 "+Math.max(0,Math.floor((Date.now()-Date.parse(stat.oldest))/1000))+" 秒"}</p>
+          <small>{bound} · 最近读屏 {health?.last_read ? when(health.last_read) : "未上报"}
+            {" · 最近新消息 "+(health?.last_new ? when(health.last_new) : "未上报")}
+            {" · 本机积压 "+(health?.pending ?? "未上报")}
+            {" · 基线 "+(health?.baseline ? "已建" : "未建")}</small></div>;
       }))}
     </details>
     <p className="muted">QQ 和微信支持人工确认的绑定窗口读取；未绑定时仍只读当前前台单群。绑定窗口必须可见且不被遮挡，最小化、布局变化或身份不一致会等待/报错；采集器不会自动激活、置顶、切换、点击或写入窗口。微信文字和发言人需人工核对。群消息可交给模型分析，高置信线索会即时提醒，30 分钟摘要只在有活动时发送。QQ/微信的昵称和 OCR 文本仅用于显示，不作为唯一客户身份，也不能保证同一人跨消息合并。请在官方客户端手动跟进。</p>

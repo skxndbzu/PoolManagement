@@ -102,6 +102,7 @@ class WindowReaderTests(unittest.TestCase):
                 by_room.setdefault(event["room"], []).append(event["body"])
             self.assertEqual(by_room, {"r": ["甲二"], "s": ["乙二"]})
             self.assertEqual(self.spool.gaps("r") + self.spool.gaps("s"), [])
+            self.assertIsNotNone(self.spool.get("last_read:r"))
 
     def test_qq_unlisted_window_never_reads_pane(self):
         source = dict(platform="qq", executable=QQ, groups=[dict(id="r", name="群甲")])
@@ -197,6 +198,7 @@ class WindowReaderTests(unittest.TestCase):
                 by_room.setdefault(event["room"], []).append(event["body"])
             self.assertEqual(by_room, {"r": ["甲二"], "s": ["乙二"]})
             self.assertEqual(self.spool.gaps("r") + self.spool.gaps("s"), [])
+            self.assertIsNotNone(self.spool.get("last_read:r"))
 
     def test_wechat_groups_multiline_bubbles_and_extracts_ocr_nicknames(self):
         source = dict(platform="wechat", title_height=60, incoming_x_max=130,

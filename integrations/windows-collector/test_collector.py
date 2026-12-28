@@ -29,9 +29,12 @@ class Endpoint:
         self.rate_heartbeat = False
         self.rate_messages = False
         self.post_count = 0
+        self.healths = []
 
     def post(self, payload):
         self.post_count += 1
+        if "health" in payload:
+            self.healths.append(payload["health"])
         if self.fail:
             raise ConnectionError()
         if payload.get("messages") and self.rate_messages:
@@ -387,6 +390,25 @@ class CollectorTests(unittest.TestCase):
         small.ack(ids)
         small.append("r", [second], [["n", "two"]])
         self.assertEqual(small.pending(), 1)
+
+    def test_heartbeat_reports_per_room_health_and_binding(self):
+        observed = now()
+        self.db.append(
+            "r", [dict(id="h1", room="r", sender="u", label="n", body="b", published=observed)],
+            [["n", "b"]], observed=observed)
+        with self.db.db:
+            self.db.set("last_read:r", observed)
+            self.db.set("binding", {"mode": "bound", "rooms": ["r"]})
+        self.poll()
+        self.assertTrue(self.api.healths)
+        health = self.api.healths[0]
+        self.assertEqual(health["binding_mode"], "bound")
+        self.assertEqual(health["bound_rooms"], ["r"])
+        rooms = {row["room"]: row for row in health["rooms"]}
+        self.assertEqual(rooms["r"], {
+            "room": "r", "last_read": observed, "last_new": observed,
+            "baseline": True, "pending": 1,
+        })
 
     def test_local_gap_upload_heartbeat_and_ack(self):
         async def waiting(*args):

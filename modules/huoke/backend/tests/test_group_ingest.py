@@ -22,6 +22,9 @@ MSG = dict(id='m1', room='g', sender='member', label='访客', body='hello',
 GAP = dict(id='gp1', room='g', observed='2026-12-01T18:10:00+08:00',
            previous_observed='2026-12-01T18:00:00+08:00', reason='no_reliable_overlap',
            previous_rows=3, current_rows=3, legacy_baseline=False)
+HEALTH = dict(binding_mode='bound', bound_rooms=['g'], rooms=[dict(
+    room='g', last_read='2026-12-01T18:00:00+08:00',
+    last_new='2026-12-01T18:05:00+08:00', baseline=True, pending=2)])
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +67,28 @@ def test_invalid_batch_is_bounded_and_never_echoes_content(client):
         assert 'private' not in response.text
     with Session() as s:
         assert not s.scalar(select(Bridge))
+
+
+def test_heartbeat_health_is_stored_scoped_and_cleared_on_source_change(client):
+    assert post(client, health=HEALTH).status_code == 200
+    assert client.get('/api/groups').json()['sources']['qq']['health'] == {}
+    choose(client)
+    post(client, health=HEALTH).raise_for_status()
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert source['binding_mode'] == 'bound'
+    assert source['bound_rooms'] == ['g']
+    assert source['health'] == {'g': {
+        'last_read': '2026-12-01T18:00:00+08:00',
+        'last_new': '2026-12-01T18:05:00+08:00',
+        'baseline': True,
+        'pending': 2,
+    }}
+    assert post(client, health=HEALTH, messages=[MSG]).status_code == 422
+    assert post(client, health=dict(HEALTH, rooms=[dict(HEALTH['rooms'][0], room='missing')])).status_code == 422
+    assert post(client, health=dict(HEALTH, bound_rooms=['missing'])).status_code == 422
+    assert post(client, health=dict(HEALTH, rooms=HEALTH['rooms'] * 2)).status_code == 422
+    assert post(client, account='other').status_code == 200
+    assert client.get('/api/groups').json()['sources']['qq']['health'] == {}
 
 
 def test_no_gateway_selection_inheritance_or_cross_account_checkpoint(client):

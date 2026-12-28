@@ -109,6 +109,26 @@ def _overlap(old_rows, new_rows, *, legacy=False):
     return 0
 
 
+def _set_state(spool, key, value):
+    setter = getattr(spool, "set", None)
+    if setter is None:
+        return
+    database = getattr(spool, "db", None)
+    if database is None:
+        setter(key, value)
+    else:
+        with database:
+            setter(key, value)
+
+
+def _mark_read(spool, room):
+    _set_state(spool, "last_read:" + room, now())
+
+
+def _set_binding(spool, mode, rooms=()):
+    _set_state(spool, "binding", {"mode": mode, "rooms": sorted(rooms)})
+
+
 def desktop_delta(spool, room, rows):
     """Extract new text after a stable anchor, never an arbitrary transcript.
 
@@ -222,6 +242,7 @@ def read_qq(source, spool, rooms):
     if foreground(source["executable"]) != target or not header.Exists(0, 0) or header.Name.strip() != name:
         return "waiting"
     desktop_delta(spool, rooms[name], rows)
+    _mark_read(spool, rooms[name])
     return "ready" if rows else "waiting"
 
 
@@ -279,6 +300,7 @@ def read_qq_target(target, source, spool, rooms):
     if not _target_current(source, target) or not header.Exists(0, 0) or header.Name.strip() != name:
         return "waiting"
     desktop_delta(spool, rooms[name], rows)
+    _mark_read(spool, rooms[name])
     return "ready" if rows else "waiting"
 
 
@@ -572,6 +594,7 @@ async def read_wechat(source, spool, rooms):
     if not room:
         return "waiting"
     desktop_delta(spool, room, rows)
+    _mark_read(spool, room)
     return "ready" if rows else "waiting"
 
 
@@ -598,6 +621,7 @@ async def read_wechat_target(target, source, spool, rooms):
     if not room or not _target_current(source, target) or not visible_area(target.hwnd, box):
         return "waiting"
     desktop_delta(spool, room, rows)
+    _mark_read(spool, room)
     return "ready" if rows else "waiting"
 
 
@@ -624,6 +648,7 @@ async def read_telegram(source, spool, selected):
             if last is None:
                 newest = await client.get_messages(entity, limit=1)
                 spool.append(room, [], newest[0].id if newest else 0)
+                _mark_read(spool, room)
                 continue
             events = []
             async for message in client.iter_messages(entity, min_id=last, reverse=True, limit=100):
@@ -639,6 +664,7 @@ async def read_telegram(source, spool, selected):
                     event["reply_to"] = str(message.reply_to_msg_id)
                 events.append(event)
             spool.append(room, events, last)
+            _mark_read(spool, room)
         return "ready"
     finally:
         await client.disconnect()
@@ -653,9 +679,12 @@ async def read_bound_windows(source, spool, selected):
     try:
         bindings = window_bindings.load_bindings(source)
     except window_bindings.BindingError:
+        _set_binding(spool, "error")
         return "error"
     if bindings is None:
+        _set_binding(spool, "foreground")
         return None
+    _set_binding(spool, "bound", bindings)
     if not selected:
         return "waiting"
     if any(room_id not in bindings for room_id in selected):
