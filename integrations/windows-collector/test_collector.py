@@ -502,6 +502,7 @@ class CollectorTests(unittest.TestCase):
         with self.db.db:
             self.db.set("last_read:r", observed)
             self.db.set("binding", {"mode": "bound", "rooms": ["r"]})
+            self.db.set("room_health:r", {"status": "waiting", "fault": "not_foreground", "at": observed})
         self.poll()
         self.assertTrue(self.api.healths)
         health = self.api.healths[0]
@@ -511,6 +512,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(rooms["r"], {
             "room": "r", "last_read": observed, "last_new": observed,
             "baseline": True, "pending": 1,
+            "last_attempt": observed, "status": "waiting", "fault": "not_foreground",
         })
 
     def test_local_gap_upload_heartbeat_and_ack(self):

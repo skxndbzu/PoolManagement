@@ -18,11 +18,20 @@ DATA = {
                 'device_id': 'test-pc', 'account': 'qq-test', 'online': True,
                 'checked': '2026-12-29T04:30:00+08:00', 'status': '只读就绪',
                 'groups': {'88': {'name': '测试群'}, '89': {'name': '安静群'}},
-                'selected': ['88'], 'version': 3,
-                'health': {'88': {
-                    'last_read': '2026-12-29T04:29:00+08:00',
-                    'last_new': '2026-12-29T04:28:00+08:00',
-                    'baseline': True, 'pending': 0}},
+                'selected': ['88', '89'], 'version': 3,
+                'health': {
+                    '88': {
+                        'last_read': '2026-12-29T04:29:00+08:00',
+                        'last_new': '2026-12-29T04:28:00+08:00',
+                        'last_attempt': '2026-12-29T04:29:30+08:00',
+                        'status': 'ready', 'fault': '',
+                        'baseline': True, 'pending': 0},
+                    '89': {
+                        'last_read': None, 'last_new': None,
+                        'last_attempt': '2026-12-29T04:29:20+08:00',
+                        'status': 'error', 'fault': 'binding_missing',
+                        'baseline': False, 'pending': 0},
+                },
                 'binding_mode': 'bound', 'bound_rooms': ['88'],
                 'stats': {'88': {'today': 3, 'pending': 1,
                                  'oldest': '2026-12-29T03:00:00+08:00', 'leads': 2}},
@@ -135,6 +144,9 @@ with sync_playwright() as p:
         expect(page.get_by_text('最近读屏', exact=False).first).to_be_visible()
         expect(page.get_by_text('最近新消息', exact=False).first).to_be_visible()
         expect(page.get_by_text('本机积压', exact=False).first).to_be_visible()
+        expect(page.get_by_text('最近尝试', exact=False).first).to_be_visible()
+        expect(page.get_by_text('读取状态 可读', exact=False).first).to_be_visible()
+        expect(page.get_by_text('读取状态 读取异常（窗口未绑定）', exact=False).first).to_be_visible()
         page.get_by_role('button', name=re.compile(r'^选择群聊')).first.click()
         expect(page.get_by_text('仅接收本机允许且在此选中的群消息。')).to_be_visible()
         page.get_by_role('button', name='取消').click()

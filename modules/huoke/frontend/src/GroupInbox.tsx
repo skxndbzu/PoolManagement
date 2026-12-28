@@ -9,7 +9,7 @@ type Source = {
   groups: Record<string, { name: string; unread?: number }>;
   selected: string[];
   device_id?: string; online?: boolean; account?: string;
-  health?: Record<string, {last_read?: string|null; last_new?: string|null; baseline?: boolean; pending?: number}>;
+  health?: Record<string, {last_read?: string|null; last_new?: string|null; baseline?: boolean; pending?: number; last_attempt?: string|null; status?: string; fault?: string}>;
   binding_mode?: string; bound_rooms?: string[];
   stats?: Record<string, {today:number; pending:number; oldest:string|null; leads:number}>;
   gaps?: Record<string, {count:number; last:string}>;
@@ -42,6 +42,12 @@ const readers = ["qq","wechat","telegram_reader"];
 const titles: Record<string, string> = { qq: "QQ", wechat: "微信", telegram_reader: "Telegram 群聊", ai: "AI 分析", telegram: "Telegram Bot 通知" };
 const methods: Record<string, string> = {qq:"官方客户端 · UIA 只读（人工绑定窗口优先；未绑定为前台单群）", wechat:"可见窗口 · 本地 OCR（人工绑定窗口优先；未绑定为前台单群）", telegram_reader:"个人账号 · 官方 API"};
 const bindingLabel: Record<string, string> = {bound:"人工绑定窗口", foreground:"前台单群读取", error:"绑定读取异常", unknown:"窗口绑定未上报"};
+const roomStatusLabel: Record<string, string> = {ready:"可读", waiting:"等待中", error:"读取异常", unknown:"未上报"};
+const roomFaultLabel: Record<string, string> = {
+  binding_missing:"窗口未绑定", window_unavailable:"窗口不可用或被遮挡", reader_exception:"读取程序异常",
+  reader_error:"窗口结构异常", not_ready:"窗口未就绪", not_foreground:"非前台窗口",
+  no_visible_rows:"未见消息行", invalid_reader_status:"读取状态异常",
+};
 const delivery: Record<string, string> = { ready: "待推送", sending: "推送中", sent: "已推送", unknown: "结果未知", rejected: "推送被拒" };
 const noticeStatus: Record<string, string> = { blocked: "未入待发", pending: "待发送", sending: "发送中", sent: "平台已接受", unknown: "结果未知", rejected: "平台拒绝" };
 const when = (date: string) => date ? new Date(date).toLocaleString("zh-CN", { hour12: false }) : "时间未知";
@@ -210,7 +216,10 @@ export function GroupInbox({api, openLead, configure}: {
           {" · 待审 "+(stat?.pending || 0)+" · 累计线索 "+(stat?.leads || 0)}
           {gap?.count ? " · 读取缺口 "+gap.count+"（最近 "+when(gap.last)+"）" : ""}
           {stat?.oldest && " · 最久等待 "+Math.max(0,Math.floor((Date.now()-Date.parse(stat.oldest))/1000))+" 秒"}</p>
-          <small>{bound} · 最近读屏 {health?.last_read ? when(health.last_read) : "未上报"}
+          <small>{bound} · 读取状态 {roomStatusLabel[health?.status || "unknown"] || health?.status || "未上报"}
+            {health?.fault ? "（" + (roomFaultLabel[health.fault] || health.fault) + "）" : ""}
+            {" · 最近尝试 "+(health?.last_attempt ? when(health.last_attempt) : "未上报")}
+            {" · 最近读屏 "+(health?.last_read ? when(health.last_read) : "未上报")}
             {" · 最近新消息 "+(health?.last_new ? when(health.last_new) : "未上报")}
             {" · 本机积压 "+(health?.pending ?? "未上报")}
             {" · 基线 "+(health?.baseline ? "已建" : "未建")}</small></div>;

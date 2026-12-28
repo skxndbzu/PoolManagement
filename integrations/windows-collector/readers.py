@@ -129,6 +129,16 @@ def _set_binding(spool, mode, rooms=()):
     _set_state(spool, "binding", {"mode": mode, "rooms": sorted(rooms)})
 
 
+def _record_room_health(spool, room, status, fault=""):
+    _set_state(spool, "room_health:" + room,
+               {"status": status, "fault": fault, "at": now()})
+
+
+def _mark_foreground_waiting(spool, rooms):
+    for room in set(rooms.values()):
+        _record_room_health(spool, room, "waiting", "not_foreground")
+
+
 def desktop_delta(spool, room, rows):
     """Extract new text after a stable anchor, never an arbitrary transcript.
 
@@ -222,6 +232,7 @@ def qq_rows(pane):
 
 def read_qq(source, spool, rooms):
     import uiautomation as auto
+    _mark_foreground_waiting(spool, rooms)
     use_dpi_awareness()
     use_control_view()
     target = foreground(source["executable"])
@@ -235,15 +246,20 @@ def read_qq(source, spool, rooms):
     name = header.Name.strip()
     if name not in rooms:
         return "waiting"
+    room = rooms[name]
     pane = root.PaneControl(searchDepth=25, Name="消息列表")
     if not pane.Exists(0, 0):
+        _record_room_health(spool, room, "error", "reader_error")
         return "error"
     rows = list(qq_rows(pane))
     if foreground(source["executable"]) != target or not header.Exists(0, 0) or header.Name.strip() != name:
+        _record_room_health(spool, room, "waiting", "not_ready")
         return "waiting"
-    desktop_delta(spool, rooms[name], rows)
-    _mark_read(spool, rooms[name])
-    return "ready" if rows else "waiting"
+    desktop_delta(spool, room, rows)
+    _mark_read(spool, room)
+    health = "ready" if rows else "waiting"
+    _record_room_health(spool, room, health, "" if rows else "no_visible_rows")
+    return health
 
 
 def _same_process(executable, expected):
@@ -572,6 +588,7 @@ async def _wechat_frame_parse(frame, source, rooms):
 
 async def read_wechat(source, spool, rooms):
     from PIL import ImageGrab
+    _mark_foreground_waiting(spool, rooms)
     use_dpi_awareness()
     target = foreground(source["executable"])
     if not target:
@@ -595,7 +612,9 @@ async def read_wechat(source, spool, rooms):
         return "waiting"
     desktop_delta(spool, room, rows)
     _mark_read(spool, room)
-    return "ready" if rows else "waiting"
+    health = "ready" if rows else "waiting"
+    _record_room_health(spool, room, health, "" if rows else "no_visible_rows")
+    return health
 
 
 async def read_wechat_target(target, source, spool, rooms):
@@ -687,14 +706,33 @@ async def read_bound_windows(source, spool, selected):
     _set_binding(spool, "bound", bindings)
     if not selected:
         return "waiting"
-    if any(room_id not in bindings for room_id in selected):
-        return "error"
-    for room_id in selected:
-        if not window_bindings.target_is_current(source, bindings[room_id].target):
-            return "error"
     statuses = []
     for room_id in sorted(selected):
-        statuses.append(await read_window_target(source, spool, {room_id}, bindings[room_id].target))
+        binding = bindings.get(room_id)
+        if binding is None:
+            _record_room_health(spool, room_id, "error", "binding_missing")
+            statuses.append("error")
+            continue
+        if not window_bindings.target_is_current(source, binding.target):
+            _record_room_health(spool, room_id, "error", "window_unavailable")
+            statuses.append("error")
+            continue
+        try:
+            status = await read_window_target(source, spool, {room_id}, binding.target)
+        except Exception as exc:
+            # Never log message bodies; the exception type is enough for this layer.
+            print(source["platform"], room_id, "window reader error", type(exc).__name__,
+                  file=sys.stderr)
+            _record_room_health(spool, room_id, "error", "reader_exception")
+            statuses.append("error")
+            continue
+        if status not in ("ready", "waiting", "error"):
+            _record_room_health(spool, room_id, "error", "invalid_reader_status")
+            statuses.append("error")
+            continue
+        _record_room_health(spool, room_id, status,
+                            "" if status == "ready" else ("not_ready" if status == "waiting" else "reader_error"))
+        statuses.append(status)
     if "error" in statuses:
         return "error"
     return "ready" if "ready" in statuses else "waiting"

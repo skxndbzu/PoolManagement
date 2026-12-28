@@ -70,6 +70,9 @@ class RoomHealth(Strict):
     last_new: AwareDatetime | None = None
     baseline: StrictBool = False
     pending: int = Field(strict=True, ge=0, le=1000000)
+    last_attempt: AwareDatetime | None = None
+    status: Literal['ready', 'waiting', 'error', 'unknown'] = 'unknown'
+    fault: Annotated[str, StringConstraints(max_length=64, pattern=r'^[a-z0-9_]*$')] = ''
 
 
 class DeviceHealth(Strict):

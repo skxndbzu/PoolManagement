@@ -298,12 +298,24 @@ def health_payload(spool, source):
     rooms = []
     for row in groups:
         room = row["id"]
+        room_health = spool.get("room_health:" + room, {}) or {}
+        if not isinstance(room_health, dict):
+            room_health = {}
+        read_status = room_health.get("status")
+        if read_status not in ("ready", "waiting", "error"):
+            read_status = "unknown"
+        fault = room_health.get("fault")
+        if not isinstance(fault, str):
+            fault = ""
         rooms.append(dict(
             room=room,
             last_read=spool.get("last_read:" + room),
             last_new=spool.get("last_new:" + room),
             baseline=spool.get("last:" + room) is not None,
             pending=spool.pending_room(room),
+            last_attempt=room_health.get("at"),
+            status=read_status,
+            fault=fault[:64],
         ))
     return dict(binding_mode=binding_mode, bound_rooms=bound_rooms, rooms=rooms)
 

@@ -1,6 +1,6 @@
 """Offline tests for confirmed window bindings and bound-window orchestration."""
 import asyncio
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
@@ -165,6 +165,67 @@ class BoundReaderTests(unittest.TestCase):
                 patch.object(readers, "read_window_target", fake):
             self.assertEqual(asyncio.run(readers.read(SOURCE, spool, {"r", "s"})), "ready")
         self.assertEqual(spool.get("binding"), {"mode": "bound", "rooms": ["r", "s"]})
+        self.assertEqual(spool.get("room_health:r")["status"], "ready")
+        self.assertEqual(spool.get("room_health:s")["status"], "ready")
+        self.assertEqual(spool.get("room_health:r")["fault"], "")
+        self.assertIsNotNone(spool.get("room_health:r")["at"])
+
+    def test_missing_binding_does_not_block_healthy_bound_window(self):
+        window_bindings.save_bindings(
+            SOURCE, [binding("r", "测试一群", make_target(101, pid=201))], account_confirmed=True)
+        spool = Spool(str(Path(self.directory) / "spool.sqlite"))
+        self.addCleanup(spool.db.close)
+        fake = AsyncMock(return_value="ready")
+        with patch.object(readers.window_bindings, "target_is_current", return_value=True), \
+                patch.object(readers, "read_window_target", fake):
+            self.assertEqual(asyncio.run(readers.read(SOURCE, spool, {"r", "s"})), "error")
+        self.assertEqual(fake.await_count, 1)
+        self.assertEqual(spool.get("room_health:r")["status"], "ready")
+        self.assertEqual(spool.get("room_health:s"), {
+            "status": "error", "fault": "binding_missing",
+            "at": spool.get("room_health:s")["at"],
+        })
+
+    def test_unavailable_window_does_not_block_healthy_window(self):
+        window_bindings.save_bindings(SOURCE, [
+            binding("r", "测试一群", make_target(101, pid=201)),
+            binding("s", "测试二群", make_target(202, pid=202)),
+        ], account_confirmed=True)
+        spool = Spool(str(Path(self.directory) / "spool.sqlite"))
+        self.addCleanup(spool.db.close)
+        fake = AsyncMock(return_value="ready")
+        with patch.object(readers.window_bindings, "target_is_current",
+                          side_effect=lambda source, target: target.hwnd == 101), \
+                patch.object(readers, "read_window_target", fake):
+            self.assertEqual(asyncio.run(readers.read(SOURCE, spool, {"r", "s"})), "error")
+        self.assertEqual(fake.await_count, 1)
+        self.assertEqual(fake.await_args.args[0], SOURCE)
+        self.assertEqual(spool.get("room_health:r")["status"], "ready")
+        self.assertEqual(spool.get("room_health:s")["status"], "error")
+        self.assertEqual(spool.get("room_health:s")["fault"], "window_unavailable")
+
+    def test_reader_exception_is_isolated_and_does_not_log_message(self):
+        window_bindings.save_bindings(SOURCE, [
+            binding("r", "测试一群", make_target(101, pid=201)),
+            binding("s", "测试二群", make_target(202, pid=202)),
+        ], account_confirmed=True)
+        spool = Spool(str(Path(self.directory) / "spool.sqlite"))
+        self.addCleanup(spool.db.close)
+
+        async def fake(source, spool, selected, target):
+            if "r" in selected:
+                raise RuntimeError("secret-body")
+            return "ready"
+
+        error = StringIO()
+        with patch.object(readers.window_bindings, "target_is_current", return_value=True), \
+                patch.object(readers, "read_window_target", side_effect=fake), \
+                redirect_stderr(error):
+            self.assertEqual(asyncio.run(readers.read(SOURCE, spool, {"r", "s"})), "error")
+        self.assertNotIn("secret-body", error.getvalue())
+        self.assertEqual(spool.get("room_health:r")["status"], "error")
+        self.assertEqual(spool.get("room_health:r")["fault"], "reader_exception")
+        self.assertEqual(spool.get("room_health:s")["status"], "ready")
 
     def test_read_fails_if_selected_group_is_not_bound(self):
         window_bindings.save_bindings(

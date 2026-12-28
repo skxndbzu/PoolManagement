@@ -258,3 +258,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 采集器把 `lease_until` 保存在 DPAPI 保护状态中：成功心跳续期；离线达到期限后不再读屏/入队，成功心跳恢复后继续；缺失或非法 lease 失败关闭。现有 epoch、缺口、409、绑定和窗口读取逻辑未改。
 - 新增测试：离线租约内仍读、到期后停读、缺失租约失败关闭、服务端返回配置租约；采集器 **68 passed**；后端定向 `test_group_ingest.py` **17 passed**；SQLite 全量 **248 passed, 1 skipped**。
 - 租约为客户端捕获限制，不替代服务端撤权/选群 epoch/409；新采集器依赖新服务端 `lease_seconds`，不支持旧服务端无字段运行；未做真实 10 分钟断网/跨租约/生产验证，无生产变更。
+
+## 2026-12-29 逐房间读取健康与故障隔离
+
+- 采集器为每群保存 DPAPI 封装的 `room_health:<room>`（status、受限 fault 码、last_attempt），心跳新增 `last_attempt/status/fault`；服务端模型校验状态枚举和故障码，UI 展示“读取状态/故障/最近尝试”。
+- 绑定多窗口改为逐房间隔离：某群缺绑定、窗口不可用或 reader 异常不再阻止其他健康窗口读取；异常日志只写平台/房间 ID/类型，不写异常消息。前台单群模式也标记非前台房间等待状态。
+- 验证：采集器 **71 passed**；后端 `test_group_ingest.py` **17 passed**；SQLite 全量 **248 passed, 1 skipped**；前端生产构建通过；Chromium fixture 在 Vite `/huoke/` + Chrome 的 1440/390 通过（fixture 含可读与窗口未绑定故障房间）。
+- 未改 AI/通知、epoch 或 409 行为；无真实账号/窗口、耗时、帧新鲜度或 60 分钟多群观察，无生产变更。

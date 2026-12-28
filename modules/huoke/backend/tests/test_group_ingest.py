@@ -25,7 +25,8 @@ GAP = dict(id='gp1', room='g', observed='2026-12-01T18:10:00+08:00',
            previous_rows=3, current_rows=3, legacy_baseline=False)
 HEALTH = dict(binding_mode='bound', bound_rooms=['g'], rooms=[dict(
     room='g', last_read='2026-12-01T18:00:00+08:00',
-    last_new='2026-12-01T18:05:00+08:00', baseline=True, pending=2)])
+    last_new='2026-12-01T18:05:00+08:00', baseline=True, pending=2,
+    last_attempt='2026-12-01T18:06:00+08:00', status='error', fault='window_unavailable')])
 
 
 @pytest.fixture(autouse=True)
@@ -116,9 +117,14 @@ def test_heartbeat_health_is_stored_scoped_and_cleared_on_source_change(client):
         'last_new': '2026-12-01T18:05:00+08:00',
         'baseline': True,
         'pending': 2,
+        'last_attempt': '2026-12-01T18:06:00+08:00',
+        'status': 'error',
+        'fault': 'window_unavailable',
     }}
     assert post(client, health=HEALTH, messages=[MSG]).status_code == 422
     assert post(client, health=dict(HEALTH, rooms=[dict(HEALTH['rooms'][0], room='missing')])).status_code == 422
+    assert post(client, health=dict(HEALTH, rooms=[dict(HEALTH['rooms'][0], status='ok')])).status_code == 422
+    assert post(client, health=dict(HEALTH, rooms=[dict(HEALTH['rooms'][0], fault='Secret text')])).status_code == 422
     assert post(client, health=dict(HEALTH, bound_rooms=['missing'])).status_code == 422
     assert post(client, health=dict(HEALTH, rooms=HEALTH['rooms'] * 2)).status_code == 422
     assert post(client, account='other').status_code == 409
