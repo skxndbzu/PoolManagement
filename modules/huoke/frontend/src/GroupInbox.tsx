@@ -26,12 +26,13 @@ type Lead = {
   evidence: string;
   published: string;
   state: string;
+  sender_verified?: boolean;
   notification?: Notice | null;
 };
 type Dashboard = {
   sources: Record<string, Source>;
   counts: Record<string, number>;
-  leads: Lead[]; page:number; total:number; customers:number;
+  leads: Lead[]; page:number; total:number; customers:number; unverified_leads?: number;
   notifications?: Record<string, number>;
   switches?: {ai: boolean; notify: boolean};
 };
@@ -191,18 +192,18 @@ export function GroupInbox({api, openLead, configure}: {
           {stat?.oldest && " · 最久等待 "+Math.max(0,Math.floor((Date.now()-Date.parse(stat.oldest))/1000))+" 秒"}</p>;
       }))}
     </details>
-    <p className="muted">QQ 和微信支持人工确认的绑定窗口读取；未绑定时仍只读当前前台单群。绑定窗口必须可见且不被遮挡，最小化、布局变化或身份不一致会等待/报错；采集器不会自动激活、置顶、切换、点击或写入窗口。微信文字和发言人需人工核对。群消息可交给模型分析，高置信线索会即时提醒，30 分钟摘要只在有活动时发送。请在官方客户端手动跟进。</p>
+    <p className="muted">QQ 和微信支持人工确认的绑定窗口读取；未绑定时仍只读当前前台单群。绑定窗口必须可见且不被遮挡，最小化、布局变化或身份不一致会等待/报错；采集器不会自动激活、置顶、切换、点击或写入窗口。微信文字和发言人需人工核对。群消息可交给模型分析，高置信线索会即时提醒，30 分钟摘要只在有活动时发送。QQ/微信的昵称和 OCR 文本仅用于显示，不作为唯一客户身份，也不能保证同一人跨消息合并。请在官方客户端手动跟进。</p>
     {counts.review > 0 && <p className="error">{counts.review} 条消息的模型调用或证据校验异常，请核对模型设置和调用记录。</p>}
     <section className="panel">
-      <h2>全部候选客户 · {data.customers} 人</h2>
-      <p>共 {data.total} 条需求线索，按最新识别时间排列。</p>
+      <h2>全部候选发言 · {data.total} 条</h2>
+      <p>共 {data.total} 条需求线索；稳定身份 {data.customers} 人，昵称/OCR 身份未核实 {data.unverified_leads || 0} 条。QQ 昵称和微信 OCR 文本不作为唯一客户身份。</p>
       {data.total > 100 && <div className="actions">
         <button disabled={page <= 1} onClick={() => setPage(page-1)}>上一页</button>
         <span>第 {data.page} / {Math.ceil(data.total/100)} 页</span>
         <button disabled={page*100 >= data.total} onClick={() => setPage(page+1)}>下一页</button></div>}
       {!leads.length && <p className="muted">还没有匹配的需求。在本机接入采集器、选群并配置模型后，识别结果会显示在这里。</p>}
       {leads.map(l => <article className="group-lead" key={l.lead_id}>
-        <div><strong>{l.label}</strong> · {l.sender}<small>{titles[l.platform]} / {l.room} · {when(l.published)}</small></div>
+        <div><strong>{l.label}</strong>{l.sender_verified ? " · " + l.sender : " · 身份未核实"}<small>{titles[l.platform]} / {l.room} · {when(l.published)}</small></div>
         <div><strong>{l.reason}</strong><p>“{l.evidence}”</p></div>
         <div>{l.notification ? <>
           <span>{noticeStatus[l.notification.status] || l.notification.status}</span>

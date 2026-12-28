@@ -108,6 +108,7 @@ def switch_enabled(s, name):
 
 ReaderPlatform = Literal['qq', 'wechat', 'telegram_reader']
 READER_PLATFORMS = get_args(ReaderPlatform)
+STABLE_SENDER_PLATFORMS = frozenset({'telegram_reader'})
 HEARTBEAT_TTL = timedelta(seconds=120)
 
 
@@ -260,7 +261,10 @@ def register_groups(app, reviewer):
                 sources[name]['gaps'] = {room: dict(count=n, last=last) for room, n, last in gaps}
             matched = select(Inbox).where(Inbox.lead_id.is_not(None))
             customers = s.scalar(select(func.count()).select_from(
-                matched.with_only_columns(Inbox.platform, Inbox.sender).distinct().subquery()))
+                matched.where(Inbox.platform.in_(STABLE_SENDER_PLATFORMS))
+                .with_only_columns(Inbox.platform, Inbox.sender).distinct().subquery()))
+            unverified_leads = s.scalar(select(func.count()).select_from(
+                matched.where(Inbox.platform.notin_(STABLE_SENDER_PLATFORMS)).subquery()))
             total = s.scalar(select(func.count(Inbox.lead_id)))
             lead_rows = list(s.scalars(matched.order_by(Inbox.lead_id.desc()).offset((page-1)*100).limit(100)))
             notices = {}
@@ -272,6 +276,7 @@ def register_groups(app, reviewer):
             leads = []
             for m in lead_rows:
                 item = dict(platform=m.platform, room=m.name, sender=m.sender, label=m.label,
+                            sender_verified=m.platform in STABLE_SENDER_PLATFORMS,
                             published=m.published, state=m.state, reason=m.reason,
                             evidence=m.evidence, lead_id=m.lead_id)
                 notice = notices.get(m.lead_id)
@@ -286,7 +291,8 @@ def register_groups(app, reviewer):
                              for status in ('blocked', 'pending', 'sending', 'sent', 'unknown', 'rejected')}
             switches = {name: switch_enabled(s, name) for name in SWITCHES}
             return dict(sources=sources, counts=counts, leads=leads, page=page, total=total,
-                        customers=customers, notifications=notifications, switches=switches)
+                        customers=customers, unverified_leads=unverified_leads,
+                        notifications=notifications, switches=switches)
 
     @app.post('/api/groups')
     def choose(data: Selection, actor=Depends(reviewer)):

@@ -16,8 +16,8 @@ from typing import Literal
 from .analysis import configured, record_usage
 from .db import (AnalysisCall, CaptureEvidence, ChannelRun, Lead, Session, engine, event, init_db,
                  locked_control, now)
-from .group_inbox import (READER_PLATFORMS, Bridge, GroupNotification, Inbox, ReplyLink,
-                          bridge, notification_key, switch_enabled)
+from .group_inbox import (READER_PLATFORMS, STABLE_SENDER_PLATFORMS, Bridge, GroupNotification,
+                          Inbox, ReplyLink, bridge, notification_key, switch_enabled)
 from .market import refresh_market
 from .providers import model_settings, validate_endpoint
 from .schemas import Strict
@@ -178,7 +178,10 @@ def pack_messages(rows, prompt='', budget=INPUT_TARGET, quotes=None):
     used = estimated_tokens(prompt) + 16
     for row in rows:
         room = (row.platform, row.account, row.room)
-        author = (room, row.sender)
+        # Nickname/OCR labels are not stable identities; never merge such
+        # messages under one speaker. Only platforms with real account IDs may.
+        speaker = row.sender if row.platform in STABLE_SENDER_PLATFORMS else row.key
+        author = (room, speaker)
         record = dict(index=len(entries), group=rooms.setdefault(room, len(rooms)),
                       speaker=authors.setdefault(author, len(authors)), text=row.body)
         if quotes and quotes.get(row.key):

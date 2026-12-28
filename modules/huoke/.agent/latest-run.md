@@ -134,3 +134,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - `GroupInbox.tsx` 增加 AI/通知开关、通知队列计数、平台接受/本人确认状态、“确认本人已收到”按钮，并更新绑定窗口/前台限制和 Telegram 汇总说明。
 - 验证：`test_groups.py` **27 项通过**；后端定向 **70 项通过**；后端全套 **231 项通过、1 项跳过**；`HUOKE_UI_BASE=/huoke/ npm run build` 通过。证据 `modules/huoke/.agent/evidence/2026-12-29-switches-notification-ui.md`。
 - 未做真实 Telegram/provider 投递、浏览器级 1440/390 验收、真实双窗口/生产发布。按群绑定、心跳、上次成功读屏、最近新消息等更细健康 UI 仍未实现。
+
+## 2026-12-29 未核实发言者与客户统计纠正
+
+- `/api/groups` 只把具有稳定账号 ID 的 `telegram_reader` 计入稳定客户数；QQ/WeChat 的昵称和 OCR 文本改用 `unverified_leads` 计数，每条线索增加 `sender_verified`。
+- AI 打包不再按未核实昵称合并 speaker：QQ/WeChat 消息按消息 key 隔离，Telegram 群读仍按真实 sender ID 分组，避免把同名昵称或统一未知标签当成同一客户。
+- 工作台标题改为“全部候选发言”，显示稳定身份人数、身份未核实条数和“身份未核实”标记，并在页脚说明昵称/OCR 文本不作为唯一客户身份。
+- 验证：`test_groups.py` **29 项通过**；后端定向 **72 项通过**；全套 **233 项通过、1 项跳过**；前端生产构建通过。证据 `modules/huoke/.agent/evidence/2026-12-29-identity-counting.md`。
+- 仍未实现 WeChat 气泡/昵称解析和真实 QQ/微信身份识别；QQ/WeChat 的稳定客户数为 0 是当前预期。未做真实账号、浏览器或生产验收。

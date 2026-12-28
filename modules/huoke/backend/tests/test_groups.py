@@ -78,6 +78,39 @@ def all_hits(entries):
     return [hit(entry) for entry in entries]
 
 
+def test_pack_messages_keeps_unverified_speakers_separate():
+    rows = [
+        SimpleNamespace(key='a', platform='qq', account='a', room='r', sender='same nickname', body='求 API'),
+        SimpleNamespace(key='b', platform='qq', account='a', room='r', sender='same nickname', body='再求 API'),
+        SimpleNamespace(key='c', platform='telegram_reader', account='a', room='r', sender='42', body='求 API'),
+        SimpleNamespace(key='d', platform='telegram_reader', account='a', room='r', sender='42', body='再求 API'),
+    ]
+    raw, _originals, _assignments = worker.pack_messages(rows)
+    entries = json.loads(raw)
+    assert entries[0]['speaker'] != entries[1]['speaker']
+    assert entries[2]['speaker'] == entries[3]['speaker']
+
+
+def test_customer_count_excludes_unverified_names(client):
+    rows = [
+        ('qq', 'nick', 100), ('qq', 'nick', 101), ('wechat', '微信 OCR（发言人未知）', 102),
+        ('telegram_reader', '777', 103), ('telegram_reader', '777', 104),
+        ('telegram_reader', '888', 105),
+    ]
+    with Session.begin() as s:
+        for i, (platform, sender, lead_id) in enumerate(rows):
+            s.add(Inbox(key=f'id{i}', platform=platform, account='acct', room='room', name='group',
+                        sender=sender, label='label', body='need',
+                        published='2026-01-01T00:00:00+00:00', lead_id=lead_id, state='ready'))
+    data = client.get('/api/groups').json()
+    assert data['total'] == 6
+    assert data['unverified_leads'] == 3
+    assert data['customers'] == 2
+    by_lead = {row['lead_id']: row for row in data['leads']}
+    assert by_lead[100]['sender_verified'] is False
+    assert by_lead[103]['sender_verified'] is True
+
+
 def test_gateway_surfaces_removed_and_legacy_selection_inactive(client):
     for path in ('/onebot', '/api/groups/qq-login', '/api/groups/wechat-login'):
         assert client.post(path, json={}).status_code == 404
