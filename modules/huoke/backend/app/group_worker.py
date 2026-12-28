@@ -79,6 +79,12 @@ TRIAGE_SUFFIX = '''
 '''
 
 
+def compose_prompt(base):
+    """Append the worker's fixed triage instruction and output schema."""
+    return (base + '\n只以 text 判定该条发言者的需求和引用证据。quoted_context 是被回复的原话，仅供理解上下文。'
+            + '\n' + TRIAGE_SUFFIX)
+
+
 def digest(parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 
@@ -217,8 +223,7 @@ def analyze_batch(cutoff=None):
         prompt, revision = current_prompt(s, 'groups')
         quotes = dict(s.execute(select(ReplyLink.key, Inbox.body).join(Inbox, Inbox.key == ReplyLink.parent)
                                 .where(ReplyLink.key.in_([m.key for m in batch]))).all())
-        prompt += '\n只以 text 判定该条发言者的需求和引用证据。quoted_context 是被回复的原话，仅供理解上下文。'
-        prompt += '\n' + TRIAGE_SUFFIX
+        prompt = compose_prompt(prompt)
         payload, originals, assignments = pack_messages(batch, prompt, quotes=quotes)
         keys = list(assignments)
         call = AnalysisCall(cache_key=secrets.token_hex(32), lead_id=0, model=cfg.llm_model,

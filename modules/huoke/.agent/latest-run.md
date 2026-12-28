@@ -229,3 +229,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
   - `test_safety.py::test_concurrent_dispatch_claims_only_once`（SQLite 下跳过的行锁测试）通过（79.60s）。
 - 尝试更大范围 PostgreSQL 套件时，每测 `drop_all`/`create_all` 在远程库上极慢；运行超过 20 分钟仍无结果，已停止并记录。SQLite 全量仍为 240 passed/1 skipped；未声称完整 PostgreSQL 套件通过。
 - 未做 pg_dump/restore、生产迁移/发布、真实账号/群、真实 SSO 或 24 小时观察。测试容器已销毁，生产数据库未变更。
+
+## 2026-12-29 群聊 AI 冻结评估集与评估器
+
+- 新增 100 条脱敏合成评估集 `backend/evaluation/groups-v1.jsonl`：hit 29、review 31、exclude 40；覆盖明确个人正例、个人属性不明、卖家/机构、技术闲聊、ChatGPT 会员、OCR 错字、提示注入和引用上下文。6 条引用上下文的证据不能从 `quoted_context` 取值。
+- 新增默认无网络评估器 `evaluation.evaluate_groups`：复用 worker 的 `compose_prompt`/`Result`，校验索引覆盖、严格 schema、hit 三类证据和原文连续子串；默认 validate-only，`--run` 才调用 provider；记录混淆矩阵、准确率、hit 精确率/召回率、失败 ID、用量、耗时和费用未知标记。报告不保存消息正文和 API key。
+- `group_worker.py` 抽出 `compose_prompt`，worker 与评估器使用同一提示词后缀，行为回归通过。
+- 验证：`python -m evaluation.evaluate_groups` dry-run（100 条；数据集 SHA-256 `7f8f0591…`，prompt SHA-256 `0d9e72b5…`）；`pytest tests/test_group_eval.py tests/test_groups.py -q` 36 passed；全量后端 246 passed、1 skipped。
+- 未运行实际 provider、未产生模型费用，也没有真实混淆矩阵/精确率/召回率/预算记录；标签为本任务编写者的合成标注，不能当作线上质量证据。无生产变更。
