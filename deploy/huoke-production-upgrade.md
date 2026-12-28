@@ -17,6 +17,8 @@
   - `telegram` 行已绑定 Bot 私聊；`wechat` 没有有效 selection。
 - `group_inbox` 共 5370 行，状态分布：`ignored` 5022、`review` 296、`sent` 51、`unknown` 1。没有 `pending`/`analyzing` 行；不应重扫这些历史行，也不应修改其状态。
 - `group_notifications`、`group_switches`、`group_gaps`、`prompt_revisions`、`group_collector_checkpoints` 均不存在。
+- `source_policies.prompt:groups` 为 **版本 6、enabled=true、333 字符、MD5 `33ba3de1cc403b5cc223212ab8a92500`**；它仍是旧的 GPT+Claude、面向用户和团队、只输出 `matches` 的宽口径提示词。当前分支的新默认是 539 字符的个人自用 GPT API 窄口径（MD5 `9b4f4f904ec80373f13facc163e49893`），`current_prompt` 会优先使用数据库中的 v6。**仅部署新代码不会切换到新窄口径。**
+- 活跃模型 provider 为现有 New API 通道、模型 `deepseek-v4.1-flash`（`analysis_verified=false`，价格字段为 0 且 `price_source` 为空）；2026-12-29 已用它对新默认 prompt 做 100 条合成评估，100/100 有效、hit 精确率/召回率 100%、伪造引文 0、准确率 99%，详见 `modules/huoke/.agent/evidence/2026-12-29-group-eval-real.md`。该结果不适用于仍生效的旧 v6 prompt，费用/余额未确认。
 - 以上只读检查没有改变生产数据、镜像、路由、环境变量或容器。
 
 ## 迁移脚本
@@ -60,6 +62,7 @@
    - 核验：`GET /huoke/api/auth/mode` 返回 `{"tower":true}`；匿名/伪造身份被拒；已有 Java 工作台和既有 huoke 页面可用；`POST /huoke/api/groups/ingest` 仅作为精确设备入口并拒绝人用令牌；`group_ingest` 可从容器导入。
    - 核验工作台显示旧 `group_inbox` 历史行不变，`group_notifications` 初始为空，AI/通知开关默认关闭，worker 未启动。
 6. **受控开流（后续独立授权）**
+   - 开启 AI 前先处理 group prompt：打开提示词历史确认当前 v6 已保存快照（保存时也会先快照），用工作台“载入默认提示词”并保存生成新版本；核对提示词版本、文本哈希为新的 539 字符窄口径后才能打开 AI。禁止在旧 v6 宽口径下启用群分析。
    - 先只配置设备凭据/采集器心跳，不接群；确认无目录误识别、无旧 qq selection 被复用、无历史重扫。
    - 每平台只开一个测试群，确认新收消息入库/缺口/健康；AI 只记录判断并核对原文证据；最后由所有者逐项开启通知和灰度。
    - 任何账号告警、SSO 异常、越权、重复通知、错群或旧网关活跃时立即停止受影响能力并保留新数据。
@@ -74,5 +77,5 @@
 ## 仍需完成
 
 - 尚未在隔离 PostgreSQL 17 上执行**完整的**测试套件；生产库的真实备份、离线保护和还原演练也未执行。已完成的隔离验证包括两次新增表迁移、空库/非空 guard down、两个并发测试、合成库 `pg_dump`/`pg_restore` 一致性和 SQLite 全量回归。
-- 生产发布授权、真实 SSO/匿名拒绝验证、真实设备心跳、AI provider 实际评估、真实 Telegram 私聊投递、真实 QQ/微信双群 60 分钟、24 小时观察与最终灰度放量均未完成。
+- 生产发布授权、真实 SSO/匿名拒绝验证、真实设备心跳、AI 生产启用、真实 Telegram 私聊投递、真实 QQ/微信双群 60 分钟、24 小时观察与最终灰度放量均未完成。AI 已做合成 100 条 provider 受控评估，但使用的是新默认 prompt；生产旧 v6 prompt 仍待备份迁移，实际美元费用/预算未确认。
 - 当前部署配置/nginx 模板仍需在获得授权后渲染真实网关 secret；本文件不包含 secret。

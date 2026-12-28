@@ -62,4 +62,4 @@ python -m evaluation.evaluate_groups --run --batch-size 1 --output <受保护路
 - 实际调用前确认 provider、模型、数据出境和费用授权。`--limit` 可用于少量调试，但报告会标明 `complete: false`，不能当作 100 条验收结果。
 - 目标门槛：明确命中精确率 ≥95%、召回率 ≥85%、伪造引用 0，且 100 条全部有效。未达到时不得改标签或阈值来通过，需定位样本并修复后重新评估。
 
-当前状态：**冻结集和评估器已实现、测试通过；尚未用实际 provider 运行，E 项未验收。**
+当前状态：**冻结集、评估器、模拟响应测试和实际 provider 100 条受控评估均已完成**。评估结果见仓库证据 `modules/huoke/.agent/evidence/2026-12-29-group-eval-real.json` 与说明 `2026-12-29-group-eval-real.md`：100/100 有效，hit 精确率/召回率 100%、伪造引文 0、准确率 99%，唯一失败样本为 `g076`（review → exclude）。结果使用当前分支的新默认 prompt，而生产仍存在旧的自定义 v6 prompt；`cost_usd` 为 null，不能视为零费用；标签为编写者合成标注，不是第三方标注，也不是真实业务群质量结论。生产发布前必须先处理 prompt v6 快照/替换与费用预算确认。

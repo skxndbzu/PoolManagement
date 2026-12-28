@@ -1,0 +1,569 @@
+{
+  "mode": "run",
+  "dataset": {
+    "path": "groups-v1.jsonl",
+    "samples": 100,
+    "selected": 100,
+    "sha256": "7f8f0591667d164febb13a2ec48ddfc2154952df2988c1def0f4d8fdf5bb88ee",
+    "complete": true
+  },
+  "prompt": {
+    "source": "default",
+    "sha256": "0d9e72b5e35b938bb59a32022652af8aca5afae861b5cec7c0c42d62c3c882d0",
+    "schema": "group-decisions-v1"
+  },
+  "expected_counts": {
+    "hit": 29,
+    "review": 31,
+    "exclude": 40
+  },
+  "schema": "huoke-group-eval-v1",
+  "generated_at": "2026-12-28T23:38:14.627394+00:00",
+  "dataset_samples": 100,
+  "batch_size": 1,
+  "api_calls": 100,
+  "elapsed_ms": 184825,
+  "usage": {
+    "prompt_tokens": 65262,
+    "completion_tokens": 17023,
+    "known": true
+  },
+  "cost_usd": null,
+  "cost_note": "null means usage or prices are unknown; it does not mean zero",
+  "fabricated_evidence": 0,
+  "confusion": {
+    "hit": {
+      "hit": 29,
+      "review": 0,
+      "exclude": 0
+    },
+    "review": {
+      "hit": 0,
+      "review": 30,
+      "exclude": 1
+    },
+    "exclude": {
+      "hit": 0,
+      "review": 0,
+      "exclude": 40
+    }
+  },
+  "accuracy": 0.99,
+  "hit_precision": 1.0,
+  "hit_recall": 1.0,
+  "errors": 0,
+  "error_codes": {},
+  "failures": [
+    {
+      "id": "g076",
+      "expected": "review",
+      "predicted": "exclude",
+      "error": ""
+    }
+  ],
+  "model": "deepseek-v4.1-flash",
+  "provider_host": "bluebirdapi.com",
+  "complete_dataset": true,
+  "selected_samples": [
+    {
+      "id": "g001",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g002",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g003",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g004",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g005",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g006",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g007",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g008",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g009",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g010",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g011",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g012",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g013",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g014",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g015",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g016",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g017",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g018",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g019",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g020",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g021",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g022",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g023",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g024",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g025",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g026",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g027",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g028",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g029",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g030",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g031",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g032",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g033",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g034",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g035",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g036",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g037",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g038",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g039",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g040",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g041",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g042",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g043",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g044",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g045",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g046",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g047",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g048",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g049",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g050",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g051",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g052",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g053",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g054",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g055",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g056",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g057",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g058",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g059",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g060",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g061",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g062",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g063",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g064",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g065",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g066",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g067",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g068",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g069",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g070",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g071",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g072",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g073",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g074",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g075",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g076",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g077",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g078",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g079",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g080",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g081",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g082",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g083",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g084",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g085",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g086",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g087",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g088",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g089",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g090",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g091",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g092",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g093",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g094",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g095",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g096",
+      "predicted": "hit",
+      "error": ""
+    },
+    {
+      "id": "g097",
+      "predicted": "review",
+      "error": ""
+    },
+    {
+      "id": "g098",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g099",
+      "predicted": "exclude",
+      "error": ""
+    },
+    {
+      "id": "g100",
+      "predicted": "hit",
+      "error": ""
+    }
+  ]
+}

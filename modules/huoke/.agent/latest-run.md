@@ -279,3 +279,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 工作台加“采集读取”按钮和说明；无新表/迁移。
 - 验证：`test_group_ingest.py` 18 passed、`test_groups.py` 30 passed、后端全量 249 passed/1 skipped、采集器 71 passed（未改）、前端 build 和 Chromium fixture 1440/390 通过。
 - 暂停不是撤销；恢复后已暂存且 epoch 有效的旧批次可入库。无真实停采时延/离线/生产验证，无生产变更。
+
+## 2026-12-29 真实 provider 100 条评估与生产 prompt 差异
+
+- 用临时容器（只读挂载当前分支代码、输出目录和生产 provider secret volume，不连接生产业务库/不改生产配置）调用现有 active provider `deepseek-v4.1-flash`，对新默认窄口径 prompt 做 3 条 pilot + 完整 100 条单条评估。
+- 完整结果：100/100 有效、hit 精确率/召回率 100%、伪造引文 0、准确率 99%；唯一失败 `g076`（期望 review，预测 exclude）。用量 65,262 输入 + 17,023 输出 token，100 次调用，184.8 秒；pilot 另 1,980/765 tokens。`cost_usd=null`，美元费用/剩余预算未知；标签是编写者自标合成集。
+- 生产只读发现 `source_policies.prompt:groups` 仍为 v6（enabled、333 字符、MD5 `33ba3de1…`），是旧的 GPT+Claude/团队宽口径、只输出 matches 的提示词；新默认为 539 字符、MD5 `9b4f4f90…`。当前代码会优先用 DB 的 v6，仅部署新代码不会切换；发布时必须先保存 v6 历史快照，再用工作台载入/保存新默认并核对版本/哈希，之后才能开启 AI。此次评估结果对应新默认 prompt，不对应生产当前 v6。
+- 临时容器和临时目录已清理；没有修改生产 DB、配置、镜像或 secret volume。真实 Telegram 投递、真实账号/群读取、生产发布和 24 小时观察仍未完成。

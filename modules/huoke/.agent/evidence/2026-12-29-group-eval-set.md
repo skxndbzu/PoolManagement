@@ -34,3 +34,4 @@
 - 尚无真实 provider 的混淆矩阵、真实 token 用量/费用和精确率/召回率；E 项未验收。
 - 评估集当前针对默认可编辑 base prompt；运行生产时若使用已保存的自定义提示词，须用 `--prompt-file` 导出同一版 base prompt 并记录哈希，或后续增加从数据库按版本读取的评估入口。
 - 没有 Qt/UI、真实账号/群、生产 SSO、Telegram 或 24 小时观察证据。
+- 后续已于 2026-12-29 用临时容器和现有 active provider 运行 100 条（另 3 条 pilot）；完整结果、失败样本和费用限制见 `2026-12-29-group-eval-real.md` 与 `2026-12-29-group-eval-real.json`。该实际运行使用新默认 prompt，而生产仍有旧 v6 prompt，需要发布前迁移。
