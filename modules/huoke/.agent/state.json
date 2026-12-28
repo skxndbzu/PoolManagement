@@ -10,6 +10,8 @@
   "windows_display": "Windows 11 10.0.26300, 1920x1080, DPI 120",
   "multiwindow_validation": "blocked: no authorized non-warning test accounts/groups; warned main accounts excluded",
   "window_target_discovery": "read-only metadata component implemented and offline-tested; current clients expose one visible window each; no titles/content read",
+  "delta_gap": "local alignment and gap storage implemented and offline-tested; gaps not yet in device protocol/server/UI; normalized last view stored locally, DPAPI/ACL pending",
+  "collector_tests": "31 passed",
   "release": "retired-gateways",
   "web_release": "retired-gateways",
   "deployment": "live gateway retirement only; new device ingest on Windows loopback preview",

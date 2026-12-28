@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from collector import Ingest, Spool, cycle, demo_reader, validate
+from collector import Ingest, Spool, cycle, demo_reader, digest, validate
 from readers import desktop_delta, qq_rows, wechat_name
 
 SOURCE = dict(enabled=True, platform="qq", account="tester", groups=[dict(id="r", name="群")])
@@ -145,6 +145,77 @@ class CollectorTests(unittest.TestCase):
         _, rows = self.db.batch({"r"})
         self.assertEqual([r["body"] for r in rows], ["c", "c"])
         self.assertNotEqual(rows[0]["id"], rows[1]["id"])
+
+    def test_first_snapshot_only_establishes_baseline(self):
+        self.db.set("last_at:r", None)
+        desktop_delta(self.db, "r", [("张", "甲乙丙"), ("张", "丁戊己")])
+        self.assertEqual(self.db.batch({"r"}), ([], []))
+        self.assertEqual(self.db.gaps("r"), [])
+        self.assertIsNotNone(self.db.get("last_at:r"))
+        self.assertEqual(len(self.db.get("last:r")), 2)
+
+    def test_equal_bodies_remain_separate_utterances(self):
+        desktop_delta(self.db, "r", [("张", "重复")])
+        desktop_delta(self.db, "r", [("张", "重复"), ("张", "重复"), ("张", "重复")])
+        _, events = self.db.batch({"r"})
+        self.assertEqual([event["body"] for event in events], ["重复", "重复"])
+        self.assertEqual(len({event["id"] for event in events}), 2)
+        self.assertEqual(self.db.gaps("r"), [])
+
+    def test_ocr_noise_can_anchor_without_losing_new_suffix(self):
+        old = [("Alice", "这是一条很长的测试消息"), ("Alice", "第二条消息同样很长需要比对")]
+        new = [("alice", "这是一条很长的测试消息"), ("ALICE", "第二条消息同样很长需要比对！"),
+               ("Alice", "新增消息")]
+        desktop_delta(self.db, "r", old)
+        desktop_delta(self.db, "r", new)
+        _, events = self.db.batch({"r"})
+        self.assertEqual([event["body"] for event in events], ["新增消息"])
+        self.assertEqual(self.db.gaps("r"), [])
+
+    def test_no_overlap_records_gap_and_resets_baseline(self):
+        desktop_delta(self.db, "r", [("张", "旧一"), ("张", "旧二")])
+        first_seen = self.db.get("last_at:r")
+        desktop_delta(self.db, "r", [("张", "全新一"), ("张", "全新二")])
+        self.assertEqual(self.db.batch({"r"}), ([], []))
+        gaps = self.db.gaps("r")
+        self.assertEqual(len(gaps), 1)
+        gap = gaps[0]
+        self.assertEqual(gap["reason"], "no_reliable_overlap")
+        self.assertEqual(gap["previous_observed"], first_seen)
+        self.assertEqual(gap["detail"], {"previous_rows": 2, "current_rows": 2,
+                                         "legacy_baseline": False})
+        self.assertNotIn("旧一", repr(gap))
+        desktop_delta(self.db, "r", [("张", "全新一"), ("张", "全新二"), ("张", "新消息")])
+        _, events = self.db.batch({"r"})
+        self.assertEqual([event["body"] for event in events], ["新消息"])
+        self.assertEqual(len(self.db.gaps("r")), 1)
+
+    def test_retraction_or_rollback_is_a_gap_not_a_new_message(self):
+        desktop_delta(self.db, "r", [("张", "甲"), ("张", "乙"), ("张", "丙")])
+        desktop_delta(self.db, "r", [("张", "甲"), ("张", "丙")])
+        desktop_delta(self.db, "r", [("张", "甲")])
+        self.assertEqual(self.db.batch({"r"}), ([], []))
+        self.assertEqual(len(self.db.gaps("r")), 2)
+
+    def test_local_crop_with_overlap_emits_only_the_suffix(self):
+        desktop_delta(self.db, "r", [("张", "甲"), ("张", "乙"), ("张", "丙"), ("张", "丁")])
+        desktop_delta(self.db, "r", [("张", "丙"), ("张", "丁"), ("张", "戊")])
+        _, events = self.db.batch({"r"})
+        self.assertEqual([event["body"] for event in events], ["戊"])
+        self.assertEqual(self.db.gaps("r"), [])
+
+    def test_legacy_hash_baseline_still_aligns_once(self):
+        self.db.set("last:r", [digest(("张", "甲乙丙")), digest(("张", "丁戊己"))])
+        desktop_delta(self.db, "r", [("张", "甲乙丙"), ("张", "丁戊己"), ("张", "庚辛")])
+        _, events = self.db.batch({"r"})
+        self.assertEqual([event["body"] for event in events], ["庚辛"])
+        self.assertEqual(self.db.gaps("r"), [])
+
+    def test_single_short_fuzzy_row_is_not_a_reliable_anchor(self):
+        desktop_delta(self.db, "r", [("张", "今天天气真不错啊")])
+        desktop_delta(self.db, "r", [("张", "今天天气真不错啊！"), ("张", "新消息")])
+        self.assertEqual(self.db.batch({"r"}), ([], []))
+        self.assertEqual(len(self.db.gaps("r")), 1)
 
     def test_qq_skips_self_and_messages_without_sender(self):
         def node(cls, name="", children=(), kind="GroupControl"):

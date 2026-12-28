@@ -25,25 +25,29 @@ ROOM = "selected"
 
 class CountOnly:
     """Minimal desktop_delta sink. Never retain event bodies or sender labels."""
+    store_checkpoint_rows = False
+
     def __init__(self):
         self.previous = []
         self.added = 0
         self.overlap = False
+        self.observed = None
 
     def get(self, key, default):
-        if key != "last:" + ROOM:
-            raise ValueError("unexpected room")
-        return self.previous or default
+        if key == "last:" + ROOM:
+            return self.previous or default
+        if key == "last_at:" + ROOM:
+            return self.observed or default
+        raise ValueError("unexpected room")
 
-    def append(self, room, events, signatures):
+    def append(self, room, events, checkpoint, *, observed=None, gap=None):
         if room != ROOM:
             raise ValueError("unexpected room")
-        self.overlap = bool(self.previous) and len(events) < len(signatures) and any(
-            self.previous[-n:] == signatures[:n]
-            for n in range(1, min(len(self.previous), len(signatures)) + 1)
-        )
+        had_previous = bool(self.previous)
+        self.overlap = had_previous and gap is None
         self.added = len(events)
-        self.previous = signatures
+        self.previous = checkpoint
+        self.observed = observed
 
 
 def calibration(rect, points):

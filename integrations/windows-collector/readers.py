@@ -1,15 +1,20 @@
 """Read-only readers. No simulated interaction, incoming server or command dispatcher."""
 import ctypes
 from ctypes import wintypes
+from difflib import SequenceMatcher
 import os
 from pathlib import Path
 import re
 import sys
+import unicodedata
 from uuid import uuid4
 
 from collector import digest, now
 
 ROOM = "selected"
+_FUZZY_MIN_CHARS = 6
+_FUZZY_MIN_RATIO = 0.92
+_GAP_REASON = "no_reliable_overlap"
 
 
 def use_dpi_awareness():
@@ -50,29 +55,106 @@ def foreground(executable):
     return None
 
 
-def desktop_delta(spool, room, rows):
-    """Only the suffix after an overlap with the preceding view is new.
+def _normalize(value):
+    """Canonical text used only to align successive views, never to drop rows."""
+    if not isinstance(value, str):
+        raise ValueError("row text must be strings")
+    cleaned = unicodedata.normalize("NFKC", value.replace("\x00", "")).strip()
+    return "".join(cleaned.split()).translate({ord("×"): "x"}).casefold()
 
-    Do not import an arbitrary transcript on first observation, scroll or loss
-    of alignment. Stable per-event IDs survive retransmission from the spool.
+
+def _baseline_old(old):
+    """Return (kind, rows_or_markers) for the previous local observation."""
+    if not isinstance(old, list):
+        raise ValueError("unsupported delta baseline")
+    if all(isinstance(item, str) for item in old):
+        return "legacy", old
+    if all(isinstance(item, (list, tuple)) and len(item) == 2
+           and all(isinstance(value, str) for value in item) for item in old):
+        return "rows", [(item[0], item[1]) for item in old]
+    raise ValueError("unsupported delta baseline")
+
+
+def _row_match(old_row, new_row):
+    if old_row[0] != new_row[0]:
+        return False
+    old_body, new_body = old_row[1], new_row[1]
+    if old_body == new_body:
+        return True
+    if min(len(old_body), len(new_body)) < _FUZZY_MIN_CHARS:
+        return False
+    return SequenceMatcher(None, old_body, new_body, autojunk=False).ratio() >= _FUZZY_MIN_RATIO
+
+
+def _overlap(old_rows, new_rows, *, legacy=False):
+    """Longest reliable old-suffix/new-prefix anchor, preserving duplicate positions."""
+    floor = min(len(old_rows), len(new_rows))
+    for n in range(floor, 0, -1):
+        if legacy:
+            if old_rows[-n:] == new_rows[:n]:
+                return n
+            continue
+        if not all(_row_match(old_rows[-n + i], new_rows[i]) for i in range(n)):
+            continue
+        exact = all(old_rows[-n + i][0] == new_rows[i][0]
+                    and old_rows[-n + i][1] == new_rows[i][1] for i in range(n))
+        if exact:
+            return n
+        # A multi-row sequence is a stable anchor; a lone fuzzy row needs
+        # a long body so that generic short chat lines cannot align by chance.
+        if n >= 2 or min(len(old_rows[-1][1]), len(new_rows[0][1])) >= 12:
+            return n
+    return 0
+
+
+def desktop_delta(spool, room, rows):
+    """Extract new text after a stable anchor, never an arbitrary transcript.
+
+    First observation only establishes the baseline. A later view must overlap
+    the old suffix at its prefix; otherwise a persisted gap is recorded and no
+    row from the unknown view is emitted. Rows are aligned by position, so equal
+    bodies remain distinct utterances. OCR whitespace/width/case noise is
+    normalized for alignment; sufficiently long near-identical bodies may form
+    an anchor. IDs are persisted atomically with the checkpoint by the spool.
     """
     if not rows:
         return
-    signatures = [digest(pair) for pair in rows]
+    observed = now()
+    previous_observed = spool.get("last_at:" + room, None)
     old = spool.get("last:" + room, [])
-    start = len(rows)
-    for n in range(min(len(old), len(rows)), 0, -1):
-        if signatures[:n] == old[-n:]:
-            start = n
-            break
+    normalized = [[_normalize(label), _normalize(text)] for label, text in rows]
+    store_rows = getattr(spool, "store_checkpoint_rows", True)
+    checkpoint = normalized if store_rows else [digest(pair) for pair in normalized]
+    if not old:
+        spool.append(room, [], checkpoint, observed=observed)
+        return
+
+    kind, baseline = _baseline_old(old)
+    if kind == "legacy":
+        current = [digest(pair) for pair in (rows if store_rows else normalized)]
+        overlap = _overlap(baseline, current, legacy=True)
+    else:
+        overlap = _overlap(baseline, normalized)
+    if not overlap:
+        gap = dict(
+            id=uuid4().hex,
+            observed=observed,
+            previous_observed=previous_observed,
+            reason=_GAP_REASON,
+            detail={"previous_rows": len(baseline), "current_rows": len(rows),
+                    "legacy_baseline": kind == "legacy"},
+        )
+        spool.append(room, [], checkpoint, observed=observed, gap=gap)
+        return
+
     events = []
-    for label, text in rows[start:]:
+    for label, text in rows[overlap:]:
         body = text.replace("\0", "").strip()[:4000]
         label = label.replace("\0", "").strip()[:256]
         if body and label:
             events.append(dict(id=uuid4().hex, room=room, sender=digest([room, label]),
                                label=label, body=body, published=now()))
-    spool.append(room, events, signatures)
+    spool.append(room, events, checkpoint, observed=observed)
 
 
 def use_control_view():

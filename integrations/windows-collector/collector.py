@@ -109,6 +109,14 @@ class Spool:
                 room TEXT NOT NULL, mid TEXT NOT NULL, payload TEXT NOT NULL,
                 UNIQUE(room, mid)
             );
+            CREATE TABLE IF NOT EXISTS gaps (
+                gid TEXT PRIMARY KEY,
+                room TEXT NOT NULL,
+                observed TEXT NOT NULL,
+                previous_observed TEXT,
+                reason TEXT NOT NULL,
+                detail TEXT NOT NULL
+            );
         """)
 
     def get(self, key, fallback=None):
@@ -118,7 +126,7 @@ class Spool:
     def set(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(value)))
 
-    def append(self, room, events, checkpoint):
+    def append(self, room, events, checkpoint, *, observed=None, gap=None):
         # A crash may lose an entire poll, but can never advance past unqueued events.
         with self.db:
             for event in events:
@@ -127,6 +135,14 @@ class Spool:
                 self.db.execute("INSERT OR IGNORE INTO queue(room,mid,payload) VALUES(?,?,?)",
                                 (room, event["id"], json.dumps(event, ensure_ascii=False)))
             self.set("last:" + room, checkpoint)
+            if observed is not None:
+                self.set("last_at:" + room, observed)
+            if gap is not None:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO gaps(gid,room,observed,previous_observed,reason,detail)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (gap["id"], room, gap["observed"], gap.get("previous_observed"),
+                     gap["reason"], json.dumps(gap.get("detail", {}), ensure_ascii=False)))
 
     def batch(self, selected):
         if not selected:
@@ -142,6 +158,17 @@ class Spool:
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
+
+    def gaps(self, room=None):
+        query = "SELECT gid,room,observed,previous_observed,reason,detail FROM gaps"
+        params = ()
+        if room is not None:
+            query += " WHERE room=?"
+            params = (room,)
+        query += " ORDER BY rowid"
+        keys = ("id", "room", "observed", "previous_observed", "reason", "detail")
+        return [dict(zip(keys, row[:5] + (json.loads(row[5]),)))
+                for row in self.db.execute(query, params).fetchall()]
 
 
 def push(api, spool, base, selected, cursor):
