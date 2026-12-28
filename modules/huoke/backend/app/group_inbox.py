@@ -51,6 +51,22 @@ class ReplyLink(Base):
     parent: Mapped[str]
 
 
+class GroupGap(Base):
+    __tablename__ = 'group_gaps'
+    key: Mapped[str] = mapped_column(primary_key=True)
+    device: Mapped[str]
+    platform: Mapped[str]
+    account: Mapped[str]
+    room: Mapped[str]
+    observed: Mapped[str]
+    previous_observed: Mapped[str | None] = mapped_column(nullable=True)
+    reason: Mapped[str]
+    previous_rows: Mapped[int]
+    current_rows: Mapped[int]
+    legacy_baseline: Mapped[bool] = mapped_column(default=False)
+    received: Mapped[str] = mapped_column(default=now, index=True)
+
+
 ReaderPlatform = Literal['qq', 'wechat', 'telegram_reader']
 READER_PLATFORMS = get_args(ReaderPlatform)
 HEARTBEAT_TTL = timedelta(seconds=120)
@@ -156,6 +172,11 @@ def register_groups(app, reviewer):
                         Inbox.room.in_(b.selected)).group_by(Inbox.room))
                 sources[name]['stats'] = {room: dict(today=n, pending=p, oldest=t, leads=l)
                                           for room, n, p, t, l in stats}
+                gaps = s.execute(select(GroupGap.room, func.count(), func.max(GroupGap.observed))
+                                 .where(GroupGap.platform == b.name, GroupGap.account == b.account,
+                                        GroupGap.room.in_(b.selected))
+                                 .group_by(GroupGap.room))
+                sources[name]['gaps'] = {room: dict(count=n, last=last) for room, n, last in gaps}
             matched = select(Inbox).where(Inbox.lead_id.is_not(None))
             customers = s.scalar(select(func.count()).select_from(
                 matched.with_only_columns(Inbox.platform, Inbox.sender).distinct().subquery()))

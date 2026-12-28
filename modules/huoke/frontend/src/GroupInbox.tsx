@@ -10,6 +10,7 @@ type Source = {
   selected: string[];
   device_id?: string; online?: boolean;
   stats?: Record<string, {today:number; pending:number; oldest:string|null; leads:number}>;
+  gaps?: Record<string, {count:number; last:string}>;
 };
 type Lead = {
   lead_id: number;
@@ -146,9 +147,10 @@ export function GroupInbox({api, openLead, configure}: {
     </section>}
     <details className="panel"><summary>各群采集与审核进度</summary>
       {readers.flatMap(key => (sources[key]?.selected || []).map(id => {
-        const source = sources[key], stat = source.stats?.[id];
+        const source = sources[key], stat = source.stats?.[id], gap = source.gaps?.[id];
         return <p key={key+id}><strong>{titles[key]} · {source.groups[id]?.name || id}</strong> · 今日采集 {stat?.today || 0}
           {" · 待审 "+(stat?.pending || 0)+" · 累计线索 "+(stat?.leads || 0)}
+          {gap?.count ? " · 读取缺口 "+gap.count+"（最近 "+when(gap.last)+"）" : ""}
           {stat?.oldest && " · 最久等待 "+Math.max(0,Math.floor((Date.now()-Date.parse(stat.oldest))/1000))+" 秒"}</p>;
       }))}
     </details>

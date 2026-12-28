@@ -10,6 +10,8 @@ Windows 单机安装、模拟联调和账号安全检查见[采集器说明](../
 
 新环境先用 `python -m app.db` 创建检查点表。生产环境须保留已有塔台 SSO，单独为 ingest 配置 HTTPS 入口，保留设备 Authorization，禁止信任客户端传入的塔台身份头。原始 Compose 仅提供本机 HTTP 隔离预览，真实采集不要发往该 HTTP 地址。不要用仓库的演示鉴权覆盖线上 SSO。未配置设备凭据时 API 拒绝上传。AI 与官方 Telegram Bot 在独立的 huoke-groups 进程中运行，未配置 TG_TOKEN 时不会发送通知。个人账号读取使用 telegram_reader，Bot 绑定使用 telegram。群聊只手动跟进。
 
+空消息心跳可附带有限的读取缺口（`gaps`）：设备、平台、账号、群和缺口 ID 构成幂等键，仅接受当前已选群，缺口元数据写入 `group_gaps`、不进入 Inbox 或模型输入；消息批次不得夹带缺口。工作台群聊响应返回每群累计缺口数与最近时间，供页面显示和后续告警阈值使用。
+
 ## 本地验收
 
 此 Compose **仅用于隔离预览**。塔台用 demo 数据，获客用独立的新 PostgreSQL 和 Redis 卷，网关只绑定 `127.0.0.1`。需要 Docker Compose v2 和 OpenSSL。在仓库根目录执行：

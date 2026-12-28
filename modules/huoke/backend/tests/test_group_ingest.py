@@ -7,8 +7,8 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.db import Event, Session
-from app.group_inbox import Bridge, Inbox, ReplyLink, bridge
-from app.group_ingest import Checkpoint, MAX_BYTES, message_key
+from app.group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge
+from app.group_ingest import Checkpoint, MAX_BYTES, gap_key, message_key
 from app.main import app
 
 
@@ -19,6 +19,9 @@ DEVICE = 'test-pc'
 GROUPS = [dict(id='g', name='模拟群'), dict(id='other', name='不采集')]
 MSG = dict(id='m1', room='g', sender='member', label='访客', body='hello',
            published='2026-12-01T18:00:00+08:00')
+GAP = dict(id='gp1', room='g', observed='2026-12-01T18:10:00+08:00',
+           previous_observed='2026-12-01T18:00:00+08:00', reason='no_reliable_overlap',
+           previous_rows=3, current_rows=3, legacy_baseline=False)
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +82,50 @@ def test_no_gateway_selection_inheritance_or_cross_account_checkpoint(client):
     assert post(client, cursor=2, messages=[MSG]).status_code == 409
     back = post(client).json()
     assert back['selected'] == [] and back['cursor'] == 1
+
+
+def test_gap_heartbeat_requires_selection_and_is_idempotent(client):
+    assert post(client, gaps=[GAP]).status_code == 409
+    post(client).raise_for_status()
+    choose(client)
+    assert post(client, gaps=[dict(GAP, id='gp-other', room='other')]).status_code == 409
+    with Session() as s:
+        assert not s.scalar(select(GroupGap))
+    body = post(client, gaps=[GAP, GAP]).json()
+    assert body['gaps_accepted'] == 1 and body['gaps_duplicates'] == 1
+    repeated = post(client, gaps=[GAP]).json()
+    assert repeated['gaps_accepted'] == 0 and repeated['gaps_duplicates'] == 1
+    with Session() as s:
+        row = s.get(GroupGap, gap_key('qq', 'me', 'g', 'gp1'))
+        assert row.device == DEVICE and row.platform == 'qq' and row.account == 'me'
+        assert row.room == 'g' and row.reason == 'no_reliable_overlap'
+        assert row.observed == '2026-12-01T10:10:00+00:00'
+        assert row.previous_observed == '2026-12-01T10:00:00+00:00'
+        assert (row.previous_rows, row.current_rows, row.legacy_baseline) == (3, 3, False)
+    assert post(client, gaps=[dict(GAP, current_rows=4)]).status_code == 409
+    assert post(client, account='other', gaps=[dict(GAP, id='gp2')]).status_code == 409
+    dashboard = client.get('/api/groups').json()['sources']['qq']
+    assert dashboard['gaps'] == {'g': {'count': 1, 'last': '2026-12-01T10:10:00+00:00'}}
+    with Session() as s:
+        events = list(s.scalars(select(Event).filter_by(kind='collector_gap')))
+        assert len(events) == 1 and 'gp1' not in str(events[0].detail)
+
+
+def test_gap_shapes_and_mixed_message_batches_are_rejected(client):
+    post(client).raise_for_status()
+    choose(client)
+    assert post(client, messages=[MSG], gaps=[GAP], cursor=1).status_code == 422
+    for fields in [
+        dict(gaps=[GAP] * 101),
+        dict(gaps=[dict(GAP, observed='2026-12-01T10:00:00')]),
+        dict(gaps=[dict(GAP, legacy_baseline='false')]),
+        dict(gaps=[dict(GAP, reason='NoReliable')]),
+        dict(gaps=[dict(GAP, previous_rows=True)]),
+        dict(gaps=[dict(GAP, extra=1)]),
+    ]:
+        response = post(client, **fields)
+        assert response.status_code == 422
+        assert 'gp1' not in response.text
 
 
 @pytest.mark.parametrize(('platform', 'source'), [('qq', 'qq'), ('wechat', 'wechat'), ('telegram', 'telegram_reader')])

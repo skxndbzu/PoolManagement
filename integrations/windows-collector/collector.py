@@ -170,6 +170,24 @@ class Spool:
         return [dict(zip(keys, row[:5] + (json.loads(row[5]),)))
                 for row in self.db.execute(query, params).fetchall()]
 
+    def batch_gaps(self, selected, limit=50):
+        if not selected or limit <= 0:
+            return [], []
+        slots = ",".join("?" for _ in selected)
+        rows = self.db.execute(
+            "SELECT gid,room,observed,previous_observed,reason,detail FROM gaps"
+            f" WHERE room IN ({slots}) ORDER BY rowid LIMIT ?",
+            (*sorted(selected), limit)).fetchall()
+        return [row[0] for row in rows], [
+            dict(id=gid, room=room, observed=observed, previous_observed=previous,
+                 reason=reason, detail=json.loads(detail))
+            for gid, room, observed, previous, reason, detail in rows
+        ]
+
+    def ack_gaps(self, ids):
+        with self.db:
+            self.db.executemany("DELETE FROM gaps WHERE gid=?", [(gid,) for gid in ids])
+
 
 def push(api, spool, base, selected, cursor):
     uploaded = 0
@@ -188,6 +206,34 @@ def push(api, spool, base, selected, cursor):
         uploaded += reply["accepted"]
         selected &= set(reply["selected"])
     return uploaded
+
+
+def _gap_payload(gap):
+    detail = gap.get("detail") or {}
+    return dict(
+        id=gap["id"], room=gap["room"], observed=gap["observed"],
+        previous_observed=gap.get("previous_observed"), reason=gap["reason"],
+        previous_rows=int(detail.get("previous_rows", 0)),
+        current_rows=int(detail.get("current_rows", 0)),
+        legacy_baseline=bool(detail.get("legacy_baseline", False)),
+    )
+
+
+def push_gaps(api, spool, base, selected, status):
+    uploaded = 0
+    for _ in range(10):
+        ids, gaps = spool.batch_gaps(selected)
+        if not gaps:
+            break
+        payload = [_gap_payload(gap) for gap in gaps]
+        reply = api.post(dict(base, messages=[], gaps=payload, cursor=0,
+                              reader_status=status))
+        if reply.get("gaps_accepted", 0) + reply.get("gaps_duplicates", 0) != len(payload):
+            raise ValueError("unconfirmed gap receipt")
+        spool.ack_gaps(ids)
+        uploaded += reply.get("gaps_accepted", 0)
+        selected = selected & set(reply["selected"])
+    return uploaded, selected
 
 
 async def cycle(api, source, spool, reader):
@@ -226,6 +272,7 @@ async def cycle(api, source, spool, reader):
     with spool.db:
         spool.set("status", status)
     accepted = 0
+    gap_accepted = 0
     if pong is not None:
         if status != previous:
             pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
@@ -233,8 +280,9 @@ async def cycle(api, source, spool, reader):
             with spool.db:
                 spool.set("selected", sorted(selected))
         accepted = push(api, spool, base, selected, pong["cursor"])
+        gap_accepted, selected = push_gaps(api, spool, base, selected, status)
     print(source["platform"], status, "online" if pong else "offline", "selected", len(selected),
-          "accepted", accepted, "pending", spool.pending(), flush=True)
+          "accepted", accepted, "gaps", gap_accepted, "pending", spool.pending(), flush=True)
     return pong is not None and status != "error"
 
 

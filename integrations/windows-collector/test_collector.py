@@ -19,8 +19,10 @@ class Endpoint:
         self.selected = ["r", "unlisted"]
         self.cursor = 0
         self.items = {}
+        self.gaps = {}
         self.fail = False
         self.lose_ack = False
+        self.lose_gap_ack = False
 
     def post(self, payload):
         if self.fail:
@@ -36,8 +38,20 @@ class Endpoint:
                     accepted += 1
             if self.lose_ack:
                 raise ConnectionError()
+        gap_accepted = 0
+        gaps = payload.get("gaps", [])
+        if gaps:
+            assert not payload["messages"]
+            for gap in gaps:
+                assert gap["room"] in self.selected
+                if gap["id"] not in self.gaps:
+                    self.gaps[gap["id"]] = gap
+                    gap_accepted += 1
+            if self.lose_gap_ack:
+                raise ConnectionError()
         return dict(cursor=self.cursor, selected=self.selected, accepted=accepted,
-                    duplicates=len(payload["messages"]) - accepted)
+                    duplicates=len(payload["messages"]) - accepted,
+                    gaps_accepted=gap_accepted, gaps_duplicates=len(gaps) - gap_accepted)
 
 
 class CollectorTests(unittest.TestCase):
@@ -216,6 +230,33 @@ class CollectorTests(unittest.TestCase):
         desktop_delta(self.db, "r", [("张", "今天天气真不错啊！"), ("张", "新消息")])
         self.assertEqual(self.db.batch({"r"}), ([], []))
         self.assertEqual(len(self.db.gaps("r")), 1)
+
+    def test_local_gap_upload_heartbeat_and_ack(self):
+        async def waiting(*args):
+            return "waiting"
+
+        desktop_delta(self.db, "r", [("张", "甲")])
+        desktop_delta(self.db, "r", [("张", "乙")])
+        self.assertEqual(len(self.db.gaps("r")), 1)
+        self.assertTrue(self.poll(waiting))
+        self.assertEqual(len(self.api.gaps), 1)
+        self.assertEqual(self.db.gaps(), [])
+
+    def test_gap_upload_retries_after_lost_receipt(self):
+        async def waiting(*args):
+            return "waiting"
+
+        desktop_delta(self.db, "r", [("张", "甲")])
+        desktop_delta(self.db, "r", [("张", "乙")])
+        self.api.lose_gap_ack = True
+        with self.assertRaises(ConnectionError):
+            self.poll(waiting)
+        self.assertEqual(len(self.db.gaps("r")), 1)
+        self.assertEqual(len(self.api.gaps), 1)
+        self.api.lose_gap_ack = False
+        self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.db.gaps("r"), [])
+        self.assertEqual(len(self.api.gaps), 1)
 
     def test_qq_skips_self_and_messages_without_sender(self):
         def node(cls, name="", children=(), kind="GroupControl"):

@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import AwareDatetime, Field, StringConstraints, ValidationError
+from pydantic import AwareDatetime, Field, StrictBool, StringConstraints, ValidationError
 from sqlalchemy import BigInteger, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Mapped, mapped_column
@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import settings
 from .db import Base, Session, event, now
-from .group_inbox import Bridge, Inbox, ReplyLink, bridge
+from .group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge
 from .schemas import Strict
 
 
@@ -50,6 +50,18 @@ class Message(Strict):
     reply_to: Identifier | None = None
 
 
+class Gap(Strict):
+    id: Identifier
+    room: Identifier
+    observed: AwareDatetime
+    previous_observed: AwareDatetime | None = None
+    reason: Annotated[str, StringConstraints(min_length=1, max_length=64,
+                                             pattern=r'^[a-z][a-z0-9_]*$')]
+    previous_rows: int = Field(strict=True, ge=0, le=10000)
+    current_rows: int = Field(strict=True, ge=0, le=10000)
+    legacy_baseline: StrictBool = False
+
+
 class Batch(Strict):
     device_id: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,64}$')
     platform: Literal['qq', 'wechat', 'telegram']
@@ -58,11 +70,17 @@ class Batch(Strict):
     reader_status: Literal['ready', 'waiting', 'error'] = 'ready'
     cursor: int = Field(strict=True, ge=0, le=2**63 - 1)
     messages: list[Message] = Field(max_length=100)
+    gaps: list[Gap] = Field(default_factory=list, max_length=100)
 
 
 def message_key(platform, account, room, mid):
     # Preserve the existing Inbox and ReplyLink key format across the cutover.
     raw = json.dumps([platform, account, room, mid], ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def gap_key(platform, account, room, gap_id):
+    raw = json.dumps([platform, account, room, gap_id], ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -93,6 +111,37 @@ def append_messages(s, source, data):
     return len(unique) - len(existing)
 
 
+def append_gaps(s, source, data):
+    selected = set(source.selected).intersection(source.groups)
+    unique = {}
+    for gap in data.gaps:
+        if gap.room not in selected:
+            raise HTTPException(409, '仅接收已选群的读取缺口')
+        key = gap_key(source.name, data.account, gap.room, gap.id)
+        if key in unique and unique[key] != gap:
+            raise HTTPException(409, '批次内相同缺口标识对应不同内容')
+        unique[key] = gap
+    existing = {row.key: row for row in s.scalars(select(GroupGap).where(GroupGap.key.in_(unique.keys())))}
+    for key, gap in unique.items():
+        values = (
+            data.device_id, source.name, data.account, gap.room,
+            gap.observed.astimezone(timezone.utc).isoformat(),
+            gap.previous_observed.astimezone(timezone.utc).isoformat()
+            if gap.previous_observed else None,
+            gap.reason, gap.previous_rows, gap.current_rows, bool(gap.legacy_baseline))
+        if row := existing.get(key):
+            if (row.device, row.platform, row.account, row.room, row.observed,
+                    row.previous_observed, row.reason, row.previous_rows, row.current_rows,
+                    bool(row.legacy_baseline)) != values:
+                raise HTTPException(409, '相同缺口标识对应不同内容')
+            continue
+        s.add(GroupGap(
+            key=key, device=values[0], platform=values[1], account=values[2], room=values[3],
+            observed=values[4], previous_observed=values[5], reason=values[6],
+            previous_rows=values[7], current_rows=values[8], legacy_baseline=values[9]))
+    return len(unique) - len(existing)
+
+
 def persist(data):
     # The existing 'telegram' row belongs exclusively to Bot pairing and reports.
     platform = 'telegram_reader' if data.platform == 'telegram' else data.platform
@@ -107,6 +156,11 @@ def persist(data):
         checkpoint = s.get(Checkpoint, (data.device_id, platform, data.account))
         cursor = checkpoint.cursor if checkpoint else 0
         accepted = 0
+        gaps_accepted = 0
+        if data.gaps and data.messages:
+            raise HTTPException(422, '读取缺口只能随心跳上报')
+        if data.gaps and not same_source:
+            raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
         if not data.messages:
             # Only discovery/heartbeat changes the catalog. Retrying a spooled
             # message must never restore a stale room list or an old selection.
@@ -121,6 +175,11 @@ def persist(data):
                 source.version += 1
                 event(s, 'collector_discovery', platform, device=data.device_id, count=len(groups))
             source.status = STATUS[data.reader_status]
+            if data.gaps:
+                gaps_accepted = append_gaps(s, source, data)
+                if gaps_accepted:
+                    event(s, 'collector_gap', platform, device=data.device_id,
+                          accepted=gaps_accepted, duplicates=len(data.gaps) - gaps_accepted)
         else:
             if not same_source:
                 raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
@@ -140,7 +199,8 @@ def persist(data):
                       accepted=accepted, duplicates=len(data.messages) - accepted)
         source.checked = now()
         return dict(cursor=cursor, selected=source.selected, version=source.version,
-                    accepted=accepted, duplicates=len(data.messages) - accepted)
+                    accepted=accepted, duplicates=len(data.messages) - accepted,
+                    gaps_accepted=gaps_accepted, gaps_duplicates=len(data.gaps) - gaps_accepted)
 
 
 def register_ingest(app):

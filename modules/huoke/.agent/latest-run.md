@@ -76,3 +76,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 抽取共用的微信帧解析函数，前台旧路径语义保持不变。新增合成双 QQ 窗口/双微信窗口测试，验证内容分别路由到正确 room、未列群不读消息 pane、错标题不读正文、窗口变化时丢弃样本、新路径不调用 foreground。
 - 采集器测试更新为 36 项通过。证据 `modules/huoke/.agent/evidence/2026-12-28-windowed-readers.md`。
 - 这些按窗口函数尚未接入默认 `read()`；人工确认窗口绑定、多窗口编排、账号核验、窗口重建处理和真实客户端测试仍未完成。微信目前只支持可见且无遮挡的屏幕区域，尚未做 PrintWindow/Windows.Graphics.Capture、最小化、DPI 变化和 RDP 测试。
+
+## 2026-12-28 gap 上传、服务端存储与工作台计数
+
+- 采集器新增 `Spool.batch_gaps`/`ack_gaps` 和 `push_gaps`：在心跳确认选择后，用空消息心跳上传已选群 gap；只有回执确认的条数匹配后才删除本地记录，支持丢回执重试。
+- 设备协议 `Batch` 新增可选 `gaps`，服务端要求只随空消息心跳提交、只在当前已选群内接收、当前设备/账号必须匹配；同缺口 ID 不同内容拒绝，幂等键按设备/平台/账号/群/ID 去重。
+- 新增 `group_gaps` 表和 `collector_gap` 审计事件；`/api/groups` 返回每个已选群的缺口累计与最近时间；`GroupInbox.tsx` 显示读取缺口计数。
+- 验证：采集器 38 项通过；后端定向 53 项通过；完整后端 210 项通过、1 项跳过（需 PostgreSQL 行锁）；`npm ci` 和 `HUOKE_UI_BASE=/huoke/ npm run build` 通过。证据 `modules/huoke/.agent/evidence/2026-12-28-gap-transport.md`。
+- 尚未生产部署或在隔离 PostgreSQL 上验证新表/并发；没有真实 gap 端到端证据；没有阈值告警/推送；本地 gap 仍未做 DPAPI/ACL/授权代次隔离。
