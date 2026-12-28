@@ -169,6 +169,8 @@ def persist(data):
             s.execute(insert(Bridge).values(name=platform).on_conflict_do_nothing())
         source = bridge(s, platform)
         same_source = source.cursors.get('_device') == data.device_id and source.account == data.account
+        if source.cursors.get('_device') and not same_source:
+            raise HTTPException(409, '该来源已绑定其他设备或账号，需所有者先解除旧绑定')
         checkpoint = s.get(Checkpoint, (data.device_id, platform, data.account))
         cursor = checkpoint.cursor if checkpoint else 0
         accepted = 0

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -8,7 +9,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.db import Event, Session
 from app.group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge
-from app.group_ingest import Checkpoint, MAX_BYTES, gap_key, message_key
+from app.group_ingest import Batch, Checkpoint, MAX_BYTES, gap_key, message_key, persist
 from app.main import app
 
 
@@ -101,8 +102,8 @@ def test_heartbeat_health_is_stored_scoped_and_cleared_on_source_change(client):
     assert post(client, health=dict(HEALTH, rooms=[dict(HEALTH['rooms'][0], room='missing')])).status_code == 422
     assert post(client, health=dict(HEALTH, bound_rooms=['missing'])).status_code == 422
     assert post(client, health=dict(HEALTH, rooms=HEALTH['rooms'] * 2)).status_code == 422
-    assert post(client, account='other').status_code == 200
-    assert client.get('/api/groups').json()['sources']['qq']['health'] == {}
+    assert post(client, account='other').status_code == 409
+    assert client.get('/api/groups').json()['sources']['qq']['health']['g']['pending'] == 2
 
 
 def test_selection_epoch_rejects_stale_and_missing_epochs(client):
@@ -144,6 +145,40 @@ def test_epoch_for_continued_selection_survives_adding_another_group(client):
     assert after['other']
 
 
+def test_device_binding_is_exclusive_until_owner_reset(client):
+    def push(device, account='me', groups=GROUPS):
+        return persist(Batch(device_id=device, platform='qq', account=account,
+                             groups=groups, cursor=0, messages=[]))
+
+    push('pc-1')
+    choose(client)
+    with pytest.raises(HTTPException) as exc:
+        push('pc-2')
+    assert exc.value.status_code == 409
+    with pytest.raises(HTTPException) as exc:
+        push('pc-1', account='other')
+    assert exc.value.status_code == 409
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert source['device_id'] == 'pc-1' and source['account'] == 'me'
+    assert source['selected'] == ['g'] and source['online']
+    version = source['version']
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': version - 1}).status_code == 409
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': version}).status_code == 200
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert not source['device_id'] and not source['selected'] and not source['groups']
+    assert source['account'] == ''
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': source['version']}).status_code == 409
+    push('pc-2')
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert source['device_id'] == 'pc-2' and source['account'] == 'me' and source['online']
+    with pytest.raises(HTTPException) as exc:
+        push('pc-1')
+    assert exc.value.status_code == 409
+
+
 def test_no_gateway_selection_inheritance_or_cross_account_checkpoint(client):
     with Session.begin() as s:
         old = bridge(s, 'qq')
@@ -155,11 +190,10 @@ def test_no_gateway_selection_inheritance_or_cross_account_checkpoint(client):
     assert post(client, cursor=1, messages=[MSG]).status_code == 409
     choose(client)
     assert post(client, cursor=1, messages=[MSG]).json()['accepted'] == 1
-    assert post(client, account='other').json()['cursor'] == 0
+    assert post(client, account='other').status_code == 409
     assert post(client, account='other', cursor=1, messages=[MSG]).status_code == 409
-    assert post(client, cursor=2, messages=[MSG]).status_code == 409
     back = post(client).json()
-    assert back['selected'] == [] and back['cursor'] == 1
+    assert back['selected'] == ['g'] and back['cursor'] == 1
 
 
 def test_gap_heartbeat_requires_selection_and_is_idempotent(client):

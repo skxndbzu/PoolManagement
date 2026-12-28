@@ -149,6 +149,11 @@ class Switches(Strict):
         return self
 
 
+class DeviceReset(Strict):
+    platform: ReaderPlatform
+    version: int
+
+
 def bridge(s, name):
     row = s.scalar(select(Bridge).filter_by(name=name).with_for_update())
     if row is None:
@@ -162,14 +167,14 @@ def reader_status(row, timestamp):
     if row is None or not row.cursors.get('_device'):
         return dict(device_id='', online=False, checked='', status='等待本机采集器上报',
                     groups={}, selected=[], version=0, stats={}, health={},
-                    binding_mode='unknown', bound_rooms=[])
+                    binding_mode='unknown', bound_rooms=[], account='')
     online = timestamp - datetime.fromisoformat(row.checked) < HEARTBEAT_TTL
     health = row.cursors.get('health') if isinstance(row.cursors.get('health'), dict) else {}
     return dict(device_id=row.cursors['_device'], online=online, checked=row.checked,
                 status=row.status if online else '本机采集器离线', groups=row.groups,
                 selected=row.selected, version=row.version, stats={},
                 health=health.get('rooms', {}), binding_mode=health.get('binding_mode', 'unknown'),
-                bound_rooms=health.get('bound_rooms', []))
+                bound_rooms=health.get('bound_rooms', []), account=row.account)
 
 
 class PrivateChat(Strict):
@@ -317,6 +322,23 @@ def register_groups(app, reviewer):
             return dict(sources=sources, counts=counts, leads=leads, page=page, total=total,
                         customers=customers, unverified_leads=unverified_leads,
                         notifications=notifications, switches=switches)
+
+    @app.post('/api/groups/device/reset')
+    def reset_device(data: DeviceReset, actor=Depends(reviewer)):
+        with Session.begin() as s:
+            if s.get_bind().dialect.name == 'sqlite':
+                s.execute(text('BEGIN IMMEDIATE'))
+            b = bridge(s, data.platform)
+            if not b.cursors.get('_device'):
+                raise HTTPException(409, '当前没有已绑定设备')
+            if b.version != data.version:
+                raise HTTPException(409, '群列表已更新，请刷新后再解除设备绑定')
+            old_device, old_account = b.cursors.get('_device'), b.account
+            b.cursors, b.account, b.groups, b.selected = {}, '', {}, []
+            b.version += 1
+            b.status = '等待本机采集器重新绑定'
+            event(s, 'group_device_reset', b.name, device=old_device, account=old_account)
+            return {'version': b.version}
 
     @app.post('/api/groups')
     def choose(data: Selection, actor=Depends(reviewer)):

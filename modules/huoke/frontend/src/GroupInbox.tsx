@@ -8,7 +8,7 @@ type Source = {
   version: number;
   groups: Record<string, { name: string; unread?: number }>;
   selected: string[];
-  device_id?: string; online?: boolean;
+  device_id?: string; online?: boolean; account?: string;
   health?: Record<string, {last_read?: string|null; last_new?: string|null; baseline?: boolean; pending?: number}>;
   binding_mode?: string; bound_rooms?: string[];
   stats?: Record<string, {today:number; pending:number; oldest:string|null; leads:number}>;
@@ -99,6 +99,17 @@ export function GroupInbox({api, openLead, configure}: {
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+  async function resetDevice(key: string, version: number) {
+    if (!window.confirm("解除该来源的设备/账号绑定后，会清空当前选群、群目录和健康状态；请先或同时轮换采集设备令牌，避免旧设备再次接入。是否继续？")) return;
+    setBusy(true);
+    try {
+      await api("/groups/device/reset", {platform: key, version});
+      setEditing(undefined);
+      setData(await api(listPath));
+      setError("");
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
   if (!data) return <p role="status">{error || "正在读取采集状态…"}</p>;
   const {counts, sources, leads} = data;
   const total = Object.values(counts).reduce((a,b) => a+b, 0);
@@ -133,11 +144,15 @@ export function GroupInbox({api, openLead, configure}: {
             <p><span className={source?.online ? "reader-dot online" : "reader-dot"}/>
               {source?.online ? "采集器在线" : source?.device_id ? "采集器离线" : "等待接入"}
               {source?.online && " · "+source.status}</p>
-            <small>{source?.device_id ? <>设备 {source.device_id}<br/>上次心跳 {when(source.checked)}</> : "请先在本机配置测试群并上报列表。"}</small>
+            <small>{source?.device_id ? <>设备 {source.device_id} · 账号 {source.account || "未上报"}<br/>上次心跳 {when(source.checked)}</> : "请先在本机配置测试群并上报列表。"}</small>
             {key !== "telegram_reader" && <small>{bindingLabel[source?.binding_mode || "unknown"]} · 已绑定 {source?.bound_rooms?.length || 0} 个窗口</small>}
-            <button className="secondary" disabled={!count || busy} onClick={() => {
-              setQuery(""); setEditing({key, version:source.version, ids:source.selected});
-            }}>选择群聊 · 已选 {source?.selected?.length || 0} / {count}</button>
+            <div className="actions">
+              <button className="secondary" disabled={!count || busy} onClick={() => {
+                setQuery(""); setEditing({key, version:source.version, ids:source.selected});
+              }}>选择群聊 · 已选 {source?.selected?.length || 0} / {count}</button>
+              {source?.device_id && <button className="text" disabled={busy}
+                onClick={() => resetDevice(key, source.version)}>解除设备/账号绑定</button>}
+            </div>
           </> : <>
             <p>{stale ? "服务心跳超时" : source?.status || "等待服务启动"}</p>
             <small>{source && when(source.checked)}</small>
