@@ -1,18 +1,17 @@
-import hmac
 import json
 import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app import group_worker as worker
 from app.config import settings
 from app.db import Session, AnalysisCall, Lead
 from app.group_inbox import bridge
-from app.group_sources import discover, wx_history
+from app.group_ingest import Batch, persist
 
 
 def test_pack_messages_preserves_attribution_and_defers_overflow():
@@ -26,15 +25,22 @@ def test_pack_messages_preserves_attribution_and_defers_overflow():
     assert entries[0]['index'] != entries[1]['index']
 
 
-def setup_group(client):
-    with Session.begin() as s:
-        b = bridge(s, 'qq')
-        b.account = '123'
-        b.groups = {'88': {'name': '测试群'}}
-    selection = dict(platform='qq', version=1, groups=['88'])
-    assert client.post('/api/groups', json=selection).status_code == 200
+def upload(platform='qq', room='88', count=0, body='求推荐稳定的 API', cursor=1):
+    return persist(Batch(device_id='laptop', platform=platform, account='123', cursor=cursor,
+                         groups=[dict(id='88', name='测试群'), dict(id='89', name='安静群')],
+                         messages=[dict(id=str(i), sender=str(i + 4), label='测试昵称', room=room, body=body,
+                                        published='2026-01-01T12:34:56Z') for i in range(count)]))
+
+
+def setup_group(client, platform='qq'):
+    result = upload(platform)
+    source = 'telegram_reader' if platform == 'telegram' else platform
+    selection = dict(platform=source, version=result['version'], groups=['88'])
+    chosen = client.post('/api/groups', json=selection)
+    assert chosen.status_code == 200
     assert client.post('/api/groups', json=selection).status_code == 409
     assert client.get('/api/groups', headers={'Authorization': 'Bearer test-operator'}).status_code == 403
+    return chosen.json()['version']
 
 
 def model(monkeypatch, evidence):
@@ -54,47 +60,30 @@ def model(monkeypatch, evidence):
     return config
 
 
-def test_signed_live_event_and_history_share_dedup(client):
-    setup_group(client)
-    event = dict(post_type='message', message_type='group', group_id=88, self_id=123,
-                 message_id=11, user_id=456, message='求推荐模型 API', time=int(time.time()))
-    with TestClient(worker.receiver('fixture')) as receiver:
-        def send(payload):
-            raw = json.dumps(payload, ensure_ascii=False).encode()
-            signature = 'sha1=' + hmac.new(b'fixture', raw, 'sha1').hexdigest()
-            return receiver.post('/onebot', content=raw, headers={'X-Signature': signature})
-        assert receiver.post('/onebot', json=event).status_code == 403
-        for change in [dict(group_id=89), dict(self_id=321), dict(user_id=123),
-                       dict(message_type='private'), dict(post_type='notice')]:
-            assert send(dict(event, **change)).status_code == 204
-        assert client.get('/api/groups').json()['counts'] == {}
-        assert send(event).status_code == 204
-        assert send(event).status_code == 204
-        with Session.begin() as s:
-            assert bridge(s, 'qq').cursors == {}
-        assert client.get('/api/groups').json()['counts'] == {'pending': 1}
-        worker.ingest('qq', '123', '88', 2, [worker.qq_record(event, '123', '88', 0)], 100)
-        assert client.get('/api/groups').json()['counts'] == {'pending': 1}
-        with Session.begin() as s:
-            assert bridge(s, 'qq').cursors == {'88': 100}
+def test_gateway_surfaces_removed_and_legacy_selection_inactive(client):
+    for path in ('/onebot', '/api/groups/qq-login', '/api/groups/wechat-login'):
+        assert client.post(path, json={}).status_code == 404
+    assert not hasattr(worker, 'receiver') and not hasattr(worker, 'collect')
+    with Session.begin() as s:
+        old = bridge(s, 'qq')
+        old.account, old.status = '123', '等待 QQ 登录或连接'
+        old.groups, old.selected = {'88': {'name': '旧群'}}, ['88']
+    dashboard = client.get('/api/groups').json()
+    assert not {'qr', 'wx_qr', 'wx_failed'}.intersection(dashboard)
+    source = dashboard['sources']['qq']
+    assert not source['online'] and not source['groups'] and not source['selected']
+    assert client.post('/api/groups', json=dict(platform='qq', groups=['88'], version=1)).status_code == 409
+    assert upload()['selected'] == []
+    with pytest.raises(HTTPException) as exc:
+        upload(count=1)
+    assert exc.value.status_code == 409
 
 
-def test_qq_pipeline(client, monkeypatch):
-    setup_group(client)
-    msg = dict(message_type='group', group_id=88, message_id=99, user_id=456, time=int(time.time()),
-               sender={'card': '测试昵称'}, message=[{'type': 'text', 'data': {'text': '求推荐稳定的 API'}}])
-
-    def handler(request):
-        data = {'get_login_info': {'user_id': 123}, 'get_status': {'online': True},
-                'get_group_list': [{'group_id': 88, 'group_name': '测试群'}],
-                'get_group_msg_history': {'messages': [msg, dict(msg, user_id=123, message_id=100),
-                    dict(msg, message_type='private', message_id=101), dict(msg, group_id=89, message_id=102),
-                    dict(msg, time=1, message_id=103)]}}[request.url.path[1:]]
-        return httpx.Response(200, json=dict(status='ok', retcode=0, data=data))
-    monkeypatch.setattr(worker, 'connection', lambda _: httpx.Client(
-        base_url='http://onebot.test/', transport=httpx.MockTransport(handler)))
-    for _ in range(2):
-        assert '正在采集' in worker.collect('qq')
+@pytest.mark.parametrize('platform', ['qq', 'wechat', 'telegram'])
+def test_reader_ai_and_bot_pipeline(client, monkeypatch, platform):
+    setup_group(client, platform)
+    assert upload(platform, count=1)['accepted'] == 1
+    assert upload(platform, count=1)['duplicates'] == 1
     assert client.get('/api/groups').json()['counts'] == {'pending': 1}
     cfg = model(monkeypatch, '推荐稳定的 API')
     cfg.ai_daily_budget = 0.000001
@@ -121,13 +110,15 @@ def test_qq_pipeline(client, monkeypatch):
 
 
 def test_fabricated_evidence_and_deselection(client, monkeypatch):
-    setup_group(client)
-    worker.ingest('qq', '123', '88', 2, [('1', '4', 'user', '你好', '')], 1)
+    version = setup_group(client)
+    upload(count=1, body='你好')
     model(monkeypatch, '采购 API')
     assert '核查' in worker.analyze_batch()
     assert client.get('/api/groups').json()['counts'] == {'review': 1}
-    client.post('/api/groups', json=dict(platform='qq', version=2, groups=[])).raise_for_status()
-    worker.ingest('qq', '123', '88', 2, [('2', '4', 'user', '你好', '')], 2)
+    client.post('/api/groups', json=dict(platform='qq', version=version, groups=[])).raise_for_status()
+    with pytest.raises(HTTPException) as exc:
+        upload(count=2, body='你好', cursor=2)
+    assert exc.value.status_code == 409
     assert client.get('/api/groups').json()['counts'] == {'review': 1}
 
 
@@ -148,7 +139,7 @@ def test_private_pairing_and_successful_push(client, monkeypatch):
         sent.append(params)
         return {'ok': True}
     monkeypatch.setattr(worker, 'telegram', fake)
-    worker.ingest('qq', '123', '88', 2, [('1', '4', 'user', '需要购买 API', '')], 1)
+    upload(count=1, body='需要购买 API')
     model(monkeypatch, '需要购买 API')
     worker.analyze_batch()
     assert worker.notify() == '推送成功'
@@ -158,42 +149,27 @@ def test_private_pairing_and_successful_push(client, monkeypatch):
     assert client.get('/api/groups').json()['counts'] == {'sent': 1}
 
 
-def test_wechat_unread_only(monkeypatch):
-    monkeypatch.setenv('WECHAT_ACCOUNT', 'abc')
-    msg = dict(id='m1', threadId='room', accountId='abc', senderId='s', type=1, direction='incoming', body='hi')
-
-    def handler(request):
-        assert request.method == 'GET'
-        if request.url.path.endswith('/threads'):
-            return httpx.Response(200, json={'items': [dict(kind='direct', id='dm', accountId='abc'),
-                dict(kind='group', id='room', accountId='abc', unreadCount=1)]})
-        assert request.url.path == '/v1/accounts/abc/threads/room/messages'
-        return httpx.Response(200, json={'items': [dict(msg, direction='outgoing'), msg, dict(msg, id='old')]})
-    with httpx.Client(base_url='http://wx.test/', transport=httpx.MockTransport(handler)) as c:
-        account, groups = discover(c, 'wechat')
-        assert list(groups) == ['room']
-        assert list(wx_history(c, account, 'room', 1)) == [('m1', 's', 's', 'hi', '')]
-
-def test_room_rotation_and_page_size(client):
-    setup_group(client)
-    with Session.begin() as s:
-        b = bridge(s, 'qq')
-        b.groups = {**b.groups, '89': {'name':'quiet'}}
-    selection = dict(platform='qq', version=2, groups=['88','89'], page_sizes={'88':25,'89':5})
-    assert client.post('/api/groups', json={**selection, 'page_sizes':{'88':0}}).status_code == 422
+def test_room_rotation_and_heartbeat(client):
+    version = setup_group(client)
+    selection = dict(platform='qq', version=version, groups=['88', '89'])
+    assert client.post('/api/groups', json={**selection, 'page_sizes': {'88': 25}}).status_code == 422
     client.post('/api/groups', json=selection).raise_for_status()
-    worker.ingest('qq','123','88',3,[(str(i),'s','s','消息','') for i in range(100)],None)
-    worker.ingest('qq','123','89',3,[('q','s','s','求 API','')],None)
+    assert upload(count=100)['accepted'] == 100
+    upload(room='89', count=1, cursor=2)
     with Session.begin() as s:
-        assert {m.room for m in worker.eligible(s,'pending',2)} == {'88','89'}
+        assert {m.room for m in worker.eligible(s, 'pending', 2)} == {'88', '89'}
     source = client.get('/api/groups').json()['sources']['qq']
-    assert source['page_sizes'] == selection['page_sizes']
+    assert source['device_id'] == 'laptop' and source['online']
     assert source['stats']['88']['pending'] == 100
+    with Session.begin() as s:
+        bridge(s, 'qq').checked = '2000-01-01T00:00:00+00:00'
+    stale = client.get('/api/groups').json()['sources']['qq']
+    assert not stale['online'] and stale['selected'] == ['88', '89']
 
 
 def test_truncated_batch_requeues_and_splits(client, monkeypatch):
     setup_group(client)
-    worker.ingest('qq','123','88',2,[(str(i),'s','s','需要购买 API','') for i in range(4)],None)
+    upload(count=4, body='需要购买 API')
     model(monkeypatch, '购买 API')
     with monkeypatch.context() as patch:
         patch.setattr(httpx,'post',lambda *a,**kw: httpx.Response(200,request=httpx.Request('POST','https://model.test'),

@@ -1,5 +1,5 @@
 from functools import lru_cache
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     redis_url: str = 'redis://localhost:6379/0'
     operator_token: str = ''
     reviewer_token: str = ''
+    collector_device_id: str = ''
+    collector_token: SecretStr = SecretStr('')
     session_cookie_path: str = '/'
     real_send_enabled: bool = False
     smtp_host: str = ''

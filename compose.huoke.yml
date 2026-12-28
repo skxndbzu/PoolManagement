@@ -54,7 +54,10 @@ services:
     build:
       context: ./modules/huoke
       args: {HUOKE_UI_BASE: /huoke/}
-    environment: *huoke-env
+    environment:
+      <<: *huoke-env
+      COLLECTOR_DEVICE_ID: '${COLLECTOR_DEVICE_ID:-}'
+      COLLECTOR_TOKEN: '${COLLECTOR_TOKEN:-}'
     volumes: ['huoke_secrets:/app/secrets']
     depends_on:
       huoke-init: {condition: service_completed_successfully}
@@ -72,12 +75,6 @@ services:
       SECRET_STORE_PATH: /app/secrets
       REAL_SEND_ENABLED: 'false'
       SOURCE_ENABLED: 'false'
-      ONEBOT_URL: '${ONEBOT_URL:-}'
-      ONEBOT_TOKEN: '${ONEBOT_TOKEN:-}'
-      ONEBOT_EVENT_SECRET: '${ONEBOT_EVENT_SECRET:-}'
-      WECHAT_URL: '${WECHAT_URL:-}'
-      WECHAT_TOKEN: '${WECHAT_TOKEN:-}'
-      WECHAT_ACCOUNT: '${WECHAT_ACCOUNT:-}'
       TG_TOKEN: '${TG_TOKEN:-}'
     volumes: ['huoke_secrets:/app/secrets:ro']
     command: [python, -m, app.group_worker]

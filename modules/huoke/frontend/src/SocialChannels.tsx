@@ -5,7 +5,7 @@ type ReviewSample = (id: number, index: number, decision: string) => void;
 const labels: R = {not_connected:'尚未连接',success:'最近读取成功',partial:'部分订阅读取成功',imported:'已导入，非自动接通',running:'采集中',failed:'读取失败',unavailable:'执行器不可用',login_required:'等待登录',verification_required:'需要平台验证',interrupted:'上轮中断',config_changed:'配置已变化'};
 const feedLabels: Record<string, string> = {agent:'Agent', deepseek:'DeepSeek', aigc:'AIGC', openrouter:'中转站'};
 const feedErrors: Record<string, string> = {connection_error:'连接失败', timeout:'读取超时'};
-const errors: R = {upstream_auth_token_required:'QQ 执行器要求项目方签发的授权令牌',windows_browser_helper_blocked:'Windows 安全软件阻止了小红书的浏览器辅助程序',ConnectError:'无法连接来源',ConnectTimeout:'连接来源超时',HTTP_403:'平台要求完成正常访问验证',HTTP_429:'平台暂时限流，请等待',account_mismatch:'执行器登录账号与采集配置不一致',conversation_mismatch:'读取到的会话与所选范围不一致'};
+const errors: R = {windows_browser_helper_blocked:'Windows 安全软件阻止了小红书的浏览器辅助程序',ConnectError:'无法连接来源',ConnectTimeout:'连接来源超时',HTTP_403:'平台要求完成正常访问验证',HTTP_429:'平台暂时限流，请等待',account_mismatch:'执行器登录账号与采集配置不一致',conversation_mismatch:'读取到的会话与所选范围不一致'};
 const time = (s: string) => s ? new Date(s).toLocaleString('zh-CN') : '尚无';
 const filterLabels: Record<string, string> = {older_than_90_days:'超过 90 天',excluded_keyword:'命中排除词',no_keyword:'未命中关键词',no_demand_evidence:'未发现明确需求',supplier_promotion:'广告或站点收录投稿',vps_relay:'VPS 或网络转发需求'};
 const modeLabels: Record<string, string> = {manual:'授权导入',executor:'本地补采',server_feed:'服务器订阅',server_search:'服务器搜索'};
@@ -76,6 +76,7 @@ export function SocialChannels({api, owner, group}: {api: API, owner: boolean, g
     });
   } : undefined;
   const visible = channels.filter(c => {
+    if (['qq','wechat'].includes(c.platform)) return false;
     const isPublic = ['github_discussions', 'gitee', 'linuxdo', 'nodeseek', 'v2ex'].includes(c.platform);
     return isPublic === (group === 'public');
   });
@@ -97,8 +98,7 @@ export function SocialChannels({api, owner, group}: {api: API, owner: boolean, g
       </>}
     </details>}
     <div className="columns">{visible.map(c=><article className="panel" key={c.platform}>
-      <div className="section-title"><h3>{c.name}{['qq','wechat'].includes(c.platform) && " · 旧版执行器"}</h3><span className="badge">{!c.enabled ? '已停用' : c.routes?.length ? '已启用' : labels[c.status] || c.status}</span></div>
-      {['qq','wechat'].includes(c.platform) && <p>自动采集与推送请使用顶部「群聊获客」。以下状态仅适用于旧版执行器。</p>}
+      <div className="section-title"><h3>{c.name}</h3><span className="badge">{!c.enabled ? '已停用' : c.routes?.length ? '已启用' : labels[c.status] || c.status}</span></div>
       <p>{c.description}</p>
       {c.routes?.length ? <>
         {c.routes.map((route:R) => <ChannelRun key={route.mode} run={route} title={route.mode === 'server_feed' ? '服务器定时读取' : '本地补采（电脑需在线）'} onReview={reviewSample} busy={busy}/>)}
@@ -110,11 +110,11 @@ export function SocialChannels({api, owner, group}: {api: API, owner: boolean, g
       <div className="actions">
         <button className="secondary" disabled={busy} onClick={()=>{setEdit({...c,queryText:c.queries.join('\n'),excludeText:c.exclude.join('\n'),conversationText:c.conversations.join('\n')});setSelected(null)}}>配置 {c.name}</button>
         {['feed','search'].includes(c.mode) && <button disabled={busy || !c.enabled || new Date(c.next_allowed_at).getTime()>Date.now()} onClick={()=>act(async()=>{await api('/social/channels/'+c.platform+'/sync',{});return '任务已排队，请查看实际读取结果'})}>立即读取 {c.name}</button>}
-        {!['qq','wechat'].includes(c.platform) && <button className="text" disabled={busy || !c.enabled} onClick={()=>{setSelected(c);setEdit(null);setInput({url:'',author:'',title:'',text:''})}}>导入 {c.name} 原文</button>}
+        <button className="text" disabled={busy || !c.enabled} onClick={()=>{setSelected(c);setEdit(null);setInput({url:'',author:'',title:'',text:''})}}>导入 {c.name} 原文</button>
       </div>
       <details><summary>接入方式与当前限制</summary><p>{c.adapter} · <a href={c.repo} target="_blank" rel="noreferrer">{c.mode==='search'?'官方 API 文档':'上游项目'} ↗</a></p>
         {c.platform === 'github_discussions' && <p>本地电脑在线时读取公开订阅，无需 GitHub 登录。</p>}
-        {['qq','wechat','xiaohongshu'].includes(c.platform) && <p>先在执行器所在机器登录并配置允许的采集范围。微信读取可见消息，QQ 每会话每分钟最多读取最近 30 条。</p>}
+        {c.platform==='xiaohongshu' && <p>请在本机登录并配置允许的采集范围。</p>}
         <p>平台登录、读取成功、发现有效需求是不同状态。导入不代表自动渠道已接通；没有发送/送达验证。</p>
       </details>
     </article>)}</div>
@@ -126,11 +126,6 @@ export function SocialChannels({api, owner, group}: {api: API, owner: boolean, g
         <label className="check"><input type="checkbox" checked={edit.enabled} onChange={e=>setEdit({...edit,enabled:e.target.checked})}/>启用此渠道采集或导入</label>
         <label>需求关键词（每行一组，最多 3 组；任一命中后再筛选）<textarea required value={edit.queryText} onChange={e=>setEdit({...edit,queryText:e.target.value})}/></label>
         <label>排除词（每行一个）<textarea value={edit.excludeText} onChange={e=>setEdit({...edit,excludeText:e.target.value})}/></label>
-        {['qq','wechat'].includes(edit.platform) && <>
-          <label>本机采集账号{edit.platform==='qq'?'（QQ号）':'标识（人工核对登录账号）'}<input value={edit.account} onChange={e=>setEdit({...edit,account:e.target.value})}/></label>
-          <label>{edit.platform==='qq'?'允许读取的会话，每行 group:群号 或 friend:QQ号':'允许读取的微信会话名称，每行一个；同名会话请先区分备注'}<textarea value={edit.conversationText} onChange={e=>setEdit({...edit,conversationText:e.target.value})}/></label>
-          <p>最多 10 个会话。只采集选定范围，不自动加好友或入群；微信 OCR 的身份需要进一步核实。</p>
-        </>}
         <div className="actions"><button disabled={busy}>保存渠道配置</button><button type="button" className="secondary" onClick={()=>setEdit(null)}>取消</button></div>
       </form>
     </section>}

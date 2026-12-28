@@ -21,6 +21,8 @@ async def lifespan(app):
     cfg = settings()
     if not cfg.operator_token or not cfg.reviewer_token or cfg.operator_token == cfg.reviewer_token:
         raise RuntimeError('必须配置不同的运维和人工审核令牌')
+    if cfg.collector_token.get_secret_value() in (cfg.operator_token, cfg.reviewer_token):
+        raise RuntimeError('采集设备必须使用独立令牌')
     yield
 
 
@@ -73,11 +75,16 @@ def message_view(s, m):
 
 @app.middleware('http')
 async def headers(request, call_next):
-    response = await call_next(request)
+    # StaticFiles otherwise treats retired POST paths as static assets (405).
+    path = request.url.path.removeprefix(request.scope.get('root_path', ''))
+    if path.rstrip('/') in ('/onebot', '/api/groups/qq-login', '/api/groups/wechat-login'):
+        response = JSONResponse({'detail': 'Not Found'}, status_code=404)
+    else:
+        response = await call_next(request)
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    if request.url.path.startswith('/api/'):
+    if path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -359,6 +366,8 @@ register_providers(app, role, reviewer)
 register_social(app, role, reviewer)
 from .group_inbox import register_groups
 register_groups(app, reviewer)
+from .group_ingest import register_ingest
+register_ingest(app)
 
 static = Path(__file__).parent / 'static'
 if static.exists():

@@ -1,13 +1,12 @@
 import json
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 import httpx
 import pytest
 from sqlalchemy import select, func
-from app.db import Session, Lead, LeadWorkspace, CaptureEvidence, ContactPoint, Message, AnalysisCall, ChannelRun
+from app.db import Session, Lead, LeadWorkspace, CaptureEvidence, Message, AnalysisCall, ChannelRun
 from app.social import get_policy, sync_social
-from app.social_adapters import (feed_items, gitee_items, v2ex_author_replies, v2ex_profile, qq_items, xhs_items, wechat_items, Capture,
-                                 AdapterError, validate_url, milky)
+from app.social_adapters import (feed_items, gitee_items, v2ex_author_replies, v2ex_profile, xhs_items,
+                                 AdapterError, validate_url)
 
 DEMAND = '我们正在开发 AI 应用，想找稳定的大模型 API 供应商，哪家 API 支持按量计费？'
 
@@ -70,18 +69,22 @@ def test_nodeseek_filters_network_relay_and_keeps_model_relay(client):
         assert s.scalar(select(func.count()).select_from(AnalysisCall)) == 0
 
 
-def test_qq_scope_sender_and_unverified_contact(client):
-    version=enable(client,'qq',account='12345',conversations=['group:54321'])
-    data={'version':version,'mode':'executor','items':[item(url='',account='12345',conversation='group:54321',sender_id='98765',identity_verified=True)]}
-    r=client.post('/api/social/channels/qq/capture',json=data)
-    assert r.status_code==200,r.text
+@pytest.mark.parametrize('platform', ['qq', 'wechat'])
+def test_retired_chat_executors_reject_even_previously_enabled_accounts(client, platform):
+    with Session.begin() as s:
+        config = get_policy(s, platform)
+        config.enabled = True
+        config.options = dict(account='12345', conversations=['group:54321'])
+    path = '/api/social/channels/' + platform
+    assert platform not in {row['platform'] for row in client.get('/api/social/channels').json()}
+    assert client.put(path, json=dict(version=1, enabled=True, queries=['API'])).status_code == 404
+    assert client.post(path + '/sync').status_code == 404
+    assert client.post(path + '/status', json=dict(version=1, status='failed', code='error')).status_code == 404
+    for mode in ('manual', 'executor'):
+        payload = dict(version=1, mode=mode, items=[item(url='', account='12345', conversation='group:54321')])
+        assert client.post(path + '/capture', json=payload).status_code == 404
     with Session() as s:
-        p=s.scalar(select(ContactPoint).where(ContactPoint.kind=='qq'))
-        assert p.value=='98765' and not p.verified and p.source_url==''
-    data['items'][0]['conversation']='group:11111'
-    assert client.post('/api/social/channels/qq/capture',json=data).status_code==422
-    data['items'][0]['conversation']='group:54321';data['items'][0]['account']='22222'
-    assert client.post('/api/social/channels/qq/capture',json=data).status_code==422
+        assert s.scalar(select(func.count()).select_from(CaptureEvidence)) == 0
 
 
 def test_config_revision_and_disable_reject_inflight_capture(client):
@@ -170,31 +173,6 @@ def test_v2ex_total_network_failure_or_platform_verification_is_not_partial():
     assert calls == ['/feed/deepseek.xml']
 
 
-def test_qq_adapter_only_reads_selected_identity_and_skips_self():
-    calls=[]
-    def serve(r):
-        calls.append(r.url.path)
-        if r.url.path.endswith('get_login_info'):return httpx.Response(200,json={'retcode':0,'data':{'user_id':12345}})
-        payload=json.loads(r.content);assert payload=={'message_scene':'group','peer_id':54321,'limit':30}
-        messages=[{'message_scene':'group','peer_id':54321,'sender_id':sender,'message_seq':seq,'time':1700000000,'segments':[{'type':'text','data':{'text':DEMAND}}]} for sender,seq in [(12345,2),(98765,3)]]
-        return httpx.Response(200,json={'retcode':0,'data':{'messages':messages}})
-    with httpx.Client(transport=httpx.MockTransport(serve)) as c:
-        records,cursors=qq_items(c,'http://bridge','12345',['group:54321'],{})
-        assert len(records)==1 and records[0].sender_id=='98765' and cursors['group:54321']==3
-        assert qq_items(c,'http://bridge','12345',['group:54321'],cursors)[0]==[]
-        with pytest.raises(AdapterError,match='account_mismatch'):qq_items(c,'http://bridge','11111',['group:54321'],{})
-        with pytest.raises(AdapterError,match='read_only_endpoint'):milky(c,'http://bridge','send_private_message',{})
-    assert set(calls)=={'/api/get_login_info','/api/get_history_messages'}
-
-
-def test_wechat_ocr_never_claims_identity_or_reads_other_chat():
-    backend=SimpleNamespace(get_messages=lambda chat,limit:[SimpleNamespace(chat=chat,sender='self',content=DEMAND,type='text'),SimpleNamespace(chat=chat,sender='同名人',content=DEMAND,type='text')])
-    records=wechat_items(backend,'my-account',['chosen'])
-    assert len(records)==1 and not records[0].identity_verified and records[0].published_at==''
-    backend.get_messages=lambda chat,limit:[SimpleNamespace(chat='wrong',sender='x',content=DEMAND,type='text')]
-    with pytest.raises(AdapterError,match='conversation_mismatch'):wechat_items(backend,'my-account',['chosen'])
-
-
 def test_xhs_note_and_comment_have_distinct_authors_no_publish():
     paths=[]
     def serve(r):
@@ -232,10 +210,10 @@ def test_manual_only_channel_rejects_executor_claim(client):
     assert r.status_code==409
 
 
-def test_private_same_text_different_people_not_merged(client):
-    version=enable(client,'qq',account='12345',conversations=['group:54321'])
-    records=[item(event_id=str(i),url='',account='12345',conversation='group:54321',sender_id=str(90000+i),identity_verified=True) for i in [1,2]]
-    assert client.post('/api/social/channels/qq/capture',json={'version':version,'mode':'executor','items':records}).json()['new_leads']==2
+def test_public_channel_rejects_chat_metadata(client):
+    version = enable(client, 'nodeseek')
+    payload = dict(version=version, mode='executor', items=[item(account='12345', conversation='group:54321')])
+    assert client.post('/api/social/channels/nodeseek/capture', json=payload).status_code == 422
 
 
 def test_gitee_search_filters_and_deduplicates_in_workspace(client, monkeypatch):

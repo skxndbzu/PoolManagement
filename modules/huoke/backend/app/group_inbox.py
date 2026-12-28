@@ -1,15 +1,13 @@
 """Owner-only group selection and durable inbox. The web process has no bot credentials."""
-import base64
 import hashlib
 import secrets
 import time
-from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException
 from pydantic import Field
-from sqlalchemy import JSON, func, select
+from sqlalchemy import JSON, func, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, Session, event, now
@@ -53,11 +51,15 @@ class ReplyLink(Base):
     parent: Mapped[str]
 
 
+ReaderPlatform = Literal['qq', 'wechat', 'telegram_reader']
+READER_PLATFORMS = get_args(ReaderPlatform)
+HEARTBEAT_TTL = timedelta(seconds=120)
+
+
 class Selection(Strict):
-    platform: Literal['qq', 'wechat']
+    platform: ReaderPlatform
     version: int
     groups: list[str] = Field(max_length=500)
-    page_sizes: dict[str, Annotated[int, Field(strict=True, ge=2, le=100)]] | None = None
 
 
 def bridge(s, name):
@@ -69,14 +71,14 @@ def bridge(s, name):
     return row
 
 
-WX_LOGIN = Path('/run/wx-login')
-
-
-def wechat_qr():
-    images = sorted(WX_LOGIN.glob('login*.png'), key=lambda path: path.stat().st_mtime)
-    if images and time.time() - images[-1].stat().st_mtime < 180:
-        return base64.b64encode(images[-1].read_bytes()).decode()
-    return ''
+def reader_status(row, timestamp):
+    if row is None or not row.cursors.get('_device'):
+        return dict(device_id='', online=False, checked='', status='等待本机采集器上报',
+                    groups={}, selected=[], version=0, stats={})
+    online = timestamp - datetime.fromisoformat(row.checked) < HEARTBEAT_TTL
+    return dict(device_id=row.cursors['_device'], online=online, checked=row.checked,
+                status=row.status if online else '本机采集器离线', groups=row.groups,
+                selected=row.selected, version=row.version, stats={})
 
 
 class PrivateChat(Strict):
@@ -115,6 +117,7 @@ def register_groups(app, reviewer):
         if not valid:
             raise HTTPException(400, '绑定码不匹配')
         return {'status': 'paired'}
+
     @app.post('/api/groups/telegram')
     def telegram_link(data: Strict, actor=Depends(reviewer)):
         with Session.begin() as s:
@@ -126,53 +129,33 @@ def register_groups(app, reviewer):
             event(s, 'telegram_link_requested')
         return {'link': 'https://t.me/bluebirdTower_bot?start=' + code}
 
-    @app.post('/api/groups/qq-login')
-    def qq_login(data: Strict, actor=Depends(reviewer)):
-        with Session.begin() as s:
-            b = bridge(s, 'qq')
-            if b.status != '等待 QQ 登录或连接' or not WX_LOGIN.is_dir():
-                raise HTTPException(409, '请先检查 QQ 连接状态')
-            if time.time() - b.cursors.get('_login', 0) < 10:
-                raise HTTPException(429, '正在申请 QQ 登录码，请稍候')
-            b.cursors = {**b.cursors, '_login': time.time()}
-            (WX_LOGIN / 'qq-request').touch()
-        return {'status': 'requested'}
-
-    @app.post('/api/groups/wechat-login')
-    def login(data: Strict, actor=Depends(reviewer)):
-        with Session.begin() as s:
-            b = bridge(s, 'wechat')
-            if b.status != '等待微信扫码' or not WX_LOGIN.is_dir():
-                raise HTTPException(409, '请先检查微信连接状态')
-            if time.time() - b.cursors.get('_login', 0) < 60:
-                raise HTTPException(429, '正在申请登录码，请稍候')
-            b.cursors = {**b.cursors, '_login': time.time()}
-            (WX_LOGIN / 'request').touch()
-            event(s, 'wechat_login_requested')
-        return {'status': 'requested'}
-
     @app.get('/api/groups')
     def dashboard(page: Annotated[int, Field(ge=1, le=10000000)] = 1, actor=Depends(reviewer)):
         with Session() as s:
-            sources = {b.name: dict(status=b.status, checked=b.checked, groups=b.groups,
-                                    selected=b.selected, version=b.version, page_sizes=b.cursors.get('_sizes', {}))
-                       for b in s.scalars(select(Bridge))}
+            rows = {row.name: row for row in s.scalars(select(Bridge))}
+            timestamp = datetime.now(timezone.utc)
+            sources = {name: reader_status(rows.get(name), timestamp) for name in READER_PLATFORMS}
+            for name in ('ai', 'telegram'):
+                if row := rows.get(name):
+                    sources[name] = dict(status=row.status, checked=row.checked)
             counts = dict(s.execute(select(Inbox.state, func.count()).group_by(Inbox.state)).all())
-            tg = s.get(Bridge, 'telegram')
-            if tg:
+            if tg := rows.get('telegram'):
                 sources['telegram'].update(bound=bool(tg.account), challenge=tg.cursors.get('delivery'),
                                            report=tg.cursors.get('report_status'))
             china = timezone(timedelta(hours=8))
-            midnight = datetime.now(china).replace(hour=0, minute=0, second=0, microsecond=0)
+            midnight = timestamp.astimezone(china).replace(hour=0, minute=0, second=0, microsecond=0)
             pending = Inbox.state.in_(['pending', 'analyzing'])
-            for b in s.scalars(select(Bridge).where(Bridge.name.in_(['qq', 'wechat']))):
+            for name in READER_PLATFORMS:
+                if not sources[name]['selected']:
+                    continue
+                b = rows[name]
                 stats = s.execute(select(Inbox.room,
                     func.count().filter(Inbox.received >= midnight.astimezone(timezone.utc).isoformat()),
                     func.count().filter(pending), func.min(Inbox.received).filter(pending),
                     func.count(Inbox.lead_id)).where(Inbox.platform == b.name, Inbox.account == b.account,
                         Inbox.room.in_(b.selected)).group_by(Inbox.room))
-                sources[b.name]['stats'] = {room: dict(today=n, pending=p, oldest=t, leads=l)
-                                            for room,n,p,t,l in stats}
+                sources[name]['stats'] = {room: dict(today=n, pending=p, oldest=t, leads=l)
+                                          for room, n, p, t, l in stats}
             matched = select(Inbox).where(Inbox.lead_id.is_not(None))
             customers = s.scalar(select(func.count()).select_from(
                 matched.with_only_columns(Inbox.platform, Inbox.sender).distinct().subquery()))
@@ -181,31 +164,17 @@ def register_groups(app, reviewer):
                           published=m.published, state=m.state, reason=m.reason,
                           evidence=m.evidence, lead_id=m.lead_id)
                      for m in s.scalars(matched.order_by(Inbox.lead_id.desc()).offset((page-1)*100).limit(100))]
-            qr = Path('/run/napcat-cache/qrcode.png')
-            picture = ''
-            if sources.get('qq', {}).get('status') == '等待 QQ 登录或连接' and qr.is_file():
-                if time.time() - qr.stat().st_mtime < 130:
-                    picture = base64.b64encode(qr.read_bytes()).decode()
-            try:
-                wx_qr = wechat_qr() if sources.get('wechat', {}).get('status') == '等待微信扫码' else ''
-            except FileNotFoundError:
-                wx_qr = ''
-            return dict(sources=sources, counts=counts, leads=leads, page=page, total=total, customers=customers, qr=picture,
-                        wx_qr=wx_qr, wx_failed=(WX_LOGIN / 'failed').exists())
+            return dict(sources=sources, counts=counts, leads=leads, page=page, total=total, customers=customers)
 
     @app.post('/api/groups')
     def choose(data: Selection, actor=Depends(reviewer)):
         with Session.begin() as s:
+            if s.get_bind().dialect.name == 'sqlite':
+                s.execute(text('BEGIN IMMEDIATE'))
             b = bridge(s, data.platform)
-            if b.version != data.version or not set(data.groups).issubset(b.groups):
+            if not b.cursors.get('_device') or b.version != data.version or not set(data.groups).issubset(b.groups):
                 raise HTTPException(409, '群列表已更新，请刷新后重选')
-            if data.page_sizes is not None and not set(data.page_sizes).issubset(data.groups):
-                raise HTTPException(422, '分页设置必须属于已选群聊')
-            sizes = b.cursors.get('_sizes', {}) if data.page_sizes is None else data.page_sizes
             b.selected = sorted(set(data.groups))
-            b.cursors = {k: v for k, v in b.cursors.items() if k in b.selected}
-            if sizes:
-                b.cursors = {**b.cursors, '_sizes': {k:v for k,v in sizes.items() if k in b.selected}}
             b.version += 1
             event(s, 'group_selection', b.name, count=len(b.selected))
             return {'version': b.version}

@@ -1,0 +1,138 @@
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import select
+
+from app.config import settings
+from app.db import Event, Session
+from app.group_inbox import Bridge, Inbox, ReplyLink, bridge
+from app.group_ingest import Checkpoint, MAX_BYTES, message_key
+from app.main import app
+
+
+PATH = '/api/groups/ingest'
+TOKEN = 'unit-test-collector-token-for-isolated-db'
+AUTH = {'Authorization': 'Bearer ' + TOKEN}
+DEVICE = 'test-pc'
+GROUPS = [dict(id='g', name='模拟群'), dict(id='other', name='不采集')]
+MSG = dict(id='m1', room='g', sender='member', label='访客', body='hello',
+           published='2026-12-01T18:00:00+08:00')
+
+
+@pytest.fixture(autouse=True)
+def device(monkeypatch):
+    monkeypatch.setattr(settings(), 'collector_token', SecretStr(TOKEN))
+    monkeypatch.setattr(settings(), 'collector_device_id', DEVICE)
+
+
+def post(client, **changes):
+    data = dict(device_id=DEVICE, platform='qq', account='me', groups=GROUPS, cursor=0, messages=[])
+    return client.post(PATH, json=data | changes, headers=AUTH)
+
+
+def choose(client, platform='qq', rooms=('g',)):
+    source = client.get('/api/groups').json()['sources'][platform]
+    client.post('/api/groups', json=dict(platform=platform, version=source['version'], groups=rooms)).raise_for_status()
+
+
+def test_auth_scopes_and_disabled_device(client, monkeypatch):
+    assert client.post(PATH, json={}).status_code == 401  # owner
+    assert client.post(PATH, headers={'Authorization': 'Bearer test-operator'}, json={}).status_code == 401
+    assert client.get('/api/groups', headers=AUTH).status_code == 401
+    assert client.post('/api/groups', headers=AUTH, json=dict(platform='qq', version=1, groups=[])).status_code == 401
+    assert post(client, device_id='unknown').status_code == 403
+    monkeypatch.setattr(settings(), 'collector_token', SecretStr('too-short'))
+    assert post(client).status_code == 503
+    monkeypatch.setattr(settings(), 'collector_token', SecretStr(settings().reviewer_token))
+    with pytest.raises(RuntimeError, match='独立令牌'), TestClient(app):
+        pass
+
+
+def test_invalid_batch_is_bounded_and_never_echoes_content(client):
+    assert client.post(PATH, headers=AUTH, content=b'0' * (MAX_BYTES + 1)).status_code == 413
+    for fields in [dict(command='send'), dict(platform='telegram_reader'), dict(groups=GROUPS * 2),
+                   dict(messages=[MSG] * 101), dict(cursor=True), dict(cursor=-1),
+                   dict(messages=[dict(MSG, body='private\x00')]),
+                   dict(messages=[dict(MSG, body='private', published='2026-12-01T10:00:00')])]:
+        response = post(client, **fields)
+        assert response.status_code == 422
+        assert 'private' not in response.text
+    with Session() as s:
+        assert not s.scalar(select(Bridge))
+
+
+def test_no_gateway_selection_inheritance_or_cross_account_checkpoint(client):
+    with Session.begin() as s:
+        old = bridge(s, 'qq')
+        old.account, old.groups, old.selected, old.cursors = 'me', {'g': {'name': '模拟群'}}, ['g'], {'g': 10}
+    assert post(client, cursor=1, messages=[MSG]).status_code == 409
+    assert post(client, cursor=500, reader_status='waiting').json()['selected'] == []
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert source['device_id'] == DEVICE and source['status'] == '等待目标群窗口' and source['online']
+    assert post(client, cursor=1, messages=[MSG]).status_code == 409
+    choose(client)
+    assert post(client, cursor=1, messages=[MSG]).json()['accepted'] == 1
+    assert post(client, account='other').json()['cursor'] == 0
+    assert post(client, account='other', cursor=1, messages=[MSG]).status_code == 409
+    assert post(client, cursor=2, messages=[MSG]).status_code == 409
+    back = post(client).json()
+    assert back['selected'] == [] and back['cursor'] == 1
+
+
+@pytest.mark.parametrize(('platform', 'source'), [('qq', 'qq'), ('wechat', 'wechat'), ('telegram', 'telegram_reader')])
+def test_replay_dedup_attribution_and_bot_separation(client, platform, source):
+    with Session.begin() as s:
+        bot = bridge(s, 'telegram')
+        bot.account, bot.cursors = '123', {'report_status': '已提交'}
+    post(client, platform=platform).raise_for_status()
+    choose(client, source)
+    second = dict(MSG, id='m2', reply_to='m1', body='bearer mock-secret')
+    batch = dict(platform=platform, cursor=2**32, messages=[MSG, second, MSG])
+    first = post(client, **batch).json()
+    assert first['accepted'] == 2 and first['duplicates'] == 1
+    assert post(client, **batch).json() == first | dict(accepted=0, duplicates=3)
+    assert post(client, **dict(batch, messages=[MSG])).status_code == 409
+    assert post(client, **dict(batch, cursor=1)).status_code == 409
+    assert post(client, **dict(batch, cursor=2**32 + 1)).json()['duplicates'] == 3
+    dashboard = client.get('/api/groups').json()['sources']
+    assert dashboard[source]['stats']['g']['pending'] == 2
+    assert dashboard['telegram']['bound'] and dashboard['telegram']['report'] == '已提交'
+    with Session() as s:
+        key = message_key(source, 'me', 'g', 'm2')
+        row = s.get(Inbox, key)
+        assert row.name == '模拟群' and row.sender == 'member' and row.body == '[已隐藏密钥]'
+        assert row.published == '2026-12-01T10:00:00+00:00'
+        assert s.get(ReplyLink, key).parent == message_key(source, 'me', 'g', 'm1')
+        events = list(s.scalars(select(Event).filter_by(kind='collector_ingest')))
+        assert len(events) == 2
+        assert 'mock-secret' not in str(events[0].detail) and 'hello' not in str(events[0].detail)
+
+
+def test_failed_batch_atomic_and_stale_groups_cannot_restore_selection(client):
+    post(client).raise_for_status()
+    choose(client)
+    for other in [dict(MSG, room='other'), dict(MSG, sender='me'), dict(MSG, body='changed')]:
+        assert post(client, messages=[MSG, other], cursor=2).status_code == 409
+    with Session() as s:
+        assert not s.scalar(select(Inbox)) and not s.scalar(select(Checkpoint))
+    assert post(client, groups=GROUPS[1:]).json()['selected'] == []
+    assert post(client, messages=[MSG], cursor=2).status_code == 409
+    assert post(client).json()['selected'] == []
+
+
+def test_renamed_room_needs_fresh_approval(client):
+    post(client).raise_for_status()
+    choose(client)
+    assert post(client, groups=[dict(id='g', name='新群名')]).json()['selected'] == []
+    assert post(client, cursor=1, messages=[MSG]).status_code == 409
+
+
+def test_concurrent_retries_commit_once(client):
+    post(client).raise_for_status()
+    choose(client)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: post(client, cursor=1, messages=[MSG]).json(), range(2)))
+    assert sorted(r['accepted'] for r in results) == [0, 1]
+    assert post(client).json()['cursor'] == 1

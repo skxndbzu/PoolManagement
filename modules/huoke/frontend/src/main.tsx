@@ -54,7 +54,9 @@ const link = (url: string, label = "查看原文 ↗") =>
     <span>链接不可用</span>
   );
 
-const towerEntry = import.meta.env.BASE_URL === '/huoke/' && location.pathname === '/huoke/embed';
+// A local demo uses the workbench's own authentication and never forwards Java credentials.
+const towerEntry = import.meta.env.BASE_URL === '/huoke/' && location.pathname === '/huoke/embed'
+  && new URLSearchParams(location.search).get("auth") !== "local";
 
 function App() {
   const [tower, setTower] = useState<boolean | null>(towerEntry ? true : null);

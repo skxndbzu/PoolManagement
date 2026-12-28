@@ -2,6 +2,14 @@
 
 青鸟塔台仓库是获客代码的维护入口。Java 塔台保留原有号池功能；获客源码和测试位于 `modules/huoke/`，运行在独立 Python 进程，不与塔台共用数据库。导入来源为 `skxndbzu/huoke` 的 `c9d16e445dc3a9117f5b64850ccee3528645496a`，导入前与旧 staging 的后端和前端及测试源码对照。
 
+## 运营增长与群聊获客
+
+Windows 单机安装、模拟联调和账号安全检查见[采集器说明](../integrations/windows-collector/README.md)。默认不开任何真实读取。旧协议网关、二维码登录、接收线程、旧社交适配和选群权限已停用。不能将旧网关或旧 worker 作为回退方案。告警期间保持账号自动操作暂停。
+
+设备通过 HTTPS POST `/huoke/api/groups/ingest` 上报，Bearer 设备令牌与工作台权限相互隔离。当前每个服务实例配置一个设备，每个平台一个活动账号。空消息批次更新状态与群目录，返回已选群及服务端游标。只有项目所有者能在工作台选群。非空批次按设备、平台和账号推进游标，平台、账号、群、消息 ID 生成幂等键。只有本机允许且工作台选中的群可以入库。设备更换、账号变化和群改名后需要重新核对。消息、回复关系与游标同事务写入，审计中记录数量，不包含消息正文。
+
+新环境先用 `python -m app.db` 创建检查点表。生产环境须保留已有塔台 SSO，单独为 ingest 配置 HTTPS 入口，保留设备 Authorization，禁止信任客户端传入的塔台身份头。原始 Compose 仅提供本机 HTTP 隔离预览，真实采集不要发往该 HTTP 地址。不要用仓库的演示鉴权覆盖线上 SSO。未配置设备凭据时 API 拒绝上传。AI 与官方 Telegram Bot 在独立的 huoke-groups 进程中运行，未配置 TG_TOKEN 时不会发送通知。个人账号读取使用 telegram_reader，Bot 绑定使用 telegram。群聊只手动跟进。
+
 ## 本地验收
 
 此 Compose **仅用于隔离预览**。塔台用 demo 数据，获客用独立的新 PostgreSQL 和 Redis 卷，网关只绑定 `127.0.0.1`。需要 Docker Compose v2 和 OpenSSL。在仓库根目录执行：

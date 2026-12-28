@@ -1,0 +1,36 @@
+{
+  "sources": [
+    {
+      "platform": "qq",
+      "enabled": false,
+      "account": "qq-test",
+      "executable": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe",
+      "groups": [
+        {"id": "qq-test-1", "name": "QQ测试一群"},
+        {"id": "qq-test-2", "name": "QQ测试二群"}
+      ]
+    },
+    {
+      "platform": "wechat",
+      "enabled": false,
+      "account": "wx-test",
+      "executable": "D:\\weichat\\Weixin\\Weixin.exe",
+      "window_size": [1200, 800],
+      "chat_box": [370, 8, 1030, 625],
+      "title_height": 65,
+      "incoming_x_max": 120,
+      "groups": [
+        {"id": "wx-test-1", "name": "微信测试一群"},
+        {"id": "wx-test-2", "name": "微信测试二群"}
+      ]
+    },
+    {
+      "platform": "telegram",
+      "enabled": false,
+      "account": "123456789",
+      "groups": [
+        {"id": "-1001234567890", "name": "Telegram 测试群"}
+      ]
+    }
+  ]
+}

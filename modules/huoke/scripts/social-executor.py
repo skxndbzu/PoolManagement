@@ -2,7 +2,6 @@
 import argparse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import hashlib
 import json
 import math
 import os
@@ -16,8 +15,8 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'backend'))
 import httpx
-from app.social_adapters import (FEEDS, feed_items, qq_items, v2ex_author_replies, v2ex_profile,
-                                 xhs_items, wechat_items, AdapterError, V2EXProfile)
+from app.social_adapters import (FEEDS, feed_items, v2ex_author_replies, v2ex_profile,
+                                 xhs_items, AdapterError, V2EXProfile)
 
 PROJECT_TUNNEL = 'http://127.0.0.1:18081'
 WORKBENCH_RETRY_SECONDS = 30
@@ -158,11 +157,10 @@ def ssh_operator_token(platform, loop):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--platform', choices=['qq', 'wechat', 'xiaohongshu', *FEEDS], required=True)
+    parser.add_argument('--platform', choices=['xiaohongshu', *FEEDS], required=True)
     parser.add_argument('--server', default=PROJECT_TUNNEL)
     parser.add_argument('--bridge', default='')
     parser.add_argument('--feed-proxy', help='Loopback HTTP proxy for a public feed reader')
-    parser.add_argument('--wechat-source', help='Pinned upstream xiaoli_desktop directory; imports wx_backend only')
     parser.add_argument('--loop', action='store_true')
     parser.add_argument('--ssh-operator', action='store_true', help='Fetch only OPERATOR_TOKEN using authorized SSH')
     args = parser.parse_args()
@@ -171,7 +169,7 @@ def main():
         if args.platform not in FEEDS or not proxy or int(proxy[1]) > 65535:
             parser.error('--feed-proxy requires a public feed and http://127.0.0.1:PORT')
     server = private_url(args.server)
-    bridge = private_url(args.bridge or ('http://127.0.0.1:' + ('3010' if args.platform == 'qq' else '18060')))
+    bridge = private_url(args.bridge or 'http://127.0.0.1:18060')
     if args.ssh_operator and server != PROJECT_TUNNEL:
         parser.error('--ssh-operator requires the project SSH tunnel at ' + PROJECT_TUNNEL)
     folder = ROOT / '.local' / 'social-executor'
@@ -191,10 +189,9 @@ def main():
         raise SystemExit('Set HUOKE_OPERATOR_TOKEN or use --ssh-operator with an SSH tunnel')
     path = folder / (args.platform + '.json')
     state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-    bridge_token = os.environ.get('HUOKE_QQ_TOKEN' if args.platform == 'qq' else 'HUOKE_XHS_TOKEN', '') if args.platform in ('qq','xiaohongshu') else ''
+    bridge_token = os.environ.get('HUOKE_XHS_TOKEN', '') if args.platform == 'xiaohongshu' else ''
     bridge_headers = {'Authorization': 'Bearer ' + bridge_token} if bridge_token else {}
-    backend = None
-    interval = 60 if args.platform in ('qq', 'wechat') else 3600
+    interval = 3600
     with httpx.Client(base_url=server, headers={'Authorization': 'Bearer ' + token}, timeout=30, follow_redirects=False, trust_env=False) as api, \
             httpx.Client(timeout=45, headers=bridge_headers, follow_redirects=False,
                          proxy=args.feed_proxy, trust_env=args.platform in FEEDS and not args.feed_proxy) as reader:
@@ -208,27 +205,14 @@ def main():
                 if not config['enabled']:
                     print(json.dumps({'platform': args.platform, 'status': 'disabled'}), flush=True)
                 else:
-                    scope = hashlib.sha256(json.dumps([config['account'], config['conversations']], sort_keys=True).encode()).hexdigest()
-                    cursors = state.get('cursors', {}) if state.get('scope') == scope else {}
                     pending = state.get('pending')
                     if pending and pending['version'] != config['version']:
                         pending = None
                     if not pending:
                         connecting_to_workbench = False
-                        next_cursors = cursors
                         feed_failures = {}
-                        if args.platform == 'qq':
-                            items, next_cursors = qq_items(reader, bridge, config['account'], config['conversations'], cursors)
-                        elif args.platform == 'xiaohongshu':
+                        if args.platform == 'xiaohongshu':
                             items = xhs_items(reader, bridge, config['queries'])
-                        elif args.platform == 'wechat':
-                            if not args.wechat_source:
-                                raise AdapterError('wechat_backend_not_installed')
-                            if backend is None:
-                                sys.path.insert(0, str(Path(args.wechat_source).resolve()))
-                                from wx_backend import create_backend
-                                backend = create_backend('visual')
-                            items = wechat_items(backend, config['account'], config['conversations'])
                         elif args.platform == 'v2ex':
                             items = feed_items(args.platform, reader, network_failures=feed_failures)
                         else:
@@ -236,7 +220,7 @@ def main():
                         pending = {'version': config['version'], 'mode': 'executor', 'items': [x.model_dump() for x in items]}
                         if feed_failures:
                             pending['feed_failures'] = feed_failures
-                        state = {'scope': scope, 'cursors': cursors, 'next_cursors': next_cursors, 'pending': pending}
+                        state = {'pending': pending}
                         save_state(path, state)
                     connecting_to_workbench = True
                     totals = {'listed': 0, 'new_leads': 0, 'filtered': 0, 'cache_hits': 0}
@@ -249,7 +233,7 @@ def main():
                         result = response.json()
                         for k in totals:
                             totals[k] += result.get(k, 0)
-                    state = {'scope': scope, 'cursors': state.get('next_cursors', cursors)}
+                    state = {}
                     save_state(path, state)
                     failures = pending.get('feed_failures', {})
                     print(json.dumps({'platform': args.platform, 'status': 'partial' if failures else 'success',
@@ -286,8 +270,6 @@ def main():
             if not args.loop:
                 break
             wait_until_next_poll(delay)
-    if backend:
-        backend.close()
 
 
 if __name__ == '__main__':

@@ -1,0 +1,167 @@
+"""Outbound-only collector protocol. Only an owner can change the selected rooms."""
+import hashlib
+import json
+import re
+import secrets
+from datetime import timezone
+from typing import Annotated, Literal
+
+from fastapi import Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import AwareDatetime, Field, StringConstraints, ValidationError
+from sqlalchemy import BigInteger, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Mapped, mapped_column
+from starlette.concurrency import run_in_threadpool
+
+from .config import settings
+from .db import Base, Session, event, now
+from .group_inbox import Bridge, Inbox, ReplyLink, bridge
+from .schemas import Strict
+
+
+class Checkpoint(Base):
+    __tablename__ = 'group_collector_checkpoints'
+    device: Mapped[str] = mapped_column(primary_key=True)
+    platform: Mapped[str] = mapped_column(primary_key=True)
+    account: Mapped[str] = mapped_column(primary_key=True)
+    cursor: Mapped[int] = mapped_column(BigInteger)
+    fingerprint: Mapped[str]
+
+
+Identifier = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r'^[^\x00-\x1f\x7f]+$', strip_whitespace=True)]
+Label = Annotated[str, StringConstraints(min_length=1, max_length=256, pattern=r'^[^\x00]+$', strip_whitespace=True)]
+STATUS = {'ready': '只读就绪', 'waiting': '等待目标群窗口', 'error': '读取不可用'}
+MAX_BYTES = 4 * 1024 * 1024
+
+
+class Room(Strict):
+    id: Identifier
+    name: Label
+
+
+class Message(Strict):
+    id: Identifier
+    room: Identifier
+    sender: Identifier
+    label: Label
+    body: Annotated[str, StringConstraints(min_length=1, max_length=4000, pattern=r'^[^\x00]+$', strip_whitespace=True)]
+    published: AwareDatetime
+    reply_to: Identifier | None = None
+
+
+class Batch(Strict):
+    device_id: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,64}$')
+    platform: Literal['qq', 'wechat', 'telegram']
+    account: Identifier
+    groups: list[Room] = Field(max_length=500)
+    reader_status: Literal['ready', 'waiting', 'error'] = 'ready'
+    cursor: int = Field(strict=True, ge=0, le=2**63 - 1)
+    messages: list[Message] = Field(max_length=100)
+
+
+def message_key(platform, account, room, mid):
+    # Preserve the existing Inbox and ReplyLink key format across the cutover.
+    raw = json.dumps([platform, account, room, mid], ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def redact(value):
+    return re.sub(r'(?i)(?:sk-[\w-]{12,}|\d{8,11}:[\w-]{35}|bearer\s+\S+)', '[已隐藏密钥]', value)
+
+
+def append_messages(s, source, data):
+    selected = set(source.selected).intersection(source.groups)
+    unique = {}
+    for msg in data.messages:
+        if msg.room not in selected or msg.sender == data.account:
+            raise HTTPException(409, '仅接收已选群的其他成员消息')
+        key = message_key(source.name, data.account, msg.room, msg.id)
+        if key in unique and unique[key] != msg:
+            raise HTTPException(409, '批次内相同消息标识对应不同内容')
+        unique[key] = msg
+    existing = set(s.scalars(select(Inbox.key).where(Inbox.key.in_(unique.keys()))))
+    for key, msg in unique.items():
+        if key in existing:
+            continue
+        s.add(Inbox(key=key, platform=source.name, account=data.account, room=msg.room,
+                    name=source.groups[msg.room]['name'], sender=msg.sender, label=redact(msg.label),
+                    body=redact(msg.body), published=msg.published.astimezone(timezone.utc).isoformat()))
+        if msg.reply_to:
+            parent = message_key(source.name, data.account, msg.room, msg.reply_to)
+            s.add(ReplyLink(key=key, parent=parent))
+    return len(unique) - len(existing)
+
+
+def persist(data):
+    # The existing 'telegram' row belongs exclusively to Bot pairing and reports.
+    platform = 'telegram_reader' if data.platform == 'telegram' else data.platform
+    with Session.begin() as s:
+        # Serialize initial discovery as well as updates and owner selection.
+        if s.get_bind().dialect.name == 'sqlite':
+            s.execute(text('BEGIN IMMEDIATE'))
+        else:
+            s.execute(insert(Bridge).values(name=platform).on_conflict_do_nothing())
+        source = bridge(s, platform)
+        same_source = source.cursors.get('_device') == data.device_id and source.account == data.account
+        checkpoint = s.get(Checkpoint, (data.device_id, platform, data.account))
+        cursor = checkpoint.cursor if checkpoint else 0
+        accepted = 0
+        if not data.messages:
+            # Only discovery/heartbeat changes the catalog. Retrying a spooled
+            # message must never restore a stale room list or an old selection.
+            groups = {room.id: {'name': redact(room.name)} for room in data.groups}
+            if len(groups) != len(data.groups):
+                raise HTTPException(422, '群标识重复')
+            if not same_source or groups != source.groups:
+                source.selected = [r for r in source.selected if r in groups
+                                   and groups[r] == source.groups.get(r)] if same_source else []
+                source.account, source.cursors = data.account, {'_device': data.device_id}
+                source.groups = groups
+                source.version += 1
+                event(s, 'collector_discovery', platform, device=data.device_id, count=len(groups))
+            source.status = STATUS[data.reader_status]
+        else:
+            if not same_source:
+                raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
+            raw = json.dumps([m.model_dump(mode='json') for m in data.messages], ensure_ascii=False)
+            fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+            if data.cursor <= cursor:
+                if not checkpoint or data.cursor != cursor or checkpoint.fingerprint != fingerprint:
+                    raise HTTPException(409, '游标回退或批次冲突，请核对本地暂存')
+            else:
+                accepted = append_messages(s, source, data)
+                cursor = data.cursor
+                if not checkpoint:
+                    checkpoint = Checkpoint(device=data.device_id, platform=platform, account=data.account)
+                    s.add(checkpoint)
+                checkpoint.cursor, checkpoint.fingerprint = cursor, fingerprint
+                event(s, 'collector_ingest', platform, device=data.device_id, cursor=cursor,
+                      accepted=accepted, duplicates=len(data.messages) - accepted)
+        source.checked = now()
+        return dict(cursor=cursor, selected=source.selected, version=source.version,
+                    accepted=accepted, duplicates=len(data.messages) - accepted)
+
+
+def register_ingest(app):
+    @app.post('/api/groups/ingest')
+    async def ingest(request: Request, auth: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False))):
+        cfg = settings()
+        token = cfg.collector_token.get_secret_value()
+        if not cfg.collector_device_id or len(token) < 32 or token in (cfg.operator_token, cfg.reviewer_token):
+            raise HTTPException(503, '尚未配置独立采集设备')
+        if not auth or not secrets.compare_digest(auth.credentials.encode(), token.encode()):
+            raise HTTPException(401, '设备令牌无效')
+        # Authenticate and bound bytes before parsing. Never echo submitted messages.
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_BYTES:
+                raise HTTPException(413, '采集批次过大')
+            body.extend(chunk)
+        try:
+            data = Batch.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, '群列表、游标或消息格式有误') from None
+        if data.device_id != cfg.collector_device_id:
+            raise HTTPException(403, '设备标识不符')
+        return await run_in_threadpool(persist, data)

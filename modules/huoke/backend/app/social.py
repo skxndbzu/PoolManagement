@@ -14,7 +14,7 @@ from .db import (Session, SourcePolicy, SourceItem, ChannelRun, Lead, LeadMarket
 from .pipeline import clean, classify, fingerprint
 from .prospecting import intent, VERSION_TRIAGE
 from .market import refresh_market
-from .contact_discovery import extract_contacts, extract_contact_text, save_candidate
+from .contact_discovery import extract_contacts, extract_contact_text
 from .social_adapters import (CATALOG, HOSTS, Capture, V2EXAuthorReply, V2EXProfile, V2EX_USERNAME, V2EX_FEED_NODES,
                               feed_items, gitee_items, gitee_issue_url, validate_url)
 from .config import settings
@@ -84,24 +84,12 @@ def lead_has_v2ex_author(lead):
             and re.fullmatch(V2EX_USERNAME, lead.author or ''))
 
 
-def validate_capture(platform, item, options):
-    if platform in ('qq', 'wechat'):
-        if not options.get('account') or item.account != options['account']:
-            raise ValueError('采集账号与已保存配置不一致')
-        if item.conversation not in options.get('conversations', []):
-            raise ValueError('会话不在所选采集范围')
-        if item.url:
-            raise ValueError('聊天记录没有公开原帖链接，请留空')
-        if platform == 'qq' and (not item.sender_id.isdigit() or not item.identity_verified):
-            raise ValueError('QQ 采集需要平台发言者 ID')
-        if platform == 'wechat' and item.identity_verified:
-            raise ValueError('OCR 不提供已核实的平台身份')
-    else:
-        validate_url(platform, item.url)
-        if platform == 'gitee':
-            gitee_issue_url(item.url)
-        if item.account or item.conversation or item.identity_verified:
-            raise ValueError('公开内容不能声明登录账号或已核实联系人')
+def validate_capture(platform, item):
+    validate_url(platform, item.url)
+    if platform == 'gitee':
+        gitee_issue_url(item.url)
+    if item.account or item.conversation or item.identity_verified:
+        raise ValueError('公开内容不能声明登录账号或已核实联系人')
     if item.published_at and datetime.fromisoformat(item.published_at) > datetime.now(timezone.utc) + timedelta(minutes=5):
         raise ValueError('原文发布时间不能在未来')
 
@@ -114,7 +102,7 @@ def ingest(s, platform, items, options, provenance):
     excluded = [word.casefold() for word in options['exclude']]
     samples = {reason: [] for reason in FILTER_REVIEW_ORDER}
     for item in items:
-        validate_capture(platform, item, options)
+        validate_capture(platform, item)
     if platform == 'nodeseek' and provenance in ('executor', 'server_feed'):
         # Count dated feed entries before filtering and cache lookup.
         published = [datetime.fromisoformat(item.published_at) for item in items if item.published_at]
@@ -162,9 +150,7 @@ def ingest(s, platform, items, options, provenance):
                 samples[reason].append({'title': title[:160], 'url': url, 'reason': reason})
             continue
         lead = s.scalar(select(Lead).where(Lead.source_key == key))
-        # Unknown OCR labels never become a cross-conversation identity.
-        author = ((item.sender_id if item.sender_id else item.author) if platform != 'wechat'
-                  else item.author[:100] + ' [OCR:' + fingerprint(item.account + item.conversation)[:12] + ']')
+        author = item.sender_id or item.author
         analysis = classify(text)
         analysis.update(version=VERSION, next_action='核实原始需求、发言者与联系入口；采集不代表允许联系')
         if lead:
@@ -189,12 +175,7 @@ def ingest(s, platform, items, options, provenance):
         evidence.account, evidence.conversation = item.account, item.conversation
         evidence.sender_id, evidence.sender_label = item.sender_id, item.author
         evidence.identity_verified, evidence.captured_at = item.identity_verified, now()
-        # No invented public URL for private chats. Candidate identities do not become verified contacts.
-        if item.url:
-            extract_contacts(s, lead)
-        if platform == 'qq':
-            save_candidate(s, lead, 'qq', item.sender_id, '',
-                           f'授权账号 {item.account}，会话 {item.conversation}，消息 {item.event_id} 的平台发送者 ID；联系许可与私聊可达性未核实', 'authorized_chat')
+        extract_contacts(s, lead)
         refresh_market(s, lead)
     stats['filtered_samples'] = [
         group[index] for index in range(FILTER_SAMPLE_LIMIT)
@@ -467,7 +448,7 @@ def register_social(app, role, reviewer):
                 routes = [feed_route(s, platform, mode, checked_at) for mode in ('server_feed', 'executor')] if platform in {'v2ex', 'nodeseek', 'linuxdo'} else []
                 # Keep samples available after subsequent empty or all-cache runs.
                 samples = None
-                if platform not in {'qq', 'wechat'} and (not routes or (latest and latest.status == 'imported')):
+                if not routes or (latest and latest.status == 'imported'):
                     sample_runs = runs.where(ChannelRun.status == 'imported') if routes else runs
                     samples = screening_batch(s, sample_runs, latest)
                 result.append({'platform': platform, **spec, 'version': p.version, 'enabled': p.enabled, **p.options,
@@ -483,11 +464,7 @@ def register_social(app, role, reviewer):
         words = data.queries + data.exclude + data.conversations
         if any(not x.strip() or len(x) > 200 or '\n' in x or '\r' in x for x in words):
             raise HTTPException(422, '关键词/会话不能为空，每行最多 200 字')
-        if platform in ('qq', 'wechat') and data.enabled and (not data.account.strip() or not data.conversations):
-            raise HTTPException(422, '启用前请填写采集账号和允许读取的会话')
-        if platform == 'qq' and (any(not re.fullmatch(r'(friend|group):[0-9]{4,20}', x) for x in data.conversations) or (data.account and not data.account.isdigit())):
-            raise HTTPException(422, 'QQ 账号填写数字；会话格式 group:群号 或 friend:QQ号')
-        if platform not in ('qq', 'wechat') and (data.account or data.conversations):
+        if data.account or data.conversations:
             raise HTTPException(422, '此渠道不使用聊天账号和会话范围')
         with Session.begin() as s:
             locked_control(s)

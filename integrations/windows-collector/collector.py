@@ -1,0 +1,279 @@
+"""Outbound-only Windows reader. Demo mode never imports client libraries."""
+import argparse
+import asyncio
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import ssl
+import sys
+from urllib.parse import urlsplit
+
+PLATFORMS = ("qq", "wechat", "telegram")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()[:32]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def clean(value, limit):
+    if not isinstance(value, str) or not 0 < len(value) <= limit or value.strip() != value or "\x00" in value:
+        raise ValueError("invalid text")
+    return value
+
+
+def validate(source):
+    if source.get("enabled") is not True or source["platform"] not in PLATFORMS:
+        raise ValueError("source disabled or unknown")
+    clean(source["account"], 128)
+    rooms = source["groups"]
+    if not isinstance(rooms, list) or not 1 <= len(rooms) <= 500:
+        raise ValueError("missing allowlist")
+    ids, names = set(), set()
+    for room in rooms:
+        if set(room) != {"id", "name"}:
+            raise ValueError("invalid room schema")
+        rid = clean(room["id"], 128)
+        if source["platform"] == "telegram" and not re.fullmatch(r"-[1-9][0-9]{1,18}", rid):
+            raise ValueError("expected Telegram group ID")
+        ids.add(rid)
+        names.add("".join(clean(room["name"], 256).split()))
+    if len(ids) != len(rooms) or len(names) != len(rooms):
+        raise ValueError("ambiguous allowlist")
+    return ids
+
+
+class Ingest:
+    def __init__(self, demo):
+        self.device = os.environ["COLLECTOR_DEVICE_ID"]
+        self.token = os.environ["COLLECTOR_TOKEN"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.device) or len(self.token) < 32:
+            raise ValueError("device credentials")
+        self.endpoint = os.environ["COLLECTOR_ENDPOINT"]
+        url = urlsplit(self.endpoint)
+        if (not url.hostname or url.username is not None or url.query or url.fragment or
+                url.path not in ("/huoke/api/groups/ingest", "/api/groups/ingest")):
+            raise ValueError("invalid ingest URL")
+        self.url = url
+        if demo and (url.hostname not in ("127.0.0.1", "::1") or self.device != "windows-preview"):
+            raise ValueError("demo requires an isolated loopback preview")
+        if not demo and self.device == "windows-preview":
+            raise ValueError("preview credentials cannot read real accounts")
+        if url.scheme == "https":
+            self.context = ssl.create_default_context(cafile=os.getenv("COLLECTOR_CA_FILE") or None)
+        elif demo and url.scheme == "http" and url.hostname in ("127.0.0.1", "::1"):
+            self.context = None
+        else:
+            raise ValueError("HTTPS required")
+
+    def post(self, data):
+        # No redirect handling: the device credential stays on the configured host.
+        u = self.url
+        if self.context is not None:
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=12, context=self.context)
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=12)
+        try:
+            body = json.dumps(dict(data, device_id=self.device), ensure_ascii=False).encode()
+            conn.request("POST", u.path, body, {
+                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+            result = conn.getresponse()
+            if result.status >= 500:
+                raise ConnectionError(f"ingest {result.status}")
+            if result.status != 200:
+                raise PermissionError(f"ingest {result.status}")
+            reply = json.loads(result.read(256 * 1024))
+            if type(reply["cursor"]) is not int or reply["cursor"] < 0 or not isinstance(reply["selected"], list):
+                raise ValueError("invalid receipt")
+            return reply
+        finally:
+            conn.close()
+
+
+class Spool:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            PRAGMA secure_delete=ON;
+            CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS queue (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                room TEXT NOT NULL, mid TEXT NOT NULL, payload TEXT NOT NULL,
+                UNIQUE(room, mid)
+            );
+        """)
+
+    def get(self, key, fallback=None):
+        row = self.db.execute("SELECT v FROM state WHERE k=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else fallback
+
+    def set(self, key, value):
+        self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(value)))
+
+    def append(self, room, events, checkpoint):
+        # A crash may lose an entire poll, but can never advance past unqueued events.
+        with self.db:
+            for event in events:
+                if event["room"] != room:
+                    raise ValueError("wrong room")
+                self.db.execute("INSERT OR IGNORE INTO queue(room,mid,payload) VALUES(?,?,?)",
+                                (room, event["id"], json.dumps(event, ensure_ascii=False)))
+            self.set("last:" + room, checkpoint)
+
+    def batch(self, selected):
+        if not selected:
+            return [], []
+        slots = ",".join("?" for _ in selected)
+        rows = self.db.execute(f"SELECT seq,payload FROM queue WHERE room IN ({slots}) ORDER BY seq LIMIT 50",
+                               sorted(selected)).fetchall()
+        return [r[0] for r in rows], [json.loads(r[1]) for r in rows]
+
+    def ack(self, ids):
+        with self.db:
+            self.db.executemany("DELETE FROM queue WHERE seq=?", [(i,) for i in ids])
+
+    def pending(self):
+        return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
+
+
+def push(api, spool, base, selected, cursor):
+    uploaded = 0
+    # Bound each burst so one busy feed cannot starve the other platforms.
+    for _ in range(10):
+        ids, messages = spool.batch(selected)
+        if not messages:
+            break
+        # After a lost receipt the next heartbeat gives the committed cursor.
+        # Re-submission with the same message IDs is safe across process restarts.
+        cursor += 1
+        reply = api.post(dict(base, messages=messages, cursor=cursor))
+        if reply["cursor"] != cursor or reply["accepted"] + reply["duplicates"] != len(messages):
+            raise ValueError("unconfirmed receipt")
+        spool.ack(ids)
+        uploaded += reply["accepted"]
+        selected &= set(reply["selected"])
+    return uploaded
+
+
+async def cycle(api, source, spool, reader):
+    allowed = validate(source)
+    base = {k: source[k] for k in ("platform", "groups", "account")}
+    catalog = {r["id"]: r["name"] for r in source["groups"]}
+    if spool.get("catalog") != catalog:
+        # A different title under a reused ID must not inherit offline permission.
+        with spool.db:
+            spool.set("selected", [])
+            spool.set("catalog", catalog)
+    status = spool.get("status", "waiting")
+    try:
+        pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
+    except (PermissionError, ssl.SSLError):
+        with spool.db:
+            spool.set("selected", [])
+        raise
+    except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
+        pong = None
+    if pong is not None:
+        selected = allowed.intersection(pong["selected"])
+        with spool.db:
+            spool.set("selected", sorted(selected))
+    else:
+        selected = allowed.intersection(spool.get("selected", []))
+    previous = status
+    status = "waiting"
+    if selected:
+        try:
+            status = await reader(source, spool, selected)
+        except Exception as exc:
+            # Native exceptions can include message bodies or authentication data.
+            print(source["platform"], "reader error", type(exc).__name__, file=sys.stderr)
+            status = "error"
+    with spool.db:
+        spool.set("status", status)
+    accepted = 0
+    if pong is not None:
+        if status != previous:
+            pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
+            selected &= set(pong["selected"])
+            with spool.db:
+                spool.set("selected", sorted(selected))
+        accepted = push(api, spool, base, selected, pong["cursor"])
+    print(source["platform"], status, "online" if pong else "offline", "selected", len(selected),
+          "accepted", accepted, "pending", spool.pending(), flush=True)
+    return pong is not None and status != "error"
+
+
+async def demo_reader(source, spool, selected):
+    for room in selected:
+        if not spool.get("last:" + room):
+            event = dict(id="demo-v1", room=room, sender="demo", label="模拟用户",
+                         body="本地只读采集器模拟测试，无真实聊天内容。", published=now())
+            spool.append(room, [event], True)
+    return "ready"
+
+
+async def run(args):
+    if args.demo:
+        sources = [dict(platform=p, account="demo-collector", enabled=True,
+                        groups=[dict(id="-1001234567890" if p == "telegram" else "demo-" + p,
+                                     name="模拟测试群 " + p)]) for p in PLATFORMS]
+        reader = demo_reader
+    else:
+        config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+        sources = [s for s in config["sources"] if s.get("enabled") is True]
+        if not sources:
+            print("All sources disabled.")
+            return 0
+        from readers import read
+        reader = read
+    api = Ingest(args.demo)
+    folder = Path(os.environ["LOCALAPPDATA"]) / "PoolGuardCollector" / ("demo" if args.demo else "spool")
+    folder.mkdir(parents=True, exist_ok=True)
+    spools = {}
+    for source in sources:
+        validate(source)
+        platform = source["platform"]
+        if platform in spools:
+            raise ValueError("duplicate platform")
+        identity = digest([api.endpoint, api.device, platform, source["account"]])
+        spools[platform] = Spool(folder / f"{identity}.sqlite")
+    try:
+        while True:
+            ok = True
+            for source in sources:
+                platform = source["platform"]
+                try:
+                    ok &= await cycle(api, source, spools[platform], reader)
+                except Exception as exc:
+                    detail = str(exc) if isinstance(exc, PermissionError) and str(exc).startswith("ingest ") else ""
+                    print(platform, type(exc).__name__, detail, file=sys.stderr)
+                    ok = False
+            if args.once or args.demo:
+                return 0 if ok else 1
+            await asyncio.sleep(15)
+    finally:
+        for spool in spools.values():
+            spool.db.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--demo", action="store_true", help="synthetic fixtures only, single cycle")
+    mode.add_argument("--config", type=Path, help="local JSON allowlist")
+    parser.add_argument("--once", action="store_true")
+    try:
+        sys.exit(asyncio.run(run(parser.parse_args())))
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        print("Collector configuration or storage error:", type(exc).__name__, file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,48 @@
+# Windows 只读群聊采集器
+
+告警期间保持所有真实来源关闭。先从手机 QQ 和微信的账号安全页面核对登录设备、第三方授权和异常提醒，移除不认识的会话，验证只在官方客户端完成。不要恢复旧网关。不要向他人提供验证码、会话文件或令牌。
+
+## 已安装的隔离预览
+
+在仓库根目录的 PowerShell 中运行。凭据由 Windows DPAPI 绑定到当前用户，复制命令会覆盖剪贴板，用完后请清空。
+
+```powershell
+.\deploy\huoke-local.ps1 copy-admin
+# 打开 http://127.0.0.1:19090/#huoke ，账号 admin，粘贴密码
+.\deploy\huoke-local.ps1 copy-owner
+# 在获客工作台选择「首次使用 / 令牌登录」，粘贴工作台令牌
+.\deploy\huoke-local.ps1 demo
+# 如需复测，在隔离库执行三平台模拟选群、入库、重复运行校验
+.\deploy\huoke-local.ps1 check
+```
+
+另有 `stop` 和 `start` 命令。预览没有自启动项。Java 演示端口 18090、工作台网关 19090 和只接收 HTTPS 的 19443 均只监听 127.0.0.1。设备仅信任预览专用证书，不修改系统证书库。模拟器单次运行后退出，120 秒无心跳会显示离线。演示库在 `%LOCALAPPDATA%\PoolGuardCollector\preview`，不启动 AI 或通知进程，不连接生产数据库。演示凭据不能开启真实读取。预览命令只用于测试数据。
+
+## 重建本机预览
+
+需要 Python 3.12、Node、JDK 17、Maven、Chrome。可用 PREVIEW_JAVA 指定 java.exe。先按项目构建 Java 塔台前端和 JAR，再执行以下命令。
+
+```powershell
+$dir = "$env:LOCALAPPDATA\PoolGuardCollector"
+py -3.12 -m venv "$dir\venv"
+& "$dir\venv\Scripts\python.exe" -m pip install -r integrations/windows-collector/requirements.txt -r modules/huoke/backend/requirements.lock pywin32==312 cryptography==51.0.1 playwright==1.66.1
+Push-Location modules/huoke/frontend
+$env:HUOKE_UI_BASE='/huoke/'
+npm ci
+npm run build
+Pop-Location
+.\deploy\huoke-local.ps1 start
+.\deploy\huoke-local.ps1 check
+```
+
+## 仅在获准使用测试号之后
+
+> **前台限制：** QQ 和微信 reader 只读取当前前台的群窗口。采集器不会激活、置顶、切换窗口或遍历群；窗口最小化、被遮挡或切到其他会话时会等待或漏读。需要同时在同一台电脑做其他工作时，请使用独立 Windows 环境，或另行评估后台只读方案。真实采集联调时也不要留下会定时激活窗口的辅助脚本。
+
+1. 将 `config.example.json` 复制到仓库外的配置文件。每平台仅一个账号，明确填写长期唯一账号别名、群标识与精确群名。不要跨群复用 ID。QQ 和微信不会自动核实当前登录账号，切换账号、群改名或遇同名联系人时先停采，再更换对应配置并核对。不要启用告警账号。
+2. 在独立测试环境的 huoke web 和采集进程环境配置相同的 `COLLECTOR_DEVICE_ID` 和独立强随机 `COLLECTOR_TOKEN`，至少 32 字符。只给采集器配置 `COLLECTOR_ENDPOINT=https://你的测试域名/huoke/api/groups/ingest`。私有 CA 可指定 `COLLECTOR_CA_FILE`。禁止把运维、审核或机器人令牌给采集器。撤销设备时清除或轮换 web 端凭据并重启 web。采集器不监听端口。
+3. 仅对拟测试的平台设置 enabled 为 true。执行 `collector.py --config <本机配置路径> --once` 报告本机允许的群目录，在工作台「群聊获客」勾选并保存。去掉 --once 将每 15 秒轮询，Ctrl+C 停止。工作台显示的是本机允许名单，不是对客户端全部会话的枚举。选群之前不读取消息。网络中断时按最后一次成功确认的选择暂存，紧急停采请直接退出本机进程。取消选择后未确认的消息留在本机，重新选择可能补传。
+4. QQNT 9.9.37 仅使用 UIA。用户自行退出并以 `--force-renderer-accessibility` 启动官方 QQ，手动打开测试群，保持前台。仅识别匹配控件的非本人文本，不控制窗口、不点按钮。客户端布局变化可能导致读取失败。
+5. 微信 4.2.1.57 只用本机 Windows 中文 OCR。浅色模式，固定窗口大小，按像素校准 window_size、chat_box（窗口内左、上、右、下，排除会话列表与输入区）、title_height 和 incoming_x_max。仅处理标题精确匹配且带人数的群窗口。窗口遮挡、缩放、换行、滚屏或主题变化会漏读或误判。图像不落盘，不提取密钥，不读取进程内存。QQ 和微信首次观察只记录基线，后续仅抓取与旧内容重叠后的新增行。时间是观察时间，昵称、OCR 文本及发送人不能作为身份或联系授权凭证。
+6. Telegram 需要本人在本机预先授权的 Telethon 会话，环境变量为 TELEGRAM_SESSION_FILE（绝对路径的 .session 文件）、TELEGRAM_API_ID 和 TELEGRAM_API_HASH。account 填本人数字 ID，群用负数 ID。首次仅记录最新位置。通知由独立服务端 Bot 负责。不要上传个人会话文件。
+7. SQLite 暂存位于 `%LOCALAPPDATA%\PoolGuardCollector\spool`，模拟数据位于同级 demo 目录。正文以明文暂存于当前用户目录，需保护本机磁盘和访问权限。只有收到服务端确认才删除待传行，不要将库、日志或会话上传到仓库。已入库记录仍按工作台规则保留。

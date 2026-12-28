@@ -1,0 +1,320 @@
+"""Read-only readers. No simulated interaction, incoming server or command dispatcher."""
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import re
+import sys
+from uuid import uuid4
+
+from collector import digest, now
+
+ROOM = "selected"
+
+
+def use_dpi_awareness():
+    """Use physical pixels for window sizes and calibration rectangles."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except (AttributeError, OSError):
+            pass
+
+
+def foreground(executable):
+    """Match the foreground process by its full path. No process memory access."""
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user.GetForegroundWindow.restype = wintypes.HWND
+    handle = user.GetForegroundWindow()
+    if not handle:
+        return None
+    hwnd = wintypes.HWND(handle)
+    pid = wintypes.DWORD()
+    user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    process = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return None
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(path))
+        if (not kernel.QueryFullProcessImageNameW(wintypes.HANDLE(process), 0, path, ctypes.byref(size))
+                or Path(path.value) != Path(executable)):
+            return None
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(process))
+    rect = wintypes.RECT()
+    if user.GetWindowRect(hwnd, ctypes.byref(rect)) and not user.IsIconic(hwnd):
+        return handle, (rect.left, rect.top, rect.right, rect.bottom)
+    return None
+
+
+def desktop_delta(spool, room, rows):
+    """Only the suffix after an overlap with the preceding view is new.
+
+    Do not import an arbitrary transcript on first observation, scroll or loss
+    of alignment. Stable per-event IDs survive retransmission from the spool.
+    """
+    if not rows:
+        return
+    signatures = [digest(pair) for pair in rows]
+    old = spool.get("last:" + room, [])
+    start = len(rows)
+    for n in range(min(len(old), len(rows)), 0, -1):
+        if signatures[:n] == old[-n:]:
+            start = n
+            break
+    events = []
+    for label, text in rows[start:]:
+        body = text.replace("\0", "").strip()[:4000]
+        label = label.replace("\0", "").strip()[:256]
+        if body and label:
+            events.append(dict(id=uuid4().hex, room=room, sender=digest([room, label]),
+                               label=label, body=body, published=now()))
+    spool.append(room, events, signatures)
+
+
+def use_control_view():
+    """QQNT's Chromium exposes the chat tree through the Control view.
+
+    The Python UIA client defaults to RawViewWalker, which stops at the WebView
+    shell for this QQNT build. Selected/retained elements keep the provider
+    active for the duration of the read.
+    """
+    try:
+        import uiautomation.uiautomation as native
+        client = native._AutomationClient.instance()
+        client.ViewWalker = client.IUIAutomation.ControlViewWalker
+    except (ImportError, AttributeError):
+        # The offline tests and non-UIA callers provide no native client.
+        pass
+
+
+def walk(control, depth=16):
+    yield control
+    if depth:
+        for child in control.GetChildren():
+            yield from walk(child, depth - 1)
+
+
+def qq_rows(pane):
+    for bubble in walk(pane):
+        if "message" not in bubble.ClassName.split():
+            continue
+        nodes = list(walk(bubble))
+        classes = [set(node.ClassName.split()) for node in nodes]
+        if any("message-container--self" in tokens or "container--self" in tokens
+               for tokens in classes):
+            continue
+        label = next((n.Name for n in nodes if "avatar-span" in n.ClassName.split() and n.Name), None)
+        content = next((n for n in nodes if "message-content__wrapper" in n.ClassName.split()
+                        or "msg-content-container" in n.ClassName.split()), None)
+        if label and content:
+            body = "".join(n.Name for n in walk(content) if n.ControlTypeName == "TextControl")
+            if body.strip():
+                yield label, body
+
+
+def read_qq(source, spool, rooms):
+    import uiautomation as auto
+    use_dpi_awareness()
+    use_control_view()
+    target = foreground(source["executable"])
+    if not target:
+        return "waiting"
+    root = auto.ControlFromHandle(target[0])
+    header = root.ButtonControl(searchDepth=25, Compare=lambda control, depth:
+                                "chat-header__contact-name" in control.ClassName.split())
+    if not header.Exists(0, 0):
+        return "waiting"
+    name = header.Name.strip()
+    if name not in rooms:
+        return "waiting"
+    pane = root.PaneControl(searchDepth=25, Name="消息列表")
+    if not pane.Exists(0, 0):
+        return "error"
+    rows = list(qq_rows(pane))
+    if foreground(source["executable"]) != target or not header.Exists(0, 0) or header.Name.strip() != name:
+        return "waiting"
+    desktop_delta(spool, rooms[name], rows)
+    return "ready" if rows else "waiting"
+
+
+async def recognize(image):
+    from winrt.windows.globalization import Language
+    from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+    from winrt.windows.media.ocr import OcrEngine
+    from winrt.windows.storage.streams import DataWriter
+    engine = OcrEngine.try_create_from_language(Language("zh-Hans-CN"))
+    if not engine:
+        raise RuntimeError("Chinese OCR not installed")
+    with DataWriter() as writer, SoftwareBitmap(
+        BitmapPixelFormat.BGRA8, image.width, image.height, BitmapAlphaMode.IGNORE
+    ) as bitmap:
+        writer.write_bytes(image.convert("RGBA").tobytes("raw", "BGRA"))
+        bitmap.copy_from_buffer(writer.detach_buffer())
+        result = await engine.recognize_async(bitmap)
+        return [(line.text, line.words[0].bounding_rect) for line in result.lines if len(line.words)]
+
+
+def visible_area(hwnd, rect):
+    """Fail closed when another window overlaps the sampled chat area."""
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.WindowFromPoint.restype = wintypes.HWND
+    user.GetAncestor.restype = wintypes.HWND
+    x1, y1, x2, y2 = rect
+    for y in range(y1, y2, 24):
+        for x in range(x1, x2, 24):
+            top = user.WindowFromPoint(wintypes.POINT(x, y))
+            if not top or user.GetAncestor(wintypes.HWND(top), 2) != hwnd:
+                return False
+    return True
+
+
+def wechat_name(title, rooms):
+    # Reject one-to-one chats and require an exact name, ignoring OCR spacing.
+    # Windows OCR commonly reads a lowercase x as U+00D7; normalise that single
+    # visually identical substitution rather than loosening the name match.
+    normalized = "".join(title.split()).translate({ord("×"): "x"})
+    match = re.fullmatch(r"(.+)[（(][0-9]+[)）]", normalized)
+    if match:
+        target = match[1]
+        return next((room for name, room in rooms.items()
+                     if "".join(name.split()).translate({ord("×"): "x"}) == target), None)
+
+
+async def red_circle_title(image, name):
+    """Verify the leading emoji by pixels, never by dropping OCR punctuation."""
+    if not name.startswith("🔴") or len(name) < 2:
+        return False
+    from PIL import Image, ImageChops
+    rgb = image.convert("RGB")
+    r, g, b = rgb.split()
+    mask = ImageChops.subtract(r, ImageChops.lighter(g, b)).point(lambda v: 255 if v > 65 else 0)
+    bounds = mask.getbbox()
+    if not bounds:
+        return False
+    x, y, end, bottom = bounds
+    w, h = end - x, bottom - y
+    if (min(w, h) < 8 or max(w, h) > 64 or not 0.8 <= w/h <= 1.25
+            or x > rgb.width // 3 or end >= rgb.width - 20):
+        return False
+    # Reject square badges, partial markers and any text before the circle.
+    if x > 2 and rgb.crop((0, 0, x-2, rgb.height)).convert("L").getextrema()[0] < 130:
+        return False
+    shape = mask.crop(bounds)
+    if not 0.56 <= shape.histogram()[255] / (w*h) <= 0.91:
+        return False
+    if any(shape.getpixel((i, j)) for i in (0, w-1) for j in (0, h-1)):
+        return False
+    if not shape.getpixel((w//2, h//2)):
+        return False
+    # Keep a blank margin so the OCR engine can segment the first letters.
+    suffix = Image.new("RGB", (rgb.width-end+16, rgb.height), "white")
+    suffix.paste(rgb.crop((end, 0, rgb.width, rgb.height)), (16, 0))
+    for scale in (1, 2, 3):
+        view = suffix if scale == 1 else suffix.resize(
+            (suffix.width*scale, suffix.height*scale), Image.Resampling.LANCZOS)
+        lines = await recognize(view)
+        if len(lines) == 1 and wechat_name(lines[0][0], {name[1:]: ROOM}) == ROOM:
+            return True
+    return False
+
+
+async def read_wechat(source, spool, rooms):
+    from PIL import ImageGrab
+    use_dpi_awareness()
+    target = foreground(source["executable"])
+    if not target:
+        return "waiting"
+    handle, (left, top, right, bottom) = target
+    if [right - left, bottom - top] != source["window_size"]:
+        return "waiting"
+    x1, y1, x2, y2 = source["chat_box"]
+    edge = source["title_height"]
+    if not (0 <= x1 < x2 <= right-left and 0 <= y1 < y1+edge < y2 <= bottom-top):
+        raise ValueError("invalid capture area")
+    box = (left+x1, top+y1, left+x2, top+y2)
+    if not visible_area(handle, box):
+        return "waiting"
+    # Both OCR passes use the very same frame. No desktop pixels are saved.
+    frame = ImageGrab.grab(bbox=box, all_screens=True)
+    if foreground(source["executable"]) != target or not visible_area(handle, box):
+        return "waiting"
+    title_image = frame.crop((0, 0, frame.width, edge))
+    title = await recognize(title_image)
+    room = None
+    for name, room_id in rooms.items():
+        if name.startswith("🔴"):
+            if await red_circle_title(title_image, name):
+                room = room_id
+                break
+        elif len(title) == 1:
+            room = wechat_name(title[0][0], {name: room_id})
+            if room:
+                break
+    if not room:
+        return "waiting"
+    body = frame.crop((0, edge, frame.width, frame.height)).convert("RGB")
+    rows = []
+    for text, rect in await recognize(body):
+        # Light theme only. Require a left-aligned white incoming text bubble.
+        x = int(rect.x)
+        y = int(rect.y + rect.height / 2)
+        if 6 <= x <= source["incoming_x_max"] and min(body.getpixel((x - 6, y))) >= 250:
+            rows.append(("微信 OCR（发言人未知）", text))
+    desktop_delta(spool, room, rows)
+    return "ready" if rows else "waiting"
+
+
+async def read_telegram(source, spool, selected):
+    from telethon import TelegramClient, types, utils
+    session = Path(os.environ["TELEGRAM_SESSION_FILE"])
+    if not session.is_absolute() or session.suffix != ".session" or not session.is_file():
+        raise ValueError("pre-authorized local session required")
+    client = TelegramClient(str(session), int(os.environ["TELEGRAM_API_ID"]),
+                            os.environ["TELEGRAM_API_HASH"], receive_updates=False,
+                            request_retries=1, connection_retries=1, flood_sleep_threshold=0)
+    try:
+        await client.connect()
+        me = await client.get_me()
+        if not me or me.bot or str(me.id) != source["account"]:
+            raise PermissionError("unexpected Telegram account")
+        for room in sorted(selected):
+            entity = await client.get_entity(int(room))
+            if not (isinstance(entity, types.Chat) or getattr(entity, "megagroup", False)):
+                raise ValueError("not a group")
+            if str(utils.get_peer_id(entity)) != room:
+                raise ValueError("wrong room")
+            last = spool.get("last:" + room)
+            if last is None:
+                newest = await client.get_messages(entity, limit=1)
+                spool.append(room, [], newest[0].id if newest else 0)
+                continue
+            events = []
+            async for message in client.iter_messages(entity, min_id=last, reverse=True, limit=100):
+                last = max(last, message.id)
+                text = (message.raw_text or "").replace("\0", "").strip()
+                if not text or message.out or not message.sender_id or message.sender_id == me.id:
+                    continue
+                label = utils.get_display_name(message.sender) if message.sender else ""
+                event = dict(id=str(message.id), room=room, sender=str(message.sender_id),
+                             label=label.strip()[:256] or str(message.sender_id),
+                             body=text[:4000], published=message.date.isoformat())
+                if message.reply_to_msg_id:
+                    event["reply_to"] = str(message.reply_to_msg_id)
+                events.append(event)
+            spool.append(room, events, last)
+        return "ready"
+    finally:
+        await client.disconnect()
+
+
+async def read(source, spool, selected):
+    rooms = {r["name"]: r["id"] for r in source["groups"] if r["id"] in selected}
+    if source["platform"] == "qq":
+        return read_qq(source, spool, rooms)
+    if source["platform"] == "wechat":
+        return await read_wechat(source, spool, rooms)
+    return await read_telegram(source, spool, selected)

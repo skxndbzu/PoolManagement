@@ -15,6 +15,7 @@ DATA = {
                   'cost': {'estimated_usd': 0, 'unresolved_reserved_usd': 0},
                   'product': {'unknown': []}, 'integrations': {}},
     '/auth/mode': {'tower': True},
+    '/providers': [], '/providers/newapi': {'selection': {}, 'channels': [], 'version': 1},
     '/auth/status': {'password_configured': True}, '/leads': [], '/messages': [],
     '/activity': {'runs': [], 'events': []}, '/workspace/metrics': METRICS,
     '/workspace/leads': {'items': [], 'total': 0, 'sources': []},
@@ -70,13 +71,14 @@ with sync_playwright() as p:
         expect(page.get_by_role('heading', name='Linux.do')).to_be_visible()
         expect(page.get_by_role('heading', name='QQ', exact=True)).not_to_be_visible()
         page.get_by_role('button', name='社交与导入').click()
-        expect(page.get_by_role('heading', name='QQ · 旧版执行器', exact=True)).to_be_visible()
+        expect(page.get_by_role('heading', name='QQ · 旧版执行器', exact=True)).not_to_be_visible()
         expect(page.get_by_role('heading', name='Linux.do')).not_to_be_visible()
         page.get_by_role('button', name='运行记录').click()
         expect(page.get_by_text('暂无采集运行记录')).to_be_visible()
         nav.get_by_role('button', name='工作台设置').click()
         page.get_by_role('button', name='产品信息').click()
-        expect(page.get_by_role('heading', name='运行成本与限额')).to_be_visible()
+        expect(page.get_by_role('heading', name='已确认产品事实')).to_be_visible()
+        expect(page.get_by_role('heading', name='接入状态')).to_be_visible()
         page.get_by_role('button', name='效果统计').click()
         expect(page.get_by_role('heading', name='渠道质量与转化')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width

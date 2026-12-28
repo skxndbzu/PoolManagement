@@ -1,27 +1,20 @@
-"""One group-acquisition worker per deployment, with independent source/AI/push loops."""
+"""Analyze device uploads and send owner notifications via the Telegram Bot API."""
 import hashlib
-import hmac
 import json
 import os
-import re
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
-from collections import deque
 from datetime import datetime, timezone
 
 import httpx
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
-from starlette.concurrency import run_in_threadpool
 from pydantic import Field
 from sqlalchemy import func, or_, select, text, update
 
 from .analysis import configured, record_usage
 from .db import (AnalysisCall, CaptureEvidence, ChannelRun, Lead, Session, engine, event, init_db,
                  locked_control, now)
-from .group_inbox import Bridge, Inbox, ReplyLink, bridge
-from .group_sources import connection, discover, qq_batches, qq_record, wx_batches
+from .group_inbox import READER_PLATFORMS, Bridge, Inbox, ReplyLink, bridge
 from .market import refresh_market
 from .providers import model_settings, validate_endpoint
 from .schemas import Strict
@@ -49,121 +42,14 @@ def status(name, value):
         row.status, row.checked = value, now()
 
 
-def ingest(platform, account, room, version, records, cursor):
-    with Session.begin() as s:
-        b = bridge(s, platform)
-        if (b.account != account or (version is not None and b.version != version)
-                or room not in b.selected or room not in b.groups):
-            return
-        unique = {}
-        parents = {}
-        for mid, sender, label, body, published, *reply in records:
-            body = re.sub(r'(?i)(?:sk-[\w-]{12,}|\d{8,11}:[\w-]{35}|bearer\s+\S+)', '[已隐藏密钥]', body)
-            body = body.replace('\x00', '').strip()[:2000]
-            if body and mid and sender:
-                key = digest([platform, account, room, mid])
-                if reply:
-                    parents[key] = digest([platform, account, room, reply[0]])
-                unique[key] = Inbox(key=key, platform=platform, account=account, room=room,
-                                    name=b.groups[room]['name'], sender=sender, label=label,
-                                    body=body, published=published)
-        keys = list(unique)
-        for start in range(0, len(keys), 500):
-            chunk = keys[start:start + 500]
-            existing = set(s.scalars(select(Inbox.key).where(Inbox.key.in_(chunk))))
-            s.add_all(unique[k] for k in chunk if k not in existing)
-            s.add_all(ReplyLink(key=k, parent=parents[k]) for k in chunk if k in parents and k not in existing)
-        # Live events must never advance the history watermark past missed messages.
-        if cursor is not None:
-            b.cursors = {**b.cursors, room: cursor}
-
-
-def receiver(secret):
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-
-    @app.post('/onebot')
-    async def event_received(request: Request):
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > 1024 * 1024:
-                raise HTTPException(413)
-            body.extend(chunk)
-        expected = 'sha1=' + hmac.new(secret.encode(), body, 'sha1').hexdigest()
-        if not secret or not secrets.compare_digest(
-                request.headers.get('x-signature', '').encode(), expected.encode()):
-            raise HTTPException(403)
-        try:
-            msg = json.loads(body)
-            if not isinstance(msg, dict):
-                raise ValueError()
-            if msg.get('post_type') != 'message' or msg.get('message_type') != 'group':
-                return Response(status_code=204)
-            account, room = str(msg['self_id']), str(msg['group_id'])
-            record = qq_record(msg, account, room, time.time() - 86400)
-        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-            raise HTTPException(400) from None
-        if record and record[3]:
-            await run_in_threadpool(ingest, 'qq', account, room, None, [record], None)
-        return Response(status_code=204)
-
-    return app
-
-
-def collect(platform):
-    client = connection(platform)
-    if client is None:
-        return '未配置连接'
-    with client:
-        if platform == 'wechat':
-            accounts = client.get('v1/accounts').raise_for_status().json()['items']
-            account = next(a for a in accounts if a['id'] == os.environ['WECHAT_ACCOUNT'])
-            if not account['authenticated']:
-                return '等待微信扫码'
-        account, groups = discover(client, platform)
-        with Session.begin() as s:
-            b = bridge(s, platform)
-            if b.account != account:
-                b.selected, b.cursors = [], {}
-                b.account = account
-                b.version += 1
-            b.groups = groups
-            selected, version, cursors = b.selected, b.version, b.cursors
-        errors = 0
-        turns = deque()
-        started = int(time.time())
-        for room in selected:
-            try:
-                if room not in groups:
-                    raise ValueError('missing room')
-                size = cursors.get('_sizes', {}).get(room, 100)
-                if platform == 'qq':
-                    since = cursors.get(room, started - 86400) - 60
-                    rows = qq_batches(client, account, room, since, size)
-                else:
-                    rows = wx_batches(client, account, room, groups[room]['unread'], size)
-                turns.append((room, rows))
-            except Exception:
-                errors += 1
-        while turns:
-            room, rows = turns.popleft()
-            try:
-                chunk = next(rows, None)
-                complete = chunk is None
-                ingest(platform, account, room, version, chunk or [], started if complete else None)
-                if not complete:
-                    turns.append((room, rows))
-            except Exception:
-                errors += 1
-        if errors:
-            return f'{errors} 个群读取失败，稍后重试'
-        return f'已连接 · 正在采集 {len(selected)} 个群' if selected else '已连接 · 请选择群聊'
-
-
 def eligible(s, state, limit, cutoff=None):
     rooms = []
-    for b in s.scalars(select(Bridge).where(Bridge.name.in_(['qq', 'wechat']))):
-        rooms.extend((Inbox.platform == b.name) & (Inbox.account == b.account) & (Inbox.room == room)
-                     for room in b.selected if room in b.groups)
+    for b in s.scalars(select(Bridge).where(Bridge.name.in_(READER_PLATFORMS))):
+        if not b.cursors.get('_device'):
+            continue  # Legacy gateway selections cannot authorize a reader.
+        selected = set(b.selected).intersection(b.groups)
+        if selected:
+            rooms.append((Inbox.platform == b.name) & (Inbox.account == b.account) & Inbox.room.in_(selected))
     if not rooms:
         return []
     query = select(Inbox).where(Inbox.state == state, Inbox.retry_at <= time.time(), or_(*rooms))
@@ -478,16 +364,10 @@ def run():
         with Session.begin() as s:
             for old, new in [('analyzing', 'review'), ('sending', 'unknown')]:
                 s.execute(update(Inbox).filter_by(state=old).values(state=new))
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(loop, *args) for args in [
-                ('qq', lambda: collect('qq'), 45, '等待 QQ 登录或连接'),
-                ('wechat', lambda: collect('wechat'), 30, '请检查微信连接与登录'),
                 ('ai', scheduled_scan, 15, '分析服务异常'),
                 ('telegram', notify, 10, '请检查机器人连接')]]
-            secret = os.getenv('ONEBOT_EVENT_SECRET')
-            if secret:
-                jobs.append(pool.submit(uvicorn.run, receiver(secret), host='0.0.0.0',
-                                        port=8096, access_log=False, log_level='warning'))
             while True:
                 time.sleep(15)
                 if any(job.done() for job in jobs):

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 type Prompt = { text: string; default: string; version: number };
 type API = (path: string, body?: unknown, method?: string) => Promise<any>;
-const names = {groups:"群聊获客（QQ / 微信）", public:"公开来源分析"};
+const names = {groups:"群聊获客（QQ / 微信 / Telegram）", public:"公开来源分析"};
 
 export function PromptSettings({api}: {api: API}) {
   const [rows, setRows] = useState<Record<string, Prompt>>({});

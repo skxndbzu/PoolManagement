@@ -17,10 +17,6 @@ CATALOG = {
     'gitee': {'name': 'Gitee Issues', 'adapter': 'Gitee OpenAPI v5', 'mode': 'search',
               'repo': 'https://gitee.com/api/v5/swagger',
               'description': '通过官方接口搜索公开且未关闭的 Issue。每小时最多三组词，每组最多 12 条。'},
-    'qq': {'name': 'QQ', 'adapter': 'LLBot / Milky', 'mode': 'executor', 'repo': 'https://github.com/LuckyLilliaDev/LuckyLilliaBot',
-           'description': '只读同步指定私聊/群聊的近期文本；需要已登录的 LLBot 和明确的会话 ID。陌生群成员不保证可私聊。'},
-    'wechat': {'name': '微信', 'adapter': '小栗 visual backend', 'mode': 'executor', 'repo': 'https://github.com/wens6515/weixin-wechat-wxauto-ocr-xiaoli',
-               'description': '本地微信 4.x 可见窗口 OCR 读取；需选择会话并保持窗口可见。昵称/发送者未核实，不支持自动发送。'},
     'xiaohongshu': {'name': '小红书', 'adapter': 'xiaohongshu-mcp HTTP', 'mode': 'executor', 'repo': 'https://github.com/xpzouying/xiaohongshu-mcp',
                     'description': '登录后按关键词搜索，读取笔记和有限评论；不调用发布/私信接口。'},
     'linuxdo': {'name': 'Linux.do', 'adapter': 'Discourse RSS', 'mode': 'feed', 'repo': 'https://github.com/DIYgod/RSSHub',
@@ -273,48 +269,6 @@ def feed_items(platform, client, network_failures=None):
     return found
 
 
-def milky(client, base, endpoint, payload):
-    # This allowlist deliberately excludes every send, login and account mutation endpoint.
-    if endpoint not in ('get_login_info', 'get_history_messages'):
-        raise AdapterError('read_only_endpoint')
-    response = json_read(client, 'POST', base + '/api/' + endpoint, json=payload)
-    if response.get('retcode') != 0 or not isinstance(response.get('data'), dict):
-        raise AdapterError('qq_read_failed')
-    return response['data']
-
-
-def qq_items(client, base, account, conversations, cursors):
-    login = milky(client, base, 'get_login_info', {})
-    if str(login.get('user_id', '')) != account:
-        raise AdapterError('account_mismatch')
-    found, next_cursors = [], dict(cursors)
-    for conversation in conversations[:10]:
-        scene, peer = conversation.split(':', 1)
-        if scene not in ('friend', 'group') or not peer.isdigit():
-            raise AdapterError('invalid_conversation')
-        data = milky(client, base, 'get_history_messages', {'message_scene': scene, 'peer_id': int(peer), 'limit': 30})
-        messages = data.get('messages')
-        if not isinstance(messages, list):
-            raise AdapterError('invalid_history')
-        watermark = int(cursors.get(conversation, 0))
-        for m in messages[:30]:
-            if m.get('message_scene') != scene or str(m.get('peer_id')) != peer:
-                raise AdapterError('conversation_mismatch')
-            seq = int(m['message_seq'])
-            next_cursors[conversation] = max(int(next_cursors.get(conversation, 0)), seq)
-            if seq <= watermark or str(m.get('sender_id')) == account:
-                continue
-            text = '\n'.join(x.get('data', {}).get('text', '') for x in m.get('segments', []) if x.get('type') == 'text')
-            if not text.strip():
-                continue
-            sender = str(m.get('sender_id', ''))
-            if not sender.isdigit():
-                continue
-            found.append(Capture(event_id=str(seq), text=text[:12000], author=sender, sender_id=sender,
-                                 account=account, conversation=conversation, published_at=iso(m.get('time')), identity_verified=True))
-    return found, next_cursors
-
-
 def xhs_items(client, base, queries):
     login = json_read(client, 'GET', base + '/api/v1/login/status')
     if not login.get('success') or not login.get('data', {}).get('is_logged_in'):
@@ -349,23 +303,3 @@ def xhs_items(client, base, queries):
                                      author=str(user.get('nickname') or user.get('nickName') or '未知')[:200],
                                      sender_id=str(user.get('userId', ''))[:120], published_at=iso(stamp)))
     return items
-
-
-def wechat_items(backend, account, conversations):
-    """Only call the upstream read API, never instantiate its AI/auto-reply bot."""
-    result = []
-    for chat in conversations[:10]:
-        for message in backend.get_messages(chat, limit=30):
-            # OCR is not a reliable platform identity or timestamp. Never invent either.
-            if message.chat != chat:
-                raise AdapterError('conversation_mismatch')
-            if message.sender == 'self' or message.type != 'text':
-                continue
-            text = str(getattr(message, 'content', '') or '')[:12000]
-            if not text.strip():
-                continue
-            sender = str(getattr(message, 'sender', '') or '未核实发言者')[:200]
-            key = hashlib.sha256((sender + '\n' + text).encode()).hexdigest()
-            result.append(Capture(event_id=key, text=text, author=sender, account=account,
-                                  conversation=chat, identity_verified=False))
-    return result

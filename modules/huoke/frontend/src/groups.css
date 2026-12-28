@@ -8,7 +8,10 @@
 .group-inbox h3, .group-inbox h2 { margin: 0 0 10px; }
 .group-inbox p { margin: 4px 0; line-height: 1.6; }
 .group-inbox small { display: block; margin: 5px 0 10px; }
-.group-login img { width: min(180px, 100%); height: auto; image-rendering: pixelated; }
+.reader-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #9299ac; margin-right: 7px; }
+.reader-dot.online { background: #19865b; }
+.group-sources .panel { min-width: 0; }
+.group-choice label { min-width: 0; overflow-wrap: anywhere; }
 .group-choice { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); max-height: 310px; overflow: auto; margin: 16px 0; }
 .group-choice label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .group-choice input { width: auto; margin: 0; accent-color: var(--wb-accent); }
