@@ -142,3 +142,12 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 工作台标题改为“全部候选发言”，显示稳定身份人数、身份未核实条数和“身份未核实”标记，并在页脚说明昵称/OCR 文本不作为唯一客户身份。
 - 验证：`test_groups.py` **29 项通过**；后端定向 **72 项通过**；全套 **233 项通过、1 项跳过**；前端生产构建通过。证据 `modules/huoke/.agent/evidence/2026-12-29-identity-counting.md`。
 - 仍未实现 WeChat 气泡/昵称解析和真实 QQ/微信身份识别；QQ/WeChat 的稳定客户数为 0 是当前预期。未做真实账号、浏览器或生产验收。
+
+## 2026-12-29 提示词历史与回滚
+
+- 新增 `prompt_revisions` 表，按 scope+version 保存提示词快照和动作（default/snapshot/save/rollback），不覆盖旧版本。
+- 新增 reviewer 接口：`GET /api/lead-prompts/{scope}/history` 返回历史版本；`POST /api/lead-prompts/{scope}/rollback` 用当前 version 做乐观锁，回滚会创建新版本并记录 `lead_prompt_rolled_back` 事件；陈旧版本 409、目标不存在 404。
+- 保存时先记录旧版本，再追加新版本；内容未变化不新增版本；首次读取历史时对当前版本和默认版本建立快照。部署前更早的版本因无历史文本而无法恢复。
+- `PromptSettings.tsx` 新增历史版本列表、动作/时间显示和带确认的“回滚到此版本”按钮，切换分析场景重新读取对应历史。
+- 验证：`test_lead_prompts.py` 2 项通过；后端全套 **234 项通过、1 项跳过**；前端生产构建通过。证据 `modules/huoke/.agent/evidence/2026-12-29-prompt-history.md`。
+- 未做真实模型效果对比、100 条冻结样本、生产 PostgreSQL 并发/迁移演练和浏览器级 UI 验收。公开来源提示词内容未改。

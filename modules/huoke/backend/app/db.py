@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import create_engine, String, Text, Integer, Float, Boolean, JSON
+from sqlalchemy import create_engine, String, Text, Integer, Float, Boolean, JSON, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from .config import settings
 
@@ -211,6 +211,17 @@ class SourcePolicy(Base):
     options: Mapped[dict] = mapped_column(JSON, default=dict)
     next_allowed_at: Mapped[str] = mapped_column(default='')
     version: Mapped[int] = mapped_column(default=1)
+
+
+class PromptRevision(Base):
+    __tablename__ = 'prompt_revisions'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    scope: Mapped[str] = mapped_column(String(16), index=True)
+    version: Mapped[int]
+    text: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(String(16), default='save')
+    created_at: Mapped[str] = mapped_column(default=now)
+    __table_args__ = (UniqueConstraint('scope', 'version', name='uq_prompt_revision_scope_version'),)
 
 
 class CaptureEvidence(Base):
