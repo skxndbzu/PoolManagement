@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     tower_reviewer_username: str = ''
     collector_device_id: str = ''
     collector_token: SecretStr = SecretStr('')
+    collector_auth_lease_seconds: int = Field(default=3600, ge=60, le=604800)
     session_cookie_path: str = '/'
     real_send_enabled: bool = False
     smtp_host: str = ''

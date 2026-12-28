@@ -279,7 +279,8 @@ def persist(data):
                     accepted=accepted, duplicates=len(data.messages) - accepted - len(rejected),
                     rejected=rejected,
                     gaps_accepted=gaps_accepted, gaps_duplicates=gaps_considered - gaps_accepted,
-                    gaps_rejected=gaps_rejected)
+                    gaps_rejected=gaps_rejected,
+                    lease_seconds=settings().collector_auth_lease_seconds)
 
 
 def register_ingest(app):

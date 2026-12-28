@@ -19,6 +19,8 @@ from local_protection import is_sealed_text, seal_text, unseal_text
 PLATFORMS = ("qq", "wechat", "telegram")
 SPOOL_ENTROPY = b"PoolGuardCollector/spool/v1"
 DEFAULT_MAX_PENDING = 5000
+MIN_LEASE_SECONDS = 60
+MAX_LEASE_SECONDS = 7 * 24 * 3600
 
 
 class LocalError(RuntimeError):
@@ -373,6 +375,10 @@ async def cycle(api, source, spool, reader):
             spool.set("catalog", catalog)
     status = spool.get("status", "waiting")
     retry_until = float(spool.get("retry_until", 0) or 0)
+    try:
+        lease_until = float(spool.get("lease_until", 0) or 0)
+    except (TypeError, ValueError):
+        lease_until = 0
     pong = None
     if retry_until <= time.time():
         try:
@@ -395,12 +401,20 @@ async def cycle(api, source, spool, reader):
         epochs = pong.get("epochs", {})
         if not isinstance(epochs, dict):
             epochs = {}
+        lease = pong.get("lease_seconds")
+        lease_until = (time.time() + lease
+                       if type(lease) is int and MIN_LEASE_SECONDS <= lease <= MAX_LEASE_SECONDS
+                       else 0)
         with spool.db:
             spool.set("selected", sorted(selected))
             spool.set("epochs", {room: token for room, token in epochs.items()
                                  if room in selected and isinstance(token, str) and token})
+            spool.set("lease_until", lease_until)
     else:
         selected = allowed.intersection(spool.get("selected", []))
+    if lease_until <= time.time():
+        selected = set()
+    previous = status
     previous = status
     status = "waiting"
     if selected:
@@ -424,10 +438,15 @@ async def cycle(api, source, spool, reader):
                 epochs = pong.get("epochs", {})
                 if not isinstance(epochs, dict):
                     epochs = {}
+                lease = pong.get("lease_seconds")
+                lease_until = (time.time() + lease
+                               if type(lease) is int and MIN_LEASE_SECONDS <= lease <= MAX_LEASE_SECONDS
+                               else 0)
                 with spool.db:
                     spool.set("selected", sorted(selected))
                     spool.set("epochs", {room: token for room, token in epochs.items()
                                          if room in selected and isinstance(token, str) and token})
+                    spool.set("lease_until", lease_until)
             accepted = push(api, spool, base, selected, pong["cursor"])
             gap_accepted, selected = push_gaps(api, spool, base, selected, status)
         except RateLimited as exc:

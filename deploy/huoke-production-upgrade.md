@@ -46,7 +46,7 @@
    - 保存现有 nginx/compose 与环境配置的安全副本；只记录版本摘要，不记录密钥。
 3. **预检**
    - 用只读 SQL 确认 `group_bridges`/`group_inbox`/`group_reply_links` 存在、五张新表不存在、当前行数与本文件一致。
-   - 确认设备令牌、`COLLECTOR_DEVICE_ID`、`TOWER_GATEWAY_SECRET`、Nginx 设备精确路由和 `/huoke/api` SSO 配置仍在受保护配置中；未确认前不配置真实设备。
+   - 确认设备令牌、`COLLECTOR_DEVICE_ID`、`TOWER_GATEWAY_SECRET`、Nginx 设备精确路由和 `/huoke/api` SSO 配置仍在受保护配置中；未确认前不配置真实设备。确认 `COLLECTOR_AUTH_LEASE_SECONDS`（缺省 3600，允许 60–604800）符合授权期；新采集器依赖该心跳字段，升级时不能让旧采集器在新服务端上线后的长时间离线下继续读取。
 4. **迁移**
    - 将 SQL 放进数据库容器临时目录（或通过标准输入），用 `psql -v ON_ERROR_STOP=1` 执行。执行前后核对旧表行数不变：
      ```bash

@@ -32,6 +32,7 @@ class Endpoint:
         self.healths = []
         self.epochs = {}
         self.selection_version = 0
+        self.lease_seconds = 3600
 
     def sync_epochs(self):
         current = set(self.selected)
@@ -92,7 +93,8 @@ class Endpoint:
                     epochs=dict(self.epochs),
                     gaps_accepted=gap_accepted,
                     gaps_duplicates=len(gaps) - gap_accepted - len(gaps_rejected),
-                    gaps_rejected=gaps_rejected)
+                    gaps_rejected=gaps_rejected,
+                    lease_seconds=self.lease_seconds)
 
 
 class CollectorTests(unittest.TestCase):
@@ -190,6 +192,35 @@ class CollectorTests(unittest.TestCase):
         new_token = self.db.get("epochs")["r"]
         self.assertNotEqual(new_token, old_token)
         self.assertEqual(self.api.epochs["r"], new_token)
+
+    def test_offline_reading_stops_at_authorization_lease(self):
+        calls = []
+
+        async def reader(*args):
+            calls.append(1)
+            return "waiting"
+
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertTrue(self.poll(reader))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.db.get("lease_until"), 4600.0)
+        self.api.fail = True
+        with patch("collector.time.time", return_value=4599.0):
+            self.assertFalse(asyncio.run(cycle(self.api, SOURCE, self.db, reader)))
+        self.assertEqual(len(calls), 2)
+        with patch("collector.time.time", return_value=4600.0):
+            self.assertFalse(asyncio.run(cycle(self.api, SOURCE, self.db, reader)))
+        self.assertEqual(len(calls), 2)
+
+    def test_missing_authorization_lease_fails_closed(self):
+        self.api.lease_seconds = None
+
+        async def forbidden(*args):
+            self.fail("must not read without a server lease")
+
+        self.assertTrue(self.poll(forbidden))
+        self.assertEqual(self.db.get("lease_until"), 0)
+        self.assertEqual(self.db.pending(), 0)
 
     def test_permission_failure_invalidates_offline_read_selection(self):
         self.poll()

@@ -8,6 +8,8 @@ Windows 单机安装、模拟联调和账号安全检查见[采集器说明](../
 
 设备通过 HTTPS POST `/huoke/api/groups/ingest` 上报，Bearer 设备令牌与工作台权限相互隔离。当前每个服务实例配置一个设备，每个平台一个活动账号。空消息批次更新状态与群目录，返回已选群及服务端游标。只有项目所有者能在工作台选群。非空批次按设备、平台和账号推进游标，平台、账号、群、消息 ID 生成幂等键。只有本机允许且工作台选中的群可以入库。设备更换、账号变化和群改名后需要重新核对。消息、回复关系与游标同事务写入，审计中记录数量，不包含消息正文。
 
+心跳响应还会下发有限授权租约 `lease_seconds`（默认 3600 秒，环境变量 `COLLECTOR_AUTH_LEASE_SECONDS` 可设为 60–604800 秒）。采集器把到期点写入 DPAPI 保护的本地状态；每次成功心跳续期，网络中断超过租约后停止读屏和入队，直到再次收到有效心跳。缺失或非法租约按失败关闭处理，不读屏；因此新采集器需要配套新服务端，升级期间不能继续让旧采集器在长时间离线时无界读取。
+
 新环境先用 `python -m app.db` 创建检查点表。生产环境须保留已有塔台 SSO，单独为 ingest 配置 HTTPS 入口，保留设备 Authorization，禁止信任客户端传入的塔台身份头。原始 Compose 仅提供本机 HTTP 隔离预览，真实采集不要发往该 HTTP 地址。不要用仓库的演示鉴权覆盖线上 SSO。未配置设备凭据时 API 拒绝上传。AI 与官方 Telegram Bot 在独立的 huoke-groups 进程中运行，未配置 TG_TOKEN 时不会发送通知。个人账号读取使用 telegram_reader，Bot 绑定使用 telegram。群聊只手动跟进。
 
 2026-12-29 只读生产核对显示现有 retired-gateways 数据库存在旧 group_bridges/group_inbox/group_reply_links 但缺少 group_collector_checkpoints、group_gaps、group_notifications、group_switches、prompt_revisions 五张表，现有表列集合与当前 ORM 一致。增量迁移脚本 `deploy/huoke-group-schema-v1.sql` 只创建这五张表；SQLite 连续执行/ORM 列索引核对和临时隔离 PostgreSQL 17 的两次迁移、空库 down、非空 guard、两个并发测试已通过，合成库的 custom-format `pg_dump`/`pg_restore` 也验证了 schema、行哈希和序列一致；完整 PostgreSQL 套件和生产备份/还原仍未完成。受控发布/备份/暗部署/回滚顺序见 `deploy/huoke-production-upgrade.md`。旧 qq 遗留 selection 和旧 Inbox 不会被新 ingest/worker 重扫；生产发布授权和旧网关退役状态未改变。

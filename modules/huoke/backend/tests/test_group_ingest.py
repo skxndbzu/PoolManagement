@@ -85,6 +85,11 @@ def test_auth_scopes_and_disabled_device(client, monkeypatch):
         pass
 
 
+def test_heartbeat_reports_finite_authorization_lease(client, monkeypatch):
+    monkeypatch.setattr(settings(), 'collector_auth_lease_seconds', 600)
+    assert post(client).json()['lease_seconds'] == 600
+
+
 def test_invalid_batch_is_bounded_and_never_echoes_content(client):
     assert client.post(PATH, headers=AUTH, content=b'0' * (MAX_BYTES + 1)).status_code == 413
     for fields in [dict(command='send'), dict(platform='telegram_reader'), dict(groups=GROUPS * 2),

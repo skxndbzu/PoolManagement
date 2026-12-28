@@ -251,3 +251,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - custom-format `pg_dump` 成功，dump SHA-256 `3df34db1…`；`pg_restore --exit-on-error --no-owner` 成功。
 - 对比：30 张表、225 个列定义、51 个索引定义、15 个序列状态及每表行哈希全部一致（10 张非空表）。容器、SSH 转发和临时文件已清理。
 - 仅为合成隔离库验证；生产真实备份/离线副本/还原、完整 PostgreSQL 套件、真实 SSO/群/AI/Telegram 仍未完成，无生产变更。
+
+## 2026-12-29 采集器有限离线授权租约
+
+- 服务端配置 `collector_auth_lease_seconds` 默认 3600、范围 60–604800（`COLLECTOR_AUTH_LEASE_SECONDS`）；`/api/groups/ingest` 成功响应新增 `lease_seconds`。
+- 采集器把 `lease_until` 保存在 DPAPI 保护状态中：成功心跳续期；离线达到期限后不再读屏/入队，成功心跳恢复后继续；缺失或非法 lease 失败关闭。现有 epoch、缺口、409、绑定和窗口读取逻辑未改。
+- 新增测试：离线租约内仍读、到期后停读、缺失租约失败关闭、服务端返回配置租约；采集器 **68 passed**；后端定向 `test_group_ingest.py` **17 passed**；SQLite 全量 **248 passed, 1 skipped**。
+- 租约为客户端捕获限制，不替代服务端撤权/选群 epoch/409；新采集器依赖新服务端 `lease_seconds`，不支持旧服务端无字段运行；未做真实 10 分钟断网/跨租约/生产验证，无生产变更。
