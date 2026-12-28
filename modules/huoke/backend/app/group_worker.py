@@ -2,10 +2,11 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from pydantic import Field, field_validator, model_validator
@@ -15,7 +16,8 @@ from typing import Literal
 from .analysis import configured, record_usage
 from .db import (AnalysisCall, CaptureEvidence, ChannelRun, Lead, Session, engine, event, init_db,
                  locked_control, now)
-from .group_inbox import READER_PLATFORMS, Bridge, Inbox, ReplyLink, bridge
+from .group_inbox import (READER_PLATFORMS, Bridge, GroupNotification, Inbox, ReplyLink,
+                          bridge, notification_key)
 from .market import refresh_market
 from .providers import model_settings, validate_endpoint
 from .schemas import Strict
@@ -113,6 +115,28 @@ def evidence_text(decision):
     return '；'.join(dict.fromkeys(item.text for item in decision.evidence))
 
 
+TELEGRAM_LINK = 'https://tower.bluebirdapi.com/#huoke'
+TELEGRAM_CHAT = re.compile(r'[1-9][0-9]{0,15}')
+
+
+def verified_owner(s):
+    account = s.scalar(select(Bridge.account).filter_by(name='telegram')) or ''
+    return account if TELEGRAM_CHAT.fullmatch(account) else ''
+
+
+def enqueue_lead_notification(s, lead_id, platform):
+    """Create the durable owner alert in the same transaction as the lead."""
+    owner = verified_owner(s)
+    key = notification_key('lead', str(lead_id), owner, 'telegram')
+    if s.scalar(select(GroupNotification.id).filter_by(key=key)):
+        return
+    s.add(GroupNotification(
+        key=key, kind='lead', lead_id=lead_id, channel='telegram', recipient=owner,
+        status='pending' if owner else 'blocked', payload={'platform': platform}))
+    event(s, 'group_notification_queued', str(lead_id), notification_kind='lead',
+          status='pending' if owner else 'blocked')
+
+
 def save_lead(s, row, decision, model):
     evidence = list(dict.fromkeys(item.text for item in decision.evidence))
     evidence_items = [dict(kind=item.kind, text=item.text) for item in decision.evidence]
@@ -132,6 +156,7 @@ def save_lead(s, row, decision, model):
                           sender_label=row.label))
     row.lead_id, row.state = lead.id, 'ready'
     event(s, 'group_lead', lead.id, platform=row.platform)
+    enqueue_lead_notification(s, lead.id, row.platform)
 
 
 INPUT_TARGET = 100_000
@@ -337,94 +362,208 @@ def send_pair_code():
             b.cursors = {**b.cursors, 'delivery':'绑定码已发出' if reply.get('ok') else '发送失败，请核对个人 ID 并先打开机器人'}
 
 
-def report(owner):
-    end = int(time.time())
+SUMMARY_INTERVAL = 1800
+NOTIFY_BATCH = 10
+LINK = 'https://tower.bluebirdapi.com/#huoke'
+
+
+def _stamp(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def enqueue_summary(owner):
+    """Freeze one completed half-hour window into the durable owner outbox."""
+    end = time.time()
     with Session.begin() as s:
         b = bridge(s, 'telegram')
-        start = b.cursors.get('report_end', end - 1800)
-        if end - start < 1800:
-            return '私聊已绑定 · 等待半小时汇总'
-        def stamp(ts):
-            return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+        if not owner or b.account != owner or not TELEGRAM_CHAT.fullmatch(b.account):
+            return None
+        cursors = dict(b.cursors or {})
+        if 'report_end' not in cursors:
+            b.cursors = {**cursors, 'report_end': end}
+            return None
+        try:
+            start = int(cursors.get('report_end') or 0)
+        except (TypeError, ValueError):
+            start = 0
+        if end - start < SUMMARY_INTERVAL:
+            return None
+        if end - start > SUMMARY_INTERVAL * 2:
+            start = end - SUMMARY_INTERVAL
+        inbox_filter = (Inbox.received > _stamp(start), Inbox.received <= _stamp(end))
+        run_filter = (ChannelRun.finished_at > _stamp(start), ChannelRun.finished_at <= _stamp(end),
+                      ChannelRun.channel != 'smtp_auth')
         runs = list(s.execute(select(ChannelRun.channel, ChannelRun.status, func.count())
-                    .where(ChannelRun.finished_at > stamp(start), ChannelRun.finished_at <= stamp(end),
-                           ChannelRun.channel != 'smtp_auth').group_by(ChannelRun.channel, ChannelRun.status)))
-        n, leads, pending = s.execute(select(func.count(), func.count(Inbox.lead_id),
-                    func.count().filter(Inbox.state.in_(['pending','analyzing'])))
-                    .where(Inbox.received > stamp(start), Inbox.received <= stamp(end))).one()
-        b.cursors = {**b.cursors, 'report_end':end}
-        rows = eligible(s, 'ready', None)
-        if not runs and not n and not rows:
-            return '私聊已绑定 · 本轮无更新'
-        keys = [row.key for row in rows]
-        for row in rows:
-            row.state = 'sending'
-        b.cursors = {**b.cursors, 'report_status':'已提交发送，结果待核对'}
-    message = f'青鸟塔台 · 获客任务汇报\n本期群消息 {n} 条，已识别线索 {leads} 条，仍待审核 {pending} 条。'
-    for channel, state, count in runs:
-        message += f'\n{channel} · {state} · {count} 次'
-    customers = len({(row.platform, row.sender) for row in rows})
-    heading = f'本轮 {customers} 个候选客户 · {len(rows)} 条需求线索'
-    lines = [message, heading]
-    for row in rows:
-        lines.append(f'#{row.lead_id} {row.platform} · {row.name} · {row.label}（{row.sender}）'
-                     f'\n需求：{row.reason}\n原话：{row.evidence}')
-    lines.append('全部线索：https://tower.bluebirdapi.com/#huoke')
-    message = '\n\n'.join(lines)
-    state, retry = 'unknown', 0
-    try:
-        if len(message.encode('utf-16-le')) // 2 > 4096:
-            reply = telegram('sendDocument', chat_id=owner, caption=heading, document=message.encode('utf-8'))
-        else:
-            reply = telegram('sendMessage', chat_id=owner, text=message,
+                              .where(*run_filter)
+                              .group_by(ChannelRun.channel, ChannelRun.status)))
+        n, leads, pending = s.execute(select(
+            func.count(), func.count(Inbox.lead_id),
+            func.count().filter(Inbox.state.in_(['pending', 'analyzing'])))
+            .where(*inbox_filter)).one()
+        b.cursors = {**b.cursors, 'report_end': end}
+        if not runs and not n:
+            return None
+        member = hashlib.sha256()
+        for key in s.scalars(select(Inbox.key).where(*inbox_filter).order_by(Inbox.key)):
+            member.update(key.encode('utf-8'))
+            member.update(b'\x00')
+        for run_id in s.scalars(select(ChannelRun.id).where(*run_filter).order_by(ChannelRun.id)):
+            member.update(str(run_id).encode('ascii'))
+            member.update(b'\x00')
+        digest = member.hexdigest()
+        payload = dict(period_start=start, period_end=end, messages=n, leads=leads, pending=pending,
+                       runs=[[channel, state, count] for channel, state, count in runs],
+                       members=digest)
+        key = notification_key('summary', f'{start}:{end}:{digest}', owner, 'telegram')
+        if not s.scalar(select(GroupNotification.id).filter_by(key=key)):
+            s.add(GroupNotification(
+                key=key, kind='summary', channel='telegram', recipient=owner, status='pending',
+                payload=payload))
+            event(s, 'group_summary_queued', '', period_start=start, period_end=end)
+        b.cursors = {**b.cursors, 'report_status': '汇总已入队'}
+        return payload
+
+
+def notification_text(row):
+    if row.kind == 'lead':
+        platform = (row.payload or {}).get('platform', '')
+        label = {'qq': 'QQ', 'wechat': '微信', 'telegram_reader': 'Telegram'}.get(platform, platform)
+        return (f'青鸟塔台 · 高置信群线索\n{label} · 线索 #{row.lead_id} 已生成。\n'
+                f'请登录工作台核对原文、证据并复核：{LINK}')
+    payload = row.payload or {}
+    lines = ['青鸟塔台 · 群聊获客汇总',
+             f'本期群消息 {payload.get("messages", 0)} 条，已识别线索 {payload.get("leads", 0)} 条，'
+             f'仍待审核 {payload.get("pending", 0)} 条。']
+    for entry in payload.get('runs', [])[:20]:
+        if isinstance(entry, (list, tuple)) and len(entry) == 3:
+            channel, status, count = entry
+            lines.append(f'{channel} · {status} · {count} 次')
+    lines.append(f'工作台：{LINK}')
+    return '\n'.join(lines)
+
+
+def deliver_notifications(owner, limit=NOTIFY_BATCH):
+    """Send at most one queued message at a time, outside claim transactions.
+
+    A 429 has explicit non-acceptance and is retried at Telegram's requested
+    time. Timeouts/unexpected replies are marked unknown and never auto-replayed.
+    """
+    sent = unknown = rejected = rate_limited = 0
+    for _ in range(limit):
+        with Session.begin() as s:
+            if not TELEGRAM_CHAT.fullmatch(owner or '') or verified_owner(s) != owner:
+                break
+            row = s.scalar(select(GroupNotification).where(
+                GroupNotification.channel == 'telegram',
+                GroupNotification.recipient == owner,
+                GroupNotification.status == 'pending',
+                GroupNotification.retry_at <= time.time()).order_by(GroupNotification.id)
+                .limit(1).with_for_update(skip_locked=True))
+            if row is None:
+                break
+            row.status, row.attempts = 'sending', row.attempts + 1
+            if row.kind == 'lead' and row.lead_id is not None:
+                inbox = s.scalar(select(Inbox).where(Inbox.lead_id == row.lead_id).limit(1))
+                if inbox:
+                    inbox.state = 'sending'
+            row_id, kind = row.id, row.kind
+            text = notification_text(row)
+        state, retry_after, error_code = 'unknown', 0, ''
+        try:
+            reply = telegram('sendMessage', chat_id=owner, text=text,
                              link_preview_options={'is_disabled': True})
-        if reply.get('ok') is True:
-            state = 'sent'
-        elif reply.get('error_code') == 429:
-            state = 'ready'
-            retry = time.time() + max(5, int(reply.get('parameters', {}).get('retry_after', 60)))
-        elif reply.get('ok') is False:
-            state = 'rejected'
-    except Exception:
-        pass  # Delivery may have succeeded. Never replay a timeout.
-    with Session.begin() as s:
-        for key in keys:
-            current = s.get(Inbox, key)
-            current.state, current.retry_at = state, retry
-        b = bridge(s, 'telegram')
-        b.cursors = {**b.cursors, 'report_status': {'sent':'最近汇总已发送','unknown':'结果未知','ready':'限流待重试','rejected':'汇总被拒绝'}[state]}
-    return {'sent': '推送成功', 'ready': '限流待重试', 'unknown': '结果未知 · 请核对',
-            'rejected': '机器人拒绝推送'}[state]
+            if not isinstance(reply, dict):
+                state = 'unknown'
+            elif reply.get('error_code') == 429:
+                state = 'rate_limited'
+                parameters = reply.get('parameters') or {}
+                try:
+                    retry_after = int(parameters.get('retry_after', 60))
+                except (TypeError, ValueError):
+                    retry_after = 60
+                retry_after = max(1, min(retry_after, 3600))
+                error_code = 'telegram_429'
+            elif reply.get('ok') is True:
+                state, error_code = 'sent', ''
+            elif reply.get('ok') is False:
+                state, error_code = 'rejected', f"telegram_{reply.get('error_code', 'error')}"
+            else:
+                state = 'unknown'
+        except Exception:
+            state = 'unknown'
+        with Session.begin() as s:
+            row = s.get(GroupNotification, row_id)
+            if kind == 'lead' and row.lead_id is not None:
+                inbox = s.scalar(select(Inbox).where(Inbox.lead_id == row.lead_id).limit(1))
+                if inbox:
+                    inbox.state = {'sent': 'sent', 'rate_limited': 'ready',
+                                   'rejected': 'rejected'}.get(state, 'unknown')
+                    inbox.retry_at = time.time() + retry_after if state == 'rate_limited' else 0
+            if state == 'sent':
+                row.status, row.accepted_at, row.last_error = 'sent', now(), ''
+                sent += 1
+                if kind == 'summary':
+                    b = bridge(s, 'telegram')
+                    b.cursors = {**b.cursors, 'report_status': '汇总平台已接受'}
+            elif state == 'rate_limited':
+                row.status, row.retry_at, row.last_error = 'pending', time.time() + retry_after, error_code
+                if kind == 'summary':
+                    b = bridge(s, 'telegram')
+                    b.cursors = {**b.cursors, 'report_status': '汇总限流待重试'}
+                rate_limited += 1
+            elif state == 'rejected':
+                row.status, row.last_error = 'rejected', error_code
+                if kind == 'summary':
+                    b = bridge(s, 'telegram')
+                    b.cursors = {**b.cursors, 'report_status': '汇总被平台拒绝'}
+                rejected += 1
+            else:
+                row.status, row.last_error = 'unknown', 'transport_unknown'
+                if kind == 'summary':
+                    b = bridge(s, 'telegram')
+                    b.cursors = {**b.cursors, 'report_status': '汇总结果未知 · 请核对'}
+                unknown += 1
+        if state in ('rate_limited', 'unknown'):
+            break
+    return dict(sent=sent, unknown=unknown, rejected=rejected, rate_limited=rate_limited)
 
 
 def notify():
     if not os.getenv('TG_TOKEN'):
         return '未配置机器人'
     with Session.begin() as s:
-        owner = bridge(s, 'telegram').account
+        owner = verified_owner(s)
     if not owner:
         send_pair_code()
         owner = pair()
     if not owner:
         return '等待私聊绑定'
-    return report(owner)
+    enqueue_summary(owner)
+    result = deliver_notifications(owner)
+    if result['unknown']:
+        return ('已发送部分提醒 · 其余结果未知，请核对' if result['sent']
+                else '提醒结果未知 · 请核对')
+    if result['rate_limited']:
+        return ('已发送部分提醒 · 平台限流待重试' if result['sent']
+                else '提醒被平台限流 · 等待重试')
+    if result['rejected']:
+        return ('已发送部分提醒 · 有提醒被平台拒绝' if result['sent']
+                else '提醒被平台拒绝')
+    if result['sent']:
+        return f"已发送 {result['sent']} 条提醒"
+    return '私聊已绑定 · 无待发提醒'
 
 
 def scheduled_scan():
-    with Session.begin() as s:
-        b = bridge(s, 'ai')
-        t = int(time.time())
-        if t - b.cursors.get('scan_start', 0) < 1800:
-            return b.status
-        b.cursors = {**b.cursors, 'scan_start':t}
-    cutoff = now()
+    """Process eligible pending messages after a short 15-second settle time."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=15)).isoformat()
     with Session() as s:
         while eligible(s, 'pending', 1, cutoff):
             s.rollback()
             result = analyze_batch(cutoff)
             if '本批' not in result and '缩小' not in result:
                 return result
-    return '半小时扫描完成 · 等待下轮'
+    return '扫描完成 · 等待新消息'
 
 
 def loop(name, action, delay, failure):
@@ -437,6 +576,14 @@ def loop(name, action, delay, failure):
         time.sleep(delay)
 
 
+def recover_startup():
+    with Session.begin() as s:
+        for old, new in [('analyzing', 'review'), ('sending', 'unknown')]:
+            s.execute(update(Inbox).filter_by(state=old).values(state=new))
+        s.execute(update(GroupNotification).filter_by(status='sending').values(
+            status='unknown', last_error='worker_restart'))
+
+
 def run():
     with engine.connect() as lock:
         if engine.dialect.name == 'postgresql':
@@ -444,9 +591,7 @@ def run():
                 raise RuntimeError('Group worker already running')
             lock.commit()
         init_db()
-        with Session.begin() as s:
-            for old, new in [('analyzing', 'review'), ('sending', 'unknown')]:
-                s.execute(update(Inbox).filter_by(state=old).values(state=new))
+        recover_startup()
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(loop, *args) for args in [
                 ('ai', scheduled_scan, 15, '分析服务异常'),

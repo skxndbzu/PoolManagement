@@ -1,5 +1,6 @@
 """Owner-only group selection and durable inbox. The web process has no bot credentials."""
 import hashlib
+import json
 import secrets
 import time
 from typing import Annotated, Literal, get_args
@@ -7,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException
 from pydantic import Field
-from sqlalchemy import JSON, func, select, text
+from sqlalchemy import JSON, Float, String, func, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, Session, event, now
@@ -65,6 +66,29 @@ class GroupGap(Base):
     current_rows: Mapped[int]
     legacy_baseline: Mapped[bool] = mapped_column(default=False)
     received: Mapped[str] = mapped_column(default=now, index=True)
+
+
+class GroupNotification(Base):
+    __tablename__ = 'group_notifications'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    lead_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
+    channel: Mapped[str] = mapped_column(String(16), default='telegram')
+    recipient: Mapped[str] = mapped_column(String(64), default='')
+    status: Mapped[str] = mapped_column(String(16), default='pending', index=True)
+    attempts: Mapped[int] = mapped_column(default=0)
+    retry_at: Mapped[float] = mapped_column(Float, default=0)
+    created_at: Mapped[str] = mapped_column(default=now)
+    accepted_at: Mapped[str] = mapped_column(default='')
+    confirmed_at: Mapped[str] = mapped_column(default='')
+    last_error: Mapped[str] = mapped_column(String(64), default='')
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+def notification_key(kind, target, recipient, channel='telegram'):
+    raw = json.dumps([kind, target, recipient, channel], ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 ReaderPlatform = Literal['qq', 'wechat', 'telegram_reader']

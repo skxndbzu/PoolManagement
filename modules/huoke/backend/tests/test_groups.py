@@ -10,8 +10,8 @@ from sqlalchemy import func, select
 
 from app import group_worker as worker
 from app.config import settings
-from app.db import Session, AnalysisCall, Lead
-from app.group_inbox import Inbox, bridge
+from app.db import Session, AnalysisCall, ChannelRun, Lead, now
+from app.group_inbox import GroupNotification, Inbox, bridge
 from app.group_ingest import Batch, persist
 
 
@@ -104,10 +104,6 @@ def test_reader_ai_and_bot_pipeline(client, monkeypatch, platform):
     assert client.get('/api/groups').json()['counts'] == {'pending': 1}
     cfg = model(monkeypatch, all_hits)
     cfg.ai_daily_budget = 0.000001
-    assert '识别 1' in worker.analyze_batch()
-    with Session() as s:
-        assert s.scalar(select(AnalysisCall)).estimated_usd is None
-        assert s.get(Lead, 2).author == '测试昵称'
     monkeypatch.setenv('TG_TOKEN', 'mock')
     monkeypatch.setenv('TG_PAIR', 'a' * 24)
     sent = []
@@ -120,9 +116,20 @@ def test_reader_ai_and_bot_pipeline(client, monkeypatch, platform):
         sent.append(params)
         raise httpx.ReadTimeout('timeout')
     monkeypatch.setattr(worker, 'telegram', fake)
+    assert '无待发提醒' in worker.notify()
+    assert '识别 1' in worker.analyze_batch()
+    with Session() as s:
+        assert s.scalar(select(AnalysisCall)).estimated_usd is None
+        assert s.get(Lead, 2).author == '测试昵称'
+        notice = s.scalar(select(GroupNotification))
+        assert notice.kind == 'lead' and notice.status == 'pending' and notice.recipient == '42'
+        assert notice.payload == {'platform': 'telegram_reader' if platform == 'telegram' else platform}
+        notice_lead = notice.lead_id
     assert '未知' in worker.notify()
     worker.notify()
-    assert len(sent) == 1 and sent[0]['chat_id'] == '42' and '测试昵称' in sent[0]['text']
+    assert len(sent) == 1 and sent[0]['chat_id'] == '42'
+    assert '测试昵称' not in sent[0]['text'] and '求推荐稳定的 API' not in sent[0]['text']
+    assert f'线索 #{notice_lead}' in sent[0]['text'] and '工作台' in sent[0]['text']
     assert client.get('/api/groups').json()['leads'][0]['state'] == 'unknown'
 
 
@@ -249,12 +256,18 @@ def test_private_pairing_and_successful_push(client, monkeypatch):
         sent.append(params)
         return {'ok': True}
     monkeypatch.setattr(worker, 'telegram', fake)
+    assert '无待发提醒' in worker.notify()
     upload(count=1, body='需要购买 API')
     model(monkeypatch, all_hits)
     worker.analyze_batch()
-    assert worker.notify() == '推送成功'
+    assert worker.notify() == '已发送 1 条提醒'
     worker.notify()
     assert len(sent) == 1 and sent[0]['chat_id'] == '22'
+    assert '测试昵称' not in sent[0]['text'] and '需要购买 API' not in sent[0]['text']
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        assert notice.status == 'sent' and notice.accepted_at and not notice.confirmed_at
+        assert notice.attempts == 1
     assert client.post(path, json={}).status_code == 409
     assert client.get('/api/groups').json()['counts'] == {'sent': 1}
 
@@ -288,8 +301,201 @@ def test_truncated_batch_requeues_and_splits(client, monkeypatch):
     assert client.get('/api/groups').json()['counts'] == {'pending':4}
     assert '本批 2 条' in worker.analyze_batch()
 
+def test_unbound_lead_notification_is_blocked_and_not_backfilled(client, monkeypatch):
+    setup_group(client)
+    upload(count=1, body='需要购买 API')
+    model(monkeypatch, all_hits)
+    worker.analyze_batch()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        assert notice.kind == 'lead' and notice.status == 'blocked' and notice.recipient == ''
+        lead_id = notice.lead_id
+    sent = []
+    monkeypatch.setenv('TG_TOKEN', 'mock')
+
+    def fake(method, **params):
+        sent.append((method, params))
+        return {'ok': True}
+    monkeypatch.setattr(worker, 'telegram', fake)
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    assert '无待发提醒' in worker.notify()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        assert notice.status == 'blocked' and notice.recipient == ''
+        inbox = s.scalar(select(Inbox).where(Inbox.lead_id == lead_id))
+        assert inbox.state == 'ready' and inbox.retry_at == 0
+    assert sent == []
+
+
+def test_owner_alert_429_then_unknown_is_not_replayed(client, monkeypatch):
+    setup_group(client)
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    monkeypatch.setenv('TG_TOKEN', 'mock')
+    upload(count=1, body='需要购买 API')
+    model(monkeypatch, all_hits)
+    worker.analyze_batch()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        notice_id, lead_id = notice.id, notice.lead_id
+    sent = []
+
+    def fake(method, **params):
+        sent.append(params)
+        if len(sent) == 1:
+            return {'ok': False, 'error_code': 429, 'parameters': {'retry_after': 30}}
+        raise httpx.ReadTimeout('timeout')
+    monkeypatch.setattr(worker, 'telegram', fake)
+    assert '限流' in worker.notify()
+    with Session() as s:
+        notice = s.get(GroupNotification, notice_id)
+        assert notice.status == 'pending' and notice.attempts == 1
+        assert notice.retry_at > time.time()
+        inbox = s.scalar(select(Inbox).where(Inbox.lead_id == lead_id))
+        assert inbox.state == 'ready' and inbox.retry_at > time.time()
+    worker.notify()
+    assert len(sent) == 1
+    with Session.begin() as s:
+        s.get(GroupNotification, notice_id).retry_at = 0
+    assert '未知' in worker.notify()
+    with Session() as s:
+        notice = s.get(GroupNotification, notice_id)
+        assert notice.status == 'unknown' and notice.attempts == 2
+        assert notice.accepted_at == '' and notice.retry_at == 0
+        inbox = s.scalar(select(Inbox).where(Inbox.lead_id == lead_id))
+        assert inbox.state == 'unknown' and inbox.retry_at == 0
+    worker.notify()
+    assert len(sent) == 2
+
+
+def test_summary_enqueue_is_minimal_and_has_fixed_members(client):
+    setup_group(client)
+    upload(count=1, body='私密正文')
+    with Session.begin() as s:
+        b = bridge(s, 'telegram')
+        b.account = '42'
+        b.cursors = {'report_end': int(time.time()) - 2000}
+        s.add(ChannelRun(channel='github', status='success', finished_at=now()))
+    payload = worker.enqueue_summary('42')
+    assert payload['messages'] == 1 and payload['leads'] == 0 and payload['pending'] == 1
+    assert payload['runs'] == [['github', 'success', 1]]
+    with Session() as s:
+        notices = list(s.scalars(select(GroupNotification)))
+        assert len(notices) == 1
+        notice = notices[0]
+        assert notice.kind == 'summary' and notice.status == 'pending' and notice.recipient == '42'
+        assert len(notice.payload['members']) == 64
+        text = worker.notification_text(notice)
+        assert '私密正文' not in text and '测试昵称' not in text
+        assert '本期群消息 1 条' in text and 'github' in text and worker.LINK in text
+    assert worker.enqueue_summary('42') is None
+
+
+def test_summary_is_not_created_without_changes():
+    with Session.begin() as s:
+        b = bridge(s, 'telegram')
+        b.account = '42'
+        b.cursors = {'report_end': int(time.time()) - 2000}
+    old_end = int(b.cursors['report_end'])
+    assert worker.enqueue_summary('42') is None
+    with Session() as s:
+        assert s.scalar(select(GroupNotification)) is None
+        assert bridge(s, 'telegram').cursors['report_end'] > old_end
+
+
+def test_owner_alert_rejected_is_recorded_without_retry(client, monkeypatch):
+    setup_group(client)
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    monkeypatch.setenv('TG_TOKEN', 'mock')
+    upload(count=1, body='需要购买 API')
+    model(monkeypatch, all_hits)
+    worker.analyze_batch()
+    sent = []
+
+    def fake(method, **params):
+        sent.append(params)
+        return {'ok': False, 'error_code': 400, 'description': 'bad request'}
+    monkeypatch.setattr(worker, 'telegram', fake)
+    assert '被平台拒绝' in worker.notify()
+    worker.notify()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        assert notice.status == 'rejected' and notice.retry_at == 0 and notice.attempts == 1
+        assert s.scalar(select(Inbox).where(Inbox.lead_id == notice.lead_id)).state == 'rejected'
+    assert len(sent) == 1
+
+
+def test_owner_alert_429_then_success_uses_retry(client, monkeypatch):
+    setup_group(client)
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    monkeypatch.setenv('TG_TOKEN', 'mock')
+    upload(count=1, body='需要购买 API')
+    model(monkeypatch, all_hits)
+    worker.analyze_batch()
+    sent = []
+
+    def fake(method, **params):
+        sent.append(params)
+        if len(sent) == 1:
+            return {'ok': False, 'error_code': 429, 'parameters': {'retry_after': 5}}
+        return {'ok': True}
+    monkeypatch.setattr(worker, 'telegram', fake)
+    assert '限流' in worker.notify()
+    with Session.begin() as s:
+        s.scalar(select(GroupNotification)).retry_at = 0
+    assert worker.notify() == '已发送 1 条提醒'
+    worker.notify()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        assert notice.status == 'sent' and notice.accepted_at and notice.attempts == 2
+    assert len(sent) == 2
+
+
+def test_lead_notification_enqueue_is_idempotent():
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    with Session.begin() as s:
+        worker.enqueue_lead_notification(s, 999, 'qq')
+        worker.enqueue_lead_notification(s, 999, 'qq')
+    with Session() as s:
+        rows = list(s.scalars(select(GroupNotification)))
+    assert len(rows) == 1
+    assert rows[0].status == 'pending' and rows[0].recipient == '42'
+
+
+def test_startup_marks_sending_notifications_unknown():
+    key = worker.notification_key('lead', '999', '42', 'telegram')
+    with Session.begin() as s:
+        s.add(GroupNotification(key=key, kind='lead', lead_id=999, recipient='42', status='sending'))
+    worker.recover_startup()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification).filter_by(key=key))
+        assert notice.status == 'unknown' and notice.last_error == 'worker_restart'
+
+
+def test_scheduled_scan_uses_short_settle_window(monkeypatch):
+    calls = []
+
+    def eligible(_session, _state, _limit, cutoff):
+        calls.append(cutoff)
+        return [object()] if len(calls) == 1 else []
+
+    def analyze(cutoff):
+        calls.append(cutoff)
+        return '本批 1 条 · 模型审核 1 段 · 识别 1 条 · 待核 0 条 · 排除 0 条'
+    monkeypatch.setattr(worker, 'eligible', eligible)
+    monkeypatch.setattr(worker, 'analyze_batch', analyze)
+    result = worker.scheduled_scan()
+    assert result == '扫描完成 · 等待新消息'
+    cutoff = worker.datetime.fromisoformat(calls[1])
+    delta = (worker.datetime.now(worker.timezone.utc) - cutoff).total_seconds()
+    assert 14 <= delta < 30
+
+
 def test_outbound_owner_pair_and_hourly_result(client, monkeypatch):
-    from app.db import ChannelRun, now
     monkeypatch.setenv('TG_TOKEN','test')
     sent = []
     def fake(method, **params):
