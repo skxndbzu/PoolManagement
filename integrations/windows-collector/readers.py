@@ -363,6 +363,169 @@ async def red_circle_title(image, name):
     return False
 
 
+def _wechat_page_color(body):
+    width, height = body.size
+    if width <= 0 or height <= 0:
+        return (255, 255, 255)
+    strip = body.crop((min(2, width - 1), 0, min(8, width), height)).convert("RGB")
+    colors = strip.getcolors(maxcolors=max(1, strip.width * strip.height))
+    if not colors:
+        return strip.getpixel((0, 0))
+    return max(colors, key=lambda item: item[0])[1]
+
+
+def _wechat_bubble_mask(body):
+    from PIL import Image, ImageChops
+    rgb = body.convert("RGB")
+    width, height = rgb.size
+    if width <= 0 or height <= 0:
+        return None
+    background = _wechat_page_color(rgb)
+    background_luma = (299 * background[0] + 587 * background[1] + 114 * background[2]) // 1000
+    red, green, blue = rgb.split()
+    high = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    low = ImageChops.darker(ImageChops.darker(red, green), blue)
+    neutral = ImageChops.difference(high, low).point(lambda value: 255 if value <= 18 else 0)
+    luma = rgb.convert("L")
+    different = ImageChops.difference(
+        luma, Image.new("L", rgb.size, background_luma)).point(
+        lambda value: 255 if value >= 6 else 0)
+    return ImageChops.multiply(neutral, different)
+
+
+def _wechat_legacy_rows(body, lines, incoming_x_max):
+    rows = []
+    for text, rect in lines:
+        x = int(rect.x)
+        y = int(rect.y + rect.height / 2)
+        if 6 <= x <= incoming_x_max and min(body.getpixel((x - 6, y))) >= 250:
+            rows.append(("微信 OCR（发言人未知）", text))
+    return rows
+
+
+def _wechat_label(nickname):
+    if not nickname:
+        return "微信 OCR（发言人未知）"
+    value = " ".join(nickname.replace("\x00", "").split())
+    return value[:256] or "微信 OCR（发言人未知）"
+
+
+def _wechat_rows(body, lines, incoming_x_max):
+    """Group incoming OCR lines by visible bubble; fall back to line reading.
+
+    Uses only the visible body pixels. Green/own bubbles are excluded by the
+    neutral-colour mask and the incoming x bound; system/time lines outside
+    bubbles are not read. OCR nicknames are still not stable account IDs.
+    """
+    width, height = body.size
+    if not lines or width <= 0 or height <= 0:
+        return []
+    mask = _wechat_bubble_mask(body)
+    if mask is None:
+        return _wechat_legacy_rows(body, lines, incoming_x_max)
+    pixels = mask.tobytes()
+    labels = [-1] * (width * height)
+    components = {}
+    seeded = {}
+    next_label = 0
+    for index, (_text, rect) in enumerate(lines):
+        x = int(rect.x)
+        y = int(rect.y + rect.height / 2)
+        if x > incoming_x_max or x < 6 or y < 0 or y >= height:
+            continue
+        seed = y * width + (x - 6)
+        if not pixels[seed]:
+            continue
+        label = labels[seed]
+        if label < 0:
+            label = next_label
+            next_label += 1
+            stack = [seed]
+            labels[seed] = label
+            min_x = max_x = x - 6
+            min_y = max_y = y
+            while stack:
+                current = stack.pop()
+                row, column = divmod(current, width)
+                if column < min_x:
+                    min_x = column
+                elif column > max_x:
+                    max_x = column
+                if row < min_y:
+                    min_y = row
+                elif row > max_y:
+                    max_y = row
+                if column > 0:
+                    neighbor = current - 1
+                    if pixels[neighbor] and labels[neighbor] < 0:
+                        labels[neighbor] = label
+                        stack.append(neighbor)
+                if column + 1 < width:
+                    neighbor = current + 1
+                    if pixels[neighbor] and labels[neighbor] < 0:
+                        labels[neighbor] = label
+                        stack.append(neighbor)
+                if row > 0:
+                    neighbor = current - width
+                    if pixels[neighbor] and labels[neighbor] < 0:
+                        labels[neighbor] = label
+                        stack.append(neighbor)
+                if row + 1 < height:
+                    neighbor = current + width
+                    if pixels[neighbor] and labels[neighbor] < 0:
+                        labels[neighbor] = label
+                        stack.append(neighbor)
+            components[label] = (min_x, min_y, max_x, max_y)
+        seeded[index] = label
+    if not seeded:
+        return _wechat_legacy_rows(body, lines, incoming_x_max)
+
+    grouped = {}
+    for index, label in seeded.items():
+        grouped.setdefault(label, []).append(index)
+    for index, (_text, rect) in enumerate(lines):
+        if index in seeded:
+            continue
+        center_x = int(rect.x + rect.width / 2)
+        center_y = int(rect.y + rect.height / 2)
+        for label, (min_x, min_y, max_x, max_y) in components.items():
+            if min_x - 1 <= center_x <= max_x + 1 and min_y - 1 <= center_y <= max_y + 1:
+                grouped.setdefault(label, []).append(index)
+                break
+    used = {index for indexes in grouped.values() for index in indexes}
+    rows = []
+    for label, indexes in sorted(grouped.items(), key=lambda item: components[item[0]][1]):
+        min_x, min_y, _max_x, _max_y = components[label]
+        nickname = None
+        candidates = []
+        for index, (text, rect) in enumerate(lines):
+            if index in used:
+                continue
+            left = int(rect.x)
+            bottom = int(rect.y + rect.height)
+            gap = min_y - bottom
+            if gap < -2 or gap > 48:
+                continue
+            if not (min_x - 40 <= left <= min_x + 80 and left <= incoming_x_max):
+                continue
+            center_x = int(rect.x + rect.width / 2)
+            center_y = int(rect.y + rect.height / 2)
+            if any(inner[0] - 1 <= center_x <= inner[2] + 1 and
+                   inner[1] - 1 <= center_y <= inner[3] + 1
+                   for inner in components.values()):
+                continue
+            candidates.append((gap, left, index, text))
+        if candidates:
+            gap, _left, index, nickname = min(candidates)
+            used.add(index)
+        texts = [lines[index][0].replace("\x00", "") for index in sorted(
+            indexes, key=lambda i: (int(lines[i][1].y), int(lines[i][1].x)))]
+        body_text = "\n".join(value for value in texts if value)
+        if body_text:
+            rows.append((_wechat_label(nickname), body_text))
+    return rows
+
+
 async def _wechat_frame_parse(frame, source, rooms):
     """Identify the exact group and extract incoming text from one frame."""
     edge = source["title_height"]
@@ -381,13 +544,7 @@ async def _wechat_frame_parse(frame, source, rooms):
     if not room:
         return None, []
     body = frame.crop((0, edge, frame.width, frame.height)).convert("RGB")
-    rows = []
-    for text, rect in await recognize(body):
-        # Light theme only. Require a left-aligned white incoming text bubble.
-        x = int(rect.x)
-        y = int(rect.y + rect.height / 2)
-        if 6 <= x <= source["incoming_x_max"] and min(body.getpixel((x - 6, y))) >= 250:
-            rows.append(("微信 OCR（发言人未知）", text))
+    rows = _wechat_rows(body, await recognize(body), source["incoming_x_max"])
     return room, rows
 
 

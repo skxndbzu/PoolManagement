@@ -11,7 +11,7 @@ from unittest.mock import patch
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from PIL import Image
+from PIL import Image, ImageDraw
 import readers
 from collector import Spool
 from window_targets import WindowTarget
@@ -197,6 +197,62 @@ class WindowReaderTests(unittest.TestCase):
                 by_room.setdefault(event["room"], []).append(event["body"])
             self.assertEqual(by_room, {"r": ["甲二"], "s": ["乙二"]})
             self.assertEqual(self.spool.gaps("r") + self.spool.gaps("s"), [])
+
+    def test_wechat_groups_multiline_bubbles_and_extracts_ocr_nicknames(self):
+        source = dict(platform="wechat", title_height=60, incoming_x_max=130,
+                      groups=[dict(id="r", name="群甲")])
+        image = Image.new("RGB", (590, 340), (238, 238, 238))
+        draw = ImageDraw.Draw(image)
+        for box in ((40, 30, 320, 100), (40, 130, 320, 190), (40, 220, 300, 260)):
+            draw.rounded_rectangle((box[0], box[1] + 60, box[2], box[3] + 60),
+                                   radius=10, fill=(255, 255, 255))
+        draw.rounded_rectangle((380, 180, 560, 240), radius=10, fill=(149, 236, 105))
+        lines = [
+            ("张三", (45, 10, 40, 16)),
+            ("需要 GPT", (60, 40, 100, 20)),
+            ("API 服务", (60, 72, 100, 20)),
+            ("李四", (45, 110, 40, 16)),
+            ("多少钱", (60, 145, 80, 20)),
+            ("无昵称消息", (60, 232, 100, 20)),
+            ("12:00", (220, 300, 90, 16)),
+            ("自己发送", (390, 130, 80, 20)),
+        ]
+
+        async def recognize(image):
+            if image.height == source["title_height"]:
+                return [("群甲（12）", SimpleNamespace(x=0, y=0, width=200, height=30))]
+            return [(text, SimpleNamespace(x=x, y=y, width=w, height=h))
+                    for text, (x, y, w, h) in lines]
+
+        with patch.object(readers, "recognize", side_effect=recognize):
+            room, rows = asyncio.run(readers._wechat_frame_parse(
+                image, source, {"群甲": "r"}))
+        self.assertEqual(room, "r")
+        self.assertEqual(rows, [
+            ("张三", "需要 GPT\nAPI 服务"),
+            ("李四", "多少钱"),
+            ("微信 OCR（发言人未知）", "无昵称消息"),
+        ])
+
+    def test_wechat_grouping_handles_darker_bubbles(self):
+        source = dict(platform="wechat", title_height=60, incoming_x_max=130,
+                      groups=[dict(id="r", name="群甲")])
+        image = Image.new("RGB", (590, 340), (250, 250, 250))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((40, 150, 320, 220), radius=10, fill=(238, 238, 240))
+        lines = [("王五", (45, 70, 40, 16)), ("需要 API", (60, 100, 100, 20))]
+
+        async def recognize(image):
+            if image.height == source["title_height"]:
+                return [("群甲（12）", SimpleNamespace(x=0, y=0, width=200, height=30))]
+            return [(text, SimpleNamespace(x=x, y=y, width=w, height=h))
+                    for text, (x, y, w, h) in lines]
+
+        with patch.object(readers, "recognize", side_effect=recognize):
+            room, rows = asyncio.run(readers._wechat_frame_parse(
+                image, source, {"群甲": "r"}))
+        self.assertEqual(room, "r")
+        self.assertEqual(rows, [("王五", "需要 API")])
 
     def test_wechat_wrong_title_never_reads_body(self):
         source = dict(platform="wechat", executable=WX, window_size=[640, 400],
