@@ -41,7 +41,7 @@
 | ENV-01 | 独立工作树、工作分支、iteration lock | 本工作树 `.agent` | `git -C D:/Project/poolManagement-multiwindow status`；锁进程检查 | 工作树从 af467b5 建立，锁已持有 | 已实现 | 本文件、baseline 证据 | 无 | 本阶段完成后释放锁并提交 |
 | ENV-02 | 本机官方客户端、Windows、Python | `integrations/windows-collector/requirements.txt` | 客户端文件版本/Authenticode/窗口元数据检查 | QQ 9.9.37.54395、微信 4.2.2.14；Windows 26300/DPI 120 | 已实现 | [baseline 证据](evidence/2026-12-28-baseline.md) | 微信版本与历史验证版本不同 | 重新校准微信 OCR |
 | ENV-03 | 线上只读检查权限 | `/root/poolGuard/huoke`（由远程只读核对，未改） | 容器状态、导入 `app.group_ingest`、环境变量名、bridge/Inbox 计数 | 生产仍为 retired-gateways；group_ingest 缺失；worker 未运行 | 已实现 | 本文件、baseline 证据 | 新版本尚未部署 | 完成差异核对与发布设计 |
-| QA-A1 | 独立工作树、隔离数据 | `integrations/windows-collector/test_*.py` | `python -B -m unittest discover -s integrations/windows-collector -p "test_*.py"` | 期望全部通过；实测 31 项通过 | 模拟通过 | 本轮终端运行；baseline/window-targets/delta-gap 证据 | 无 | 后续每次改动回归 |
+| QA-A1 | 独立工作树、隔离数据 | `integrations/windows-collector/test_*.py` | `python -B -m unittest discover -s integrations/windows-collector -p "test_*.py"` | 期望全部通过；实测 36 项通过 | 模拟通过 | 本轮终端运行；baseline/window-targets/delta-gap/windowed-readers 证据 | 无 | 后续每次改动回归 |
 | QA-A2 | 独立工作树、隔离 SQLite | `modules/huoke/backend/tests/test_group_ingest.py`、`test_groups.py`、`test_social.py` | `python -m pytest tests/test_group_ingest.py tests/test_groups.py tests/test_social.py -q` | 期望通过；实测 51 项通过 | 模拟通过 | 本轮终端运行；baseline 证据 | 无 | 后续全量 pytest/PostgreSQL |
 | QA-A3 | 干净工作树、Node/npm、PostgreSQL | 全仓库 | `npm ci`、`HUOKE_UI_BASE=/huoke/ npm run build`、全量 pytest、PostgreSQL 并发/迁移、UI 脚本、本地预览 check | 尚未在干净工作树执行 | 未启用 | baseline 证据 | 前端依赖/数据库测试条件未装齐 | 下一阶段安排完整构建验证 |
 | READ-01 | 非告警测试 QQ、授权测试群、官方客户端、编号新消息 | `integrations/windows-collector/readers.py`（现有前台单群 reader） | 两台授权窗口分别发送/核对编号消息；目前只能先复测单群 | 期望真机增量；当前未执行 | 受阻 | baseline 证据 | 没有测试账号/测试群；告警主号禁用 | 等待用户提供测试条件后复测当前版本 |
@@ -50,6 +50,7 @@
 | READ-04 | 非告警测试微信、2 个授权群、可并排的独立窗口 | 计划窗口绑定/独立取帧组件 | 连续 60 分钟，每群至少 20 条编号消息；核对真值 | 目标 2 群、无串群/漏读；当前未执行 | 未启用 | baseline 证据 | 多窗口方案未实现；测试账号缺失 | 验证 PrintWindow/Windows.Graphics.Capture 的窗口级取帧并做 PoC |
 | READ-05 | 授权测试窗口、固定布局、前后核对 | 计划 `integrations/windows-collector/` 窗口绑定模块 | 绑定 HWND/窗口身份/账号/群标题；重名、重登、进程重建测试 | 不能只凭显示名；需唯一身份和暂停机制 | 未启用 | — | 没有测试环境；当前实现仅检查群名/前台 | 设计并实现窗口与群身份绑定 |
 | READ-05A | Windows、目标进程路径 | `integrations/windows-collector/window_targets.py`、`test_window_targets.py` | 采集器离线测试；只读窗口元数据 CLI smoke | 23 项测试通过；路径/尺寸/状态过滤；当前两个官方客户端各发现 1 个可用大型窗口 | 模拟通过 | [window targets 证据](evidence/2026-12-28-window-targets.md) | 仅发现有元数据；无测试账号做双窗口/消息更新 PoC | 接入显式绑定和逐窗口采样；真实 PoC 等待测试环境 |
+| READ-05B | 合成的已确认窗口目标；QQ UIA/微信可见帧 | `readers.py` 的 `read_qq_target`/`read_wechat_target`/`read_window_target`、`test_window_readers.py` | 采集器离线测试（36 项通过）；合成 QQ/微信各两个窗口轮询 | 两窗口各自路由、无前台调用、未列群/错标题不读正文、元数据变化丢弃样本 | 模拟通过 | [windowed readers 证据](evidence/2026-12-28-windowed-readers.md) | 无真实账号/客户端验证；无绑定持久化；新的多窗口路径未接入默认 `read()` | 做人工确认绑定与多窗口编排；等待授权测试号进行 60 分钟真机验证 |
 | READ-06 | 脱敏合成 UIA/帧样本、无真实账号 | 计划新增 replay 测试夹具 | 窗口回放驱动窗口绑定、解析、增量、上传链路 | 无真实账号也能回归离线组件 | 未启用 | — | 测试拆分尚未开始 | 先拆出窗口/采样/解析/差分接口并建合成夹具 |
 | READ-07 | 合成/脱敏帧序列 | `readers.py desktop_delta`、`collector.py Spool.gaps` | 采集器离线测试（31 项通过）；序列覆盖首次、重复、裁剪、OCR 差异、撤回/回滚、无重叠 | 无可靠重叠写本地 gap 并恢复基线；重复发言不合并；真实客户端与重绘未验证 | 模拟通过 | [delta/gap 证据](evidence/2026-12-28-delta-gap.md) | gap 未进入设备协议/服务端/工作台；基线文本保护未实现；真实 UIA/OCR 未验证 | 扩展设备协议与健康展示；真实双窗口测试后复核 |
 | READ-08 | 脱敏微信画面/本地 OCR | `readers.py` 微信解析计划 | 合成气泡、未知发言人、引用、多行、本人气泡 | 未知发言人不合并为客户；正文不清进待核 | 未启用 | 设计评审第 3 节 | 当前每行均用一个未知标签 | 实现气泡分组与未知身份单列 |
@@ -93,6 +94,6 @@
 ## 当前下一步
 
 1. 在上述最小测试条件准备期间，先在离线层拆分窗口发现/绑定、逐窗口采样、解析、增量和上传，补合成 UIA 树与合成帧。
-2. 已完成只读窗口元数据发现组件和本地 `desktop_delta` gap/重复回归；采集器测试 31 项通过。下一步增加显式授权绑定、逐窗口采样、合成窗口回放，以及 gap 的设备协议/服务端健康通路；不启用真实账号。
+2. 已完成只读窗口元数据、本地 `desktop_delta` gap/重复回归和按窗口读取组件；采集器测试 36 项通过。下一步做人工确认窗口绑定、多窗口编排与 gap 的设备协议/服务端健康通路；真机 60 分钟测试仍等待授权测试账号、测试群和窗口环境。
 3. 测试条件到位后，按 QQ、微信各 2 群执行 60 分钟真机 PoC，分别报告覆盖、误报、重复、串群和最长中断。
 4. 真实多窗口失败时按任务书降级并给出准确容量，不得宣称全自动多群完成。

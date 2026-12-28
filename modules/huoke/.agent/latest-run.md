@@ -69,3 +69,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - `Spool` 新增本地 `gaps` 表、`Spool.gaps()`，消息、基线、时间和 gap 在同事务提交；旧签名基线可兼容一次。诊断 `CountOnly` 继续保持不保留正文，只保存哈希。
 - 采集器测试 31 项通过；huoke 群聊定向测试 51 项通过。新增测试覆盖首次、同文重复、OCR 差异、裁剪、撤回/回滚、旧基线、单行短模糊拒绝。
 - 证据 `modules/huoke/.agent/evidence/2026-12-28-delta-gap.md`。gap 尚未接入设备协议/服务端/工作台；基线新格式会在本地保留归一化后的上一屏文本，DPAPI/ACL/清理仍未实施。没有真实客户端的抖动或重绘验证。
+
+## 2026-12-28 按窗口读取组件
+
+- 新增 `read_qq_target`、`read_wechat_target`、`read_window_target`：按显式传入的窗口目标读取，不要求前台、不激活窗口；读取前后核对进程、类名、矩形、DPI、可见/最小化/遮挡状态。QQ 逐目标使用 UIA ControlView；微信逐目标只取可见窗口像素。
+- 抽取共用的微信帧解析函数，前台旧路径语义保持不变。新增合成双 QQ 窗口/双微信窗口测试，验证内容分别路由到正确 room、未列群不读消息 pane、错标题不读正文、窗口变化时丢弃样本、新路径不调用 foreground。
+- 采集器测试更新为 36 项通过。证据 `modules/huoke/.agent/evidence/2026-12-28-windowed-readers.md`。
+- 这些按窗口函数尚未接入默认 `read()`；人工确认窗口绑定、多窗口编排、账号核验、窗口重建处理和真实客户端测试仍未完成。微信目前只支持可见且无遮挡的屏幕区域，尚未做 PrintWindow/Windows.Graphics.Capture、最小化、DPI 变化和 RDP 测试。

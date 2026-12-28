@@ -10,6 +10,7 @@ import unicodedata
 from uuid import uuid4
 
 from collector import digest, now
+import window_targets
 
 ROOM = "selected"
 _FUZZY_MIN_CHARS = 6
@@ -223,6 +224,62 @@ def read_qq(source, spool, rooms):
     return "ready" if rows else "waiting"
 
 
+def _same_process(executable, expected):
+    return (os.path.normcase(os.path.abspath(executable))
+            == os.path.normcase(os.path.abspath(expected)))
+
+
+def _target_current(source, target):
+    """Re-check a bound HWND without activating it or reading its content."""
+    if not (target.visible and not target.minimized and not target.cloaked):
+        return False
+    if not _same_process(target.executable, source["executable"]):
+        return False
+    try:
+        current = window_targets.window_target(target.hwnd)
+    except OSError:
+        return False
+    return (current.visible and not current.minimized and not current.cloaked
+            and current.rect == target.rect
+            and current.dpi == target.dpi
+            and current.class_name == target.class_name
+            and _same_process(current.executable, source["executable"]))
+
+
+def _qq_window_root(hwnd):
+    import uiautomation as auto
+    return auto.ControlFromHandle(hwnd)
+
+
+def read_qq_target(target, source, spool, rooms):
+    """Read one caller-authorized QQ window; never changes focus.
+
+    The caller must pass a window from an already confirmed local binding.
+    This function verifies the current window and chat header before emitting
+    any rows, but does not establish account or group identity by itself.
+    """
+    use_dpi_awareness()
+    use_control_view()
+    if not _target_current(source, target):
+        return "waiting"
+    root = _qq_window_root(target.hwnd)
+    header = root.ButtonControl(searchDepth=25, Compare=lambda control, depth:
+                                "chat-header__contact-name" in control.ClassName.split())
+    if not header.Exists(0, 0):
+        return "waiting"
+    name = header.Name.strip()
+    if name not in rooms:
+        return "waiting"
+    pane = root.PaneControl(searchDepth=25, Name="消息列表")
+    if not pane.Exists(0, 0):
+        return "error"
+    rows = list(qq_rows(pane))
+    if not _target_current(source, target) or not header.Exists(0, 0) or header.Name.strip() != name:
+        return "waiting"
+    desktop_delta(spool, rooms[name], rows)
+    return "ready" if rows else "waiting"
+
+
 async def recognize(image):
     from winrt.windows.globalization import Language
     from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
@@ -304,6 +361,34 @@ async def red_circle_title(image, name):
     return False
 
 
+async def _wechat_frame_parse(frame, source, rooms):
+    """Identify the exact group and extract incoming text from one frame."""
+    edge = source["title_height"]
+    title_image = frame.crop((0, 0, frame.width, edge))
+    title = await recognize(title_image)
+    room = None
+    for name, room_id in rooms.items():
+        if name.startswith("🔴"):
+            if await red_circle_title(title_image, name):
+                room = room_id
+                break
+        elif len(title) == 1:
+            room = wechat_name(title[0][0], {name: room_id})
+            if room:
+                break
+    if not room:
+        return None, []
+    body = frame.crop((0, edge, frame.width, frame.height)).convert("RGB")
+    rows = []
+    for text, rect in await recognize(body):
+        # Light theme only. Require a left-aligned white incoming text bubble.
+        x = int(rect.x)
+        y = int(rect.y + rect.height / 2)
+        if 6 <= x <= source["incoming_x_max"] and min(body.getpixel((x - 6, y))) >= 250:
+            rows.append(("微信 OCR（发言人未知）", text))
+    return room, rows
+
+
 async def read_wechat(source, spool, rooms):
     from PIL import ImageGrab
     use_dpi_awareness()
@@ -324,28 +409,35 @@ async def read_wechat(source, spool, rooms):
     frame = ImageGrab.grab(bbox=box, all_screens=True)
     if foreground(source["executable"]) != target or not visible_area(handle, box):
         return "waiting"
-    title_image = frame.crop((0, 0, frame.width, edge))
-    title = await recognize(title_image)
-    room = None
-    for name, room_id in rooms.items():
-        if name.startswith("🔴"):
-            if await red_circle_title(title_image, name):
-                room = room_id
-                break
-        elif len(title) == 1:
-            room = wechat_name(title[0][0], {name: room_id})
-            if room:
-                break
+    room, rows = await _wechat_frame_parse(frame, source, rooms)
     if not room:
         return "waiting"
-    body = frame.crop((0, edge, frame.width, frame.height)).convert("RGB")
-    rows = []
-    for text, rect in await recognize(body):
-        # Light theme only. Require a left-aligned white incoming text bubble.
-        x = int(rect.x)
-        y = int(rect.y + rect.height / 2)
-        if 6 <= x <= source["incoming_x_max"] and min(body.getpixel((x - 6, y))) >= 250:
-            rows.append(("微信 OCR（发言人未知）", text))
+    desktop_delta(spool, room, rows)
+    return "ready" if rows else "waiting"
+
+
+async def read_wechat_target(target, source, spool, rooms):
+    """Read one caller-authorized WeChat window using only visible screen pixels."""
+    from PIL import ImageGrab
+    use_dpi_awareness()
+    if not _target_current(source, target):
+        return "waiting"
+    if [target.width, target.height] != source["window_size"]:
+        return "waiting"
+    x1, y1, x2, y2 = source["chat_box"]
+    edge = source["title_height"]
+    if not (0 <= x1 < x2 <= target.width and 0 <= y1 < y1+edge < y2 <= target.height):
+        raise ValueError("invalid capture area")
+    left, top = target.rect[0], target.rect[1]
+    box = (left+x1, top+y1, left+x2, top+y2)
+    if not visible_area(target.hwnd, box):
+        return "waiting"
+    frame = ImageGrab.grab(bbox=box, all_screens=True)
+    if not _target_current(source, target) or not visible_area(target.hwnd, box):
+        return "waiting"
+    room, rows = await _wechat_frame_parse(frame, source, rooms)
+    if not room or not _target_current(source, target) or not visible_area(target.hwnd, box):
+        return "waiting"
     desktop_delta(spool, room, rows)
     return "ready" if rows else "waiting"
 
@@ -400,3 +492,13 @@ async def read(source, spool, selected):
     if source["platform"] == "wechat":
         return await read_wechat(source, spool, rooms)
     return await read_telegram(source, spool, selected)
+
+
+async def read_window_target(source, spool, selected, target):
+    """Read a caller-confirmed window target; no window discovery or activation."""
+    rooms = {r["name"]: r["id"] for r in source["groups"] if r["id"] in selected}
+    if source["platform"] == "qq":
+        return read_qq_target(target, source, spool, rooms)
+    if source["platform"] == "wechat":
+        return await read_wechat_target(target, source, spool, rooms)
+    raise ValueError("window target reading supports qq and wechat only")
