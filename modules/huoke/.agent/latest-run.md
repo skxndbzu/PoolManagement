@@ -244,3 +244,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 服务端 `Gap.epoch` 校验当前选择 epoch；未选房间仍 409，旧/缺失 epoch 缺口通过新响应字段 `gaps_rejected` 返回，客户端确认回执后删除对应本地缺口；未确认仍保留本地行。
 - 新增/扩展测试：旧/无 epoch 缺口拒绝并本地清理、重选后旧缺口拒绝、旧 spool 缺 epoch 列的兼容迁移、后端缺口 epoch 测试；采集器 **66 passed**；`test_group_ingest.py` **16 passed**；SQLite 全量 **247 passed, 1 skipped**。
 - 本轮未改消息 epoch 或 409 行为；旧版采集器必须和服务器一起升级，否则新增 `gaps_rejected` 会导致其缺口回执判断失败。无真实撤销/重选/生产验证，无生产变更。
+
+## 2026-12-29 隔离 PostgreSQL 17 合成库备份/还原
+
+- 在生产主机启动临时、独立 `postgres:17` 容器（`huoke-pgbackup-r25`，独立库 `huoke_backup_test`/`huoke_restore_test`），未连接生产数据库；用当前分支 `init_db` 建库并写入合成代表行。
+- custom-format `pg_dump` 成功，dump SHA-256 `3df34db1…`；`pg_restore --exit-on-error --no-owner` 成功。
+- 对比：30 张表、225 个列定义、51 个索引定义、15 个序列状态及每表行哈希全部一致（10 张非空表）。容器、SSH 转发和临时文件已清理。
+- 仅为合成隔离库验证；生产真实备份/离线副本/还原、完整 PostgreSQL 套件、真实 SSO/群/AI/Telegram 仍未完成，无生产变更。

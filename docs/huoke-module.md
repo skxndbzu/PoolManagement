@@ -10,7 +10,7 @@ Windows 单机安装、模拟联调和账号安全检查见[采集器说明](../
 
 新环境先用 `python -m app.db` 创建检查点表。生产环境须保留已有塔台 SSO，单独为 ingest 配置 HTTPS 入口，保留设备 Authorization，禁止信任客户端传入的塔台身份头。原始 Compose 仅提供本机 HTTP 隔离预览，真实采集不要发往该 HTTP 地址。不要用仓库的演示鉴权覆盖线上 SSO。未配置设备凭据时 API 拒绝上传。AI 与官方 Telegram Bot 在独立的 huoke-groups 进程中运行，未配置 TG_TOKEN 时不会发送通知。个人账号读取使用 telegram_reader，Bot 绑定使用 telegram。群聊只手动跟进。
 
-2026-12-29 只读生产核对显示现有 retired-gateways 数据库存在旧 group_bridges/group_inbox/group_reply_links 但缺少 group_collector_checkpoints、group_gaps、group_notifications、group_switches、prompt_revisions 五张表，现有表列集合与当前 ORM 一致。增量迁移脚本 `deploy/huoke-group-schema-v1.sql` 只创建这五张表；SQLite 连续执行/ORM 列索引核对和临时隔离 PostgreSQL 17 的两次迁移、空库 down、非空 guard、两个并发测试已通过，但完整 PostgreSQL 套件与 pg_dump/restore 演练尚未完成。受控发布/备份/暗部署/回滚顺序见 `deploy/huoke-production-upgrade.md`。旧 qq 遗留 selection 和旧 Inbox 不会被新 ingest/worker 重扫；生产发布授权和旧网关退役状态未改变。
+2026-12-29 只读生产核对显示现有 retired-gateways 数据库存在旧 group_bridges/group_inbox/group_reply_links 但缺少 group_collector_checkpoints、group_gaps、group_notifications、group_switches、prompt_revisions 五张表，现有表列集合与当前 ORM 一致。增量迁移脚本 `deploy/huoke-group-schema-v1.sql` 只创建这五张表；SQLite 连续执行/ORM 列索引核对和临时隔离 PostgreSQL 17 的两次迁移、空库 down、非空 guard、两个并发测试已通过，合成库的 custom-format `pg_dump`/`pg_restore` 也验证了 schema、行哈希和序列一致；完整 PostgreSQL 套件和生产备份/还原仍未完成。受控发布/备份/暗部署/回滚顺序见 `deploy/huoke-production-upgrade.md`。旧 qq 遗留 selection 和旧 Inbox 不会被新 ingest/worker 重扫；生产发布授权和旧网关退役状态未改变。
 
 生产塔台模式由 `TOWER_AUTH_MODE=true` 开启：`GET /api/auth/mode` 返回 `{"tower": true}`，其他 `/api/auth/*` 返回 404；人用 API 只接受网关注入的 `X-Tower-Identity` 与 `X-Huoke-Gateway`，拒绝携带 Bearer 的请求，本地token/密码会话在该模式下不使用。`TOWER_GATEWAY_SECRET` 至少 32 字符，`TOWER_REVIEWER_USERNAME` 对应 reviewer，其余塔台身份为 operator；`lifespan` 在启动时校验这些配置。非塔台模式保留本机预览的 token 与密码登录。
 

@@ -26,7 +26,7 @@
   - 使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`，带事务块，可重复执行。
   - 列定义由当前分支 SQLAlchemy metadata 的 PostgreSQL DDL 生成并逐项校对。
   - SQLite 事务级 smoke test 验证脚本可连续执行两次、表与 ORM 列/索引一致（`backend/tests/test_group_schema_migration.py`）。
-  - 另在临时隔离 PostgreSQL 17 上验证了迁移连续执行两次、空库 down、非空 guard 拒删；两个 PostgreSQL 行锁/并发测试通过（`test_group_ingest.py::test_concurrent_retries_commit_once`、`test_safety.py::test_concurrent_dispatch_claims_only_once`）。这些运行使用临时容器/测试库，已销毁，未触碰生产库；完整 PostgreSQL 套件和 pg_dump/restore 演练仍未执行。
+  - 另在临时隔离 PostgreSQL 17 上验证了迁移连续执行两次、空库 down、非空 guard 拒删；两个 PostgreSQL 行锁/并发测试通过（`test_group_ingest.py::test_concurrent_retries_commit_once`、`test_safety.py::test_concurrent_dispatch_claims_only_once`）。另用合成 schema/数据验证了 custom-format `pg_dump` 和 `pg_restore`：30 张表、225 列、51 索引、15 序列与逐表行哈希均一致（dump SHA-256 `3df34db1…`）。这些运行使用临时容器/测试库，已销毁，未触碰生产库；完整 PostgreSQL 套件和生产备份/还原仍未执行。
 - 回滚：`deploy/huoke-group-schema-v1-down.sql`
   - 仅供隔离/测试空数据库清理：除非 5 张新表全部为空，否则以异常拒绝删除。
   - 正常生产回滚不应运行它；旧 `retired-gateways` 镜像会忽略新增表，保留新数据，不得用数据库还原覆盖新写入。
@@ -73,6 +73,6 @@
 
 ## 仍需完成
 
-- 尚未在隔离 PostgreSQL 17 上执行**完整的**测试套件和 pg_dump/restore 备份还原演练；已完成的是两次新增表迁移、空库/非空 guard down、两个并发测试以及 SQLite 全量回归。
+- 尚未在隔离 PostgreSQL 17 上执行**完整的**测试套件；生产库的真实备份、离线保护和还原演练也未执行。已完成的隔离验证包括两次新增表迁移、空库/非空 guard down、两个并发测试、合成库 `pg_dump`/`pg_restore` 一致性和 SQLite 全量回归。
 - 生产发布授权、真实 SSO/匿名拒绝验证、真实设备心跳、AI provider 实际评估、真实 Telegram 私聊投递、真实 QQ/微信双群 60 分钟、24 小时观察与最终灰度放量均未完成。
 - 当前部署配置/nginx 模板仍需在获得授权后渲染真实网关 secret；本文件不包含 secret。
