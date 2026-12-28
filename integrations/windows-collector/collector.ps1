@@ -59,7 +59,8 @@ $StartupDir = [System.IO.Path]::GetFullPath($StartupDir)
 
 $RuntimeFiles = @(
     'collector.py', 'readers.py', 'window_targets.py', 'window_bindings.py',
-    'window_bind.py', 'desktop_probe.py', 'requirements.txt', 'config.example.json', 'README.md'
+    'window_bind.py', 'local_protection.py', 'desktop_probe.py', 'requirements.txt',
+    'config.example.json', 'README.md'
 )
 
 function Assert-Interactive {

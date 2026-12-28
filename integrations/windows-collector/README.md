@@ -60,7 +60,7 @@ $ops = "$env:LOCALAPPDATA\PoolGuardCollector\collector\collector.ps1"
 - 自动启动必须显式执行 `& $ops install-startup`（当前用户 Startup 快捷方式，只在交互登录会话中运行）；`& $ops remove-startup` 关闭。重复执行不会创建多个入口；建议在配置、绑定和手工 `start` 验证后再启用。
 - 离线脚本测试：`powershell -NoProfile -ExecutionPolicy Bypass -File .\integrations\windows-collector\test_ops.ps1`。它只使用临时目录、假采集器和假凭据，不连接网络、不读取真实账号、不修改用户 Startup 目录。
 - `-PythonPath`/`-SkipDependencies` 仅用于开发测试；`-BaseDir`/`-StartupDir` 可覆盖路径做隔离测试。不要用预览设备 ID 或 HTTP 预览地址配置真实采集。
-- 当前 token 使用 DPAPI；config、绑定文件和 SQLite spool 仍是当前用户目录下的本地文件，依赖用户目录 ACL，尚未实现 spool/绑定文件级 DPAPI、独立配额和清理策略。不要把 spool、绑定文件、配置或 token 文件复制到仓库。
+- token、窗口绑定文件，以及 SQLite 中的待传消息、检查点和 gap detail 使用当前用户 DPAPI 封装；旧版纯文本绑定在通过校验后会自动改写为 DPAPI 封装，旧 spool 首次打开时会加密迁移并 VACUUM。config（群允许名单）和 collector-settings 仍是当前用户目录下文本，目录访问依赖 Windows 用户 profile ACL；不要把 spool、绑定文件、配置或 token 文件复制到仓库。
 
 ## 仅在获准使用测试号之后
 
@@ -77,7 +77,7 @@ python window_bind.py --config <仓库外配置文件> --platform wechat
 
 - 工具会列出该官方客户端可见、未最小化窗口的标题、类名、尺寸和 PID；不会读取或保存群消息正文。
 - 按提示为每个允许群输入窗口编号，并明确确认当前官方客户端登录账号。一个窗口只能绑定一个群；未绑定的群会被跳过。
-- 确认后写入 `%LOCALAPPDATA%\PoolGuardCollector\bindings\<platform>-<账号哈希>.json`；窗口标题不写入文件。可用 `COLLECTOR_BINDINGS_DIR` 改绑定目录。
+- 确认后写入 `%LOCALAPPDATA%\PoolGuardCollector\bindings\<platform>-<账号哈希>.json`；文件内容用当前用户 DPAPI 封装，窗口标题不写入。可用 `COLLECTOR_BINDINGS_DIR` 改绑定目录。
 - 采集器在下一轮自动使用该绑定文件；被选中的群缺少绑定、绑定文件损坏，或窗口进程/PID、类名、位置、大小、DPI 变化时返回读取错误，不会静默回退到前台读取。删除绑定文件才回到前台单窗口模式。
 - 当前登录账号无法由程序自动核实，账号确认和窗口归属由本人在绑定时确认；重登、换号、窗口重建或群改名后必须重新运行绑定工具。
 - 绑定窗口需要保持原位置和大小、可见且不被遮挡。真实双群并发、最小化/遮挡/DPI 变化和 RDP 场景尚未验证。
@@ -88,5 +88,6 @@ python window_bind.py --config <仓库外配置文件> --platform wechat
 4. QQNT 9.9.37 仅使用 UIA。用户自行退出并以 `--force-renderer-accessibility` 启动官方 QQ，手动打开测试群；未绑定窗口时需保持前台，绑定后窗口需保持可见且不被遮挡。仅识别匹配控件的非本人文本，不控制窗口、不点按钮。客户端布局变化可能导致读取失败。
 5. 微信 4.2.1.57 只用本机 Windows 中文 OCR。浅色模式，固定窗口大小，按像素校准 window_size、chat_box（窗口内左、上、右、下，排除会话列表与输入区）、title_height 和 incoming_x_max。仅处理标题精确匹配且带人数的群窗口。窗口遮挡、缩放、换行、滚屏或主题变化会漏读或误判。图像不落盘，不提取密钥，不读取进程内存。QQ 和微信首次观察只记录基线，后续仅抓取与旧内容重叠后的新增行。时间是观察时间，昵称、OCR 文本及发送人不能作为身份或联系授权凭证。
 6. Telegram 需要本人在本机预先授权的 Telethon 会话，环境变量为 TELEGRAM_SESSION_FILE（绝对路径的 .session 文件）、TELEGRAM_API_ID 和 TELEGRAM_API_HASH。account 填本人数字 ID，群用负数 ID。首次仅记录最新位置。通知由独立服务端 Bot 负责。不要上传个人会话文件。
-7. SQLite 暂存位于 `%LOCALAPPDATA%\PoolGuardCollector\spool`，模拟数据位于同级 demo 目录。正文以明文暂存于当前用户目录，需保护本机磁盘和访问权限。只有收到服务端确认才删除待传行，不要将库、日志或会话上传到仓库。已入库记录仍按工作台规则保留。
-8. 收到 HTTP 429 时，采集器不清空本地选择或待传数据；按 `Retry-After`（缺失或非数字时 30 秒，封顶 300 秒）暂停上传，期间仍继续本机只读采样和本地暂存。5xx 或断网按离线处理并在下一周期重试；坏批次和长期限流仍应人工核查。
+7. SQLite 暂存位于 `%LOCALAPPDATA%\PoolGuardCollector\spool`，模拟数据位于同级 demo 目录。待传消息、状态检查点和 gap detail 现在用当前用户 DPAPI 封装，只有收到服务端确认才删除待传行；删除使用 SQLite `secure_delete`，旧纯文本行在首次打开时加密迁移并 VACUUM。房间/消息 ID 列、config 和本地目录 ACL 仍需保护；不要把库、日志或会话上传到仓库。已入库记录仍按工作台规则保留。
+8. 默认队列+缺口上限为 5000（可由 `COLLECTOR_MAX_PENDING` 调整，范围 1–100000）。达到配额时采集器报告读取错误并暂停新增读取，等待上传清空后恢复；确认后的队列项会删除。尚未实现按磁盘字节数或失败类型自动淘汰。
+9. 收到 HTTP 429 时，采集器不清空本地选择或待传数据；按 `Retry-After`（缺失或非数字时 30 秒，封顶 300 秒）暂停上传，期间仍继续本机只读采样和本地暂存。5xx 或断网按离线处理并在下一周期重试；坏批次和长期限流仍应人工核查。

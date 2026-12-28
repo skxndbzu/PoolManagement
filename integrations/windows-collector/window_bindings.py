@@ -14,11 +14,13 @@ import os
 from pathlib import Path
 import tempfile
 
+from local_protection import is_sealed_text, seal_text, unseal_text
 import window_targets
 
 BINDINGS_VERSION = 1
 MAX_BINDINGS = 500
 MAX_FILE_BYTES = 2 * 1024 * 1024
+BINDING_ENTROPY = b"PoolGuardCollector/window-bindings/v1"
 
 
 class BindingError(ValueError):
@@ -156,12 +158,18 @@ def save_bindings(source, bindings, *, account_confirmed=False, path=None):
     payload = json.dumps(document, ensure_ascii=False, indent=2)
     if len(payload.encode("utf-8")) > MAX_FILE_BYTES:
         raise BindingError("binding file too large")
+    sealed = seal_text(payload, BINDING_ENTROPY)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    write_sealed(destination, sealed)
+    return destination
+
+
+def write_sealed(destination, sealed):
     fd, temporary = tempfile.mkstemp(prefix=destination.name + ".", suffix=".tmp",
                                      dir=str(destination.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(payload)
+            handle.write(sealed)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
@@ -170,22 +178,30 @@ def save_bindings(source, bindings, *, account_confirmed=False, path=None):
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-    return destination
 
 
 def _read_document(path):
     if not path.is_file():
         raise BindingError("binding file is missing")
-    if path.stat().st_size > MAX_FILE_BYTES:
+    if path.stat().st_size > MAX_FILE_BYTES * 2:
         raise BindingError("binding file too large")
     try:
         with path.open(encoding="utf-8-sig") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+            raw = handle.read()
+    except (OSError, UnicodeError):
+        raise BindingError("binding file is not valid text") from None
+    sealed = is_sealed_text(raw)
+    try:
+        if sealed:
+            raw = unseal_text(raw, BINDING_ENTROPY)
+        data = json.loads(raw)
+    except BindingError:
+        raise
+    except (OSError, RuntimeError, ValueError, UnicodeError):
         raise BindingError("binding file is not valid JSON") from None
     if not isinstance(data, dict):
         raise BindingError("binding file has invalid structure")
-    return data
+    return data, sealed
 
 
 def load_bindings(source, path=None):
@@ -199,7 +215,7 @@ def load_bindings(source, path=None):
         destination = Path(destination)
     if not destination.exists():
         return None
-    data = _read_document(destination)
+    data, was_sealed = _read_document(destination)
     expected = {"version", "platform", "account", "account_confirmed", "confirmed_at", "bindings"}
     if set(data) != expected or data.get("version") != BINDINGS_VERSION:
         raise BindingError("unsupported binding file")
@@ -236,6 +252,12 @@ def load_bindings(source, path=None):
         seen_windows.add(target.hwnd)
     if len(result) != len(rows):
         raise BindingError("duplicate binding")
+    if not was_sealed:
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        try:
+            write_sealed(destination, seal_text(payload, BINDING_ENTROPY))
+        except OSError:
+            raise BindingError("binding file could not be encrypted") from None
     return result
 
 

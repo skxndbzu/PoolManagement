@@ -52,7 +52,7 @@ while True:
     time.sleep(1)
 '@
     Set-Content -LiteralPath (Join-Path $Source 'collector.py') -Value $dummy -Encoding ASCII
-    foreach ($name in 'readers.py','window_targets.py','window_bindings.py','window_bind.py','desktop_probe.py') {
+    foreach ($name in 'readers.py','window_targets.py','window_bindings.py','window_bind.py','local_protection.py','desktop_probe.py') {
         Set-Content -LiteralPath (Join-Path $Source $name) -Value '# test placeholder' -Encoding ASCII
     }
     Set-Content -LiteralPath (Join-Path $Source 'requirements.txt') -Value '# test' -Encoding ASCII

@@ -33,7 +33,7 @@
 
 - 没有在真实测试账号上启动真实采集器；start/stop 测试使用假采集器，真实环境仍需本人登录后验证。
 - 登录 Startup 快捷方式只验证了创建/参数/去重，没有实际注销/登录周期测试；启动失败时的隐藏 PowerShell 错误没有写入独立 startup 日志。
-- token 使用当前用户 DPAPI，但 config、绑定文件和 SQLite spool 仍为当前用户目录下本地文件；目录 ACL 依赖用户 profile，尚未实现 spool/绑定文件级 DPAPI、配额或清理策略。
+- token 使用当前用户 DPAPI；后续轮次已为 spool 队列/检查点/gap detail 和窗口绑定文件补上 DPAPI、旧纯文本迁移和队列+缺口配额（见 `2026-12-29-local-protection.md`）。config、collector-settings 仍是文本，目录 ACL 依赖用户 profile。
 - 未验证升级时采集器被真实读取/上传阻塞时的中断恢复；`-PurgeData` 不可逆路径未做破坏性测试。
 - 没有生产部署或 Java/后端变更；脚本尚未与工作台开关/通知队列进行真实联调。
 - 自动启动不是默认行为；仍需在本人交互桌面手动验证后显式启用。

@@ -2,14 +2,16 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from collector import (Ingest, RateLimited, Spool, cycle, demo_reader, digest, now,
+from collector import (Ingest, LocalError, RateLimited, Spool, cycle, demo_reader, digest, now,
                        retry_after_seconds, validate)
 from readers import desktop_delta, qq_rows, wechat_name
+import local_protection
 
 SOURCE = dict(enabled=True, platform="qq", account="tester", groups=[dict(id="r", name="群")])
 ENV = {"COLLECTOR_TOKEN": "z" * 32, "COLLECTOR_DEVICE_ID": "unit"}
@@ -329,6 +331,62 @@ class CollectorTests(unittest.TestCase):
         with patch("collector.time.time", return_value=2031.0):
             self.assertTrue(self.poll(waiting))
         self.assertEqual(self.db.pending(), 0)
+
+    def test_spool_payloads_and_checkpoints_are_sealed(self):
+        self.db.append(
+            "r", [dict(id="s1", room="r", sender="u", label="nick", body="secret-body", published=now())],
+            [["nick", "secret-body"]], observed=now(),
+            gap=dict(id="g1", room="r", observed=now(), previous_observed=None,
+                     reason="no_overlap", detail={"secret": "gap-body"}))
+        queue = self.db.db.execute("SELECT payload FROM queue").fetchone()[0]
+        state = self.db.db.execute("SELECT v FROM state WHERE k='last:r'").fetchone()[0]
+        gap = self.db.db.execute("SELECT detail FROM gaps").fetchone()[0]
+        for raw, secret in ((queue, "secret-body"), (state, "secret-body"), (gap, "gap-body")):
+            self.assertTrue(local_protection.is_sealed_text(raw))
+            self.assertNotIn(secret, raw)
+        self.assertEqual(self.db.batch({"r"})[1][0]["body"], "secret-body")
+        self.assertEqual(self.db.gaps("r")[0]["detail"]["secret"], "gap-body")
+
+    def test_spool_migrates_legacy_plaintext_rows(self):
+        self.db.db.close()
+        conn = sqlite3.connect(self.path)
+        conn.execute("INSERT OR REPLACE INTO state VALUES('legacy', ?)",
+                     (json.dumps([["n", "legacy-body"]]),))
+        conn.execute("INSERT INTO queue(room,mid,payload) VALUES('r','legacy-id',?)",
+                     (json.dumps(dict(id="legacy-id", room="r", sender="u", label="n",
+                                      body="legacy-body", published=now())),))
+        conn.execute("INSERT INTO gaps(gid,room,observed,previous_observed,reason,detail)"
+                     " VALUES('lg','r',?,NULL,'no_overlap',?)",
+                     (now(), json.dumps({"secret": "legacy-gap"})))
+        conn.commit()
+        conn.close()
+        reopened = Spool(self.path)
+        self.addCleanup(reopened.db.close)
+        self.assertEqual(reopened.get("legacy"), [["n", "legacy-body"]])
+        for table, column, key, secret in (
+                ("state", "v", "k", "legacy-body"), ("queue", "payload", "mid", "legacy-body"),
+                ("gaps", "detail", "gid", "legacy-gap")):
+            raw = reopened.db.execute(f"SELECT {column} FROM {table}").fetchone()[0]
+            self.assertTrue(local_protection.is_sealed_text(raw))
+            self.assertNotIn(secret, raw)
+        self.assertEqual(reopened.batch({"r"})[1][0]["body"], "legacy-body")
+        self.assertEqual(reopened.gaps("r")[0]["detail"]["secret"], "legacy-gap")
+
+    def test_spool_pending_quota_requires_ack_before_more_reads(self):
+        path = self.path.with_name("quota.sqlite")
+        small = Spool(path, max_pending=1)
+        self.addCleanup(small.db.close)
+        first = dict(id="s1", room="r", sender="u", label="n", body="one", published=now())
+        second = dict(id="s2", room="r", sender="u", label="n", body="two", published=now())
+        small.append("r", [first], [["n", "one"]])
+        with self.assertRaises(LocalError):
+            small.append("r", [second], [["n", "two"]])
+        self.assertEqual(small.pending(), 1)
+        ids, rows = small.batch({"r"})
+        self.assertEqual(rows[0]["id"], "s1")
+        small.ack(ids)
+        small.append("r", [second], [["n", "two"]])
+        self.assertEqual(small.pending(), 1)
 
     def test_local_gap_upload_heartbeat_and_ack(self):
         async def waiting(*args):

@@ -2,7 +2,6 @@
 import asyncio
 from contextlib import redirect_stdout
 from io import StringIO
-import json
 import os
 from pathlib import Path
 import sys
@@ -13,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import local_protection
 import readers
 import window_bind
 import window_bindings
@@ -48,13 +48,26 @@ class BindingStoreTests(unittest.TestCase):
         rows = [binding("r", "测试一群", first), binding("s", "测试二群", second)]
         saved = window_bindings.save_bindings(SOURCE, rows, account_confirmed=True)
         self.assertEqual(saved.parent, Path(self.directory))
-        document = json.loads(saved.read_text("utf-8"))
-        self.assertNotIn("title", json.dumps(document, ensure_ascii=False))
-        self.assertNotIn("body", json.dumps(document, ensure_ascii=False))
+        raw = saved.read_text("utf-8")
+        self.assertTrue(raw.startswith(local_protection.MAGIC))
+        self.assertNotIn("测试一群", raw)
+        self.assertNotIn("title", raw)
+        self.assertNotIn("body", raw)
         loaded = window_bindings.load_bindings(SOURCE)
         self.assertEqual(set(loaded), {"r", "s"})
         self.assertEqual(loaded["r"].target, first)
         self.assertEqual(loaded["s"].target, second)
+
+    def test_legacy_plaintext_binding_still_loads(self):
+        first = make_target(101, pid=201)
+        saved = window_bindings.save_bindings(
+            SOURCE, [binding("r", "测试一群", first)], account_confirmed=True)
+        document = local_protection.unseal_text(
+            saved.read_text("utf-8"), window_bindings.BINDING_ENTROPY)
+        saved.write_text(document, encoding="utf-8")
+        loaded = window_bindings.load_bindings(SOURCE)
+        self.assertEqual(loaded["r"].target, first)
+        self.assertTrue(saved.read_text("utf-8").startswith(local_protection.MAGIC))
 
     def test_missing_file_falls_back_but_invalid_file_errors(self):
         self.assertIsNone(window_bindings.load_bindings(SOURCE))

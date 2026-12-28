@@ -14,7 +14,15 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+from local_protection import is_sealed_text, seal_text, unseal_text
+
 PLATFORMS = ("qq", "wechat", "telegram")
+SPOOL_ENTROPY = b"PoolGuardCollector/spool/v1"
+DEFAULT_MAX_PENDING = 5000
+
+
+class LocalError(RuntimeError):
+    pass
 
 
 class RateLimited(Exception):
@@ -116,8 +124,14 @@ class Ingest:
 
 
 class Spool:
-    def __init__(self, path):
+    def __init__(self, path, max_pending=None):
         self.db = sqlite3.connect(path)
+        if max_pending is None:
+            try:
+                max_pending = int(os.environ.get("COLLECTOR_MAX_PENDING", DEFAULT_MAX_PENDING))
+            except ValueError:
+                max_pending = DEFAULT_MAX_PENDING
+        self.max_pending = max(1, min(int(max_pending), 100000))
         self.db.executescript("""
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -135,22 +149,47 @@ class Spool:
                 detail TEXT NOT NULL
             );
         """)
+        self._migrate_legacy()
+
+    def _seal(self, value):
+        return seal_text(value, SPOOL_ENTROPY)
+
+    def _unseal(self, value):
+        return unseal_text(value, SPOOL_ENTROPY)
+
+    def _migrate_legacy(self):
+        updates = []
+        for table, idcol, valuecol in (
+                ("state", "k", "v"), ("queue", "seq", "payload"), ("gaps", "gid", "detail")):
+            for identifier, value in self.db.execute(f"SELECT {idcol},{valuecol} FROM {table}"):
+                if isinstance(value, str) and not is_sealed_text(value):
+                    updates.append((table, idcol, valuecol, identifier, self._seal(value)))
+        if not updates:
+            return
+        with self.db:
+            for table, idcol, valuecol, identifier, sealed in updates:
+                self.db.execute(f"UPDATE {table} SET {valuecol}=? WHERE {idcol}=?", (sealed, identifier))
+        self.db.execute("VACUUM")
 
     def get(self, key, fallback=None):
         row = self.db.execute("SELECT v FROM state WHERE k=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else fallback
+        return json.loads(self._unseal(row[0])) if row else fallback
 
     def set(self, key, value):
-        self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(value)))
+        self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)",
+                        (key, self._seal(json.dumps(value))))
 
     def append(self, room, events, checkpoint, *, observed=None, gap=None):
         # A crash may lose an entire poll, but can never advance past unqueued events.
+        gaps_pending = self.db.execute("SELECT count(*) FROM gaps").fetchone()[0]
+        if self.pending() + gaps_pending + len(events) + (1 if gap is not None else 0) > self.max_pending:
+            raise LocalError("local spool queue/gap quota reached")
         with self.db:
             for event in events:
                 if event["room"] != room:
                     raise ValueError("wrong room")
                 self.db.execute("INSERT OR IGNORE INTO queue(room,mid,payload) VALUES(?,?,?)",
-                                (room, event["id"], json.dumps(event, ensure_ascii=False)))
+                                (room, event["id"], self._seal(json.dumps(event, ensure_ascii=False))))
             self.set("last:" + room, checkpoint)
             if observed is not None:
                 self.set("last_at:" + room, observed)
@@ -159,7 +198,7 @@ class Spool:
                     "INSERT OR IGNORE INTO gaps(gid,room,observed,previous_observed,reason,detail)"
                     " VALUES(?,?,?,?,?,?)",
                     (gap["id"], room, gap["observed"], gap.get("previous_observed"),
-                     gap["reason"], json.dumps(gap.get("detail", {}), ensure_ascii=False)))
+                     gap["reason"], self._seal(json.dumps(gap.get("detail", {}), ensure_ascii=False))))
 
     def batch(self, selected):
         if not selected:
@@ -167,7 +206,7 @@ class Spool:
         slots = ",".join("?" for _ in selected)
         rows = self.db.execute(f"SELECT seq,payload FROM queue WHERE room IN ({slots}) ORDER BY seq LIMIT 50",
                                sorted(selected)).fetchall()
-        return [r[0] for r in rows], [json.loads(r[1]) for r in rows]
+        return [r[0] for r in rows], [json.loads(self._unseal(r[1])) for r in rows]
 
     def ack(self, ids):
         with self.db:
@@ -184,7 +223,7 @@ class Spool:
             params = (room,)
         query += " ORDER BY rowid"
         keys = ("id", "room", "observed", "previous_observed", "reason", "detail")
-        return [dict(zip(keys, row[:5] + (json.loads(row[5]),)))
+        return [dict(zip(keys, row[:5] + (json.loads(self._unseal(row[5])),)))
                 for row in self.db.execute(query, params).fetchall()]
 
     def batch_gaps(self, selected, limit=50):
@@ -197,7 +236,7 @@ class Spool:
             (*sorted(selected), limit)).fetchall()
         return [row[0] for row in rows], [
             dict(id=gid, room=room, observed=observed, previous_observed=previous,
-                 reason=reason, detail=json.loads(detail))
+                 reason=reason, detail=json.loads(self._unseal(detail)))
             for gid, room, observed, previous, reason, detail in rows
         ]
 
@@ -293,7 +332,8 @@ async def cycle(api, source, spool, reader):
             status = await reader(source, spool, selected)
         except Exception as exc:
             # Native exceptions can include message bodies or authentication data.
-            print(source["platform"], "reader error", type(exc).__name__, file=sys.stderr)
+            detail = str(exc) if isinstance(exc, LocalError) else ""
+            print(source["platform"], "reader error", type(exc).__name__, detail, file=sys.stderr)
             status = "error"
     with spool.db:
         spool.set("status", status)

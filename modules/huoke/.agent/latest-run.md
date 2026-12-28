@@ -161,3 +161,13 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 验证：`test_ops.ps1` 使用假源码/假凭据通过 install/configure/start/status/重复 start/upgrade/启动项/stop/从安装副本卸载；token 文件不含明文，子进程收到正确 device/endpoint 与 token 长度；真实源码临时安装创建 Python 3.12 venv 并成功 import Pillow/uiautomation/Telethon/winrt OCR。
 - 未用真实测试账号或真实窗口启动真实采集器；Startup 快捷方式只验证创建和参数，未实际注销/登录；spool/绑定仍为本地明文文件，尚未做 DPAPI/配额/ACL 强化。
 - 本轮未改后端/前端业务逻辑；上一轮后端 234 项通过、前端构建通过。
+
+## 2026-12-29 采集器本地 DPAPI 与待传配额
+
+- 新增 `local_protection.py`（Windows 当前用户 DPAPI + 应用 entropy），用于保护本地敏感数据。
+- Spool 的 queue payload、state 检查点（含 `last:<room>` 原文）和 gap detail 写入前 DPAPI 封装；旧明文行首次打开时迁移加密并 VACUUM。已确认上传的数据继续删除，SQLite `secure_delete=ON`。
+- 队列+缺口默认共同上限 5000（`COLLECTOR_MAX_PENDING` 1–100000）；达到配额时抛出的安全 `LocalError` 只含配额提示，GIL 采集器停止新增读取并上报错误，上传清空后恢复。
+- 窗口绑定文件整文件 DPAPI 封装，旧纯文本绑定通过校验后自动改写加密；失败会返回 BindingError，不静默回退。
+- `collector.ps1` 和 `test_ops.ps1` 运行时清单加入 `local_protection.py`。
+- 验证：采集器 **58 项通过**（新增 DPAPI、篡改、旧 spool 迁移、配额和绑定加密测试）；`test_ops.ps1` 通过；真实源码临时安装确认新模块被复制且不复制 proxy_reader/测试。后端 234 项结果与前轮一致。
+- 未解决：房间/消息 ID、config、collector-settings 仍明文；目录 ACL 依赖用户 profile；无按磁盘字节配额、真实账号 spool 迁移或生产联调。
