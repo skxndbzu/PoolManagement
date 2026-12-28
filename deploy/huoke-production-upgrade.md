@@ -1,0 +1,77 @@
+# Huoke 群聊获客生产增量迁移与发布准备
+
+> 当前生产发布策略未确认；本文件是已准备好的可审阅脚本与受控发布清单，不表示已执行或已授权发布。所有生产命令须在所有者明确批准、备份可还原、暗部署/灰度步骤通过后执行；不得重启或恢复已退役的 NapCat、agent-wechat、OneBot、LLBot、旧扫码或旧网关，不得运行两套 worker。
+
+## 2026-12-29 只读核对现状
+
+只读检查生产主机容器和 `tower-huoke-db-1` 的 schema/聚合计数，未读取或导出消息正文、账号、密钥或群名：
+
+- 运行容器：`tower-huoke-web-1`（`bluebird-huoke:retired-gateways`，healthy）、`tower-huoke-db-1`（PostgreSQL 17）、`nginx`、`cpr-redis`、`cpr-postgres`。没有群分析 worker 容器，也没有旧协议网关容器。
+- 生产数据库 public schema 共 25 张表。与当前分支 SQLAlchemy metadata 相比：
+  - 当前分支有、生产没有的 5 张表：`group_collector_checkpoints`、`group_gaps`、`group_notifications`、`group_switches`、`prompt_revisions`。
+  - 生产有其他表均存在；逐列集合比较未发现缺列或多列。
+- `group_bridges`：
+  - `ai`、`qq`、`telegram`、`wechat` 四行存在。
+  - 所有行的 `cursors` 都没有 `_device`；没有版本化的设备绑定。
+  - `qq` 仍保存 12 个旧网关遗留的 selected 条目；新 ingest/worker 只认带 `_device` 的活动来源，旧选择不是有效授权。新设备首次上报会建立新来源目录，所有者仍需重新选择。
+  - `telegram` 行已绑定 Bot 私聊；`wechat` 没有有效 selection。
+- `group_inbox` 共 5370 行，状态分布：`ignored` 5022、`review` 296、`sent` 51、`unknown` 1。没有 `pending`/`analyzing` 行；不应重扫这些历史行，也不应修改其状态。
+- `group_notifications`、`group_switches`、`group_gaps`、`prompt_revisions`、`group_collector_checkpoints` 均不存在。
+- 以上只读检查没有改变生产数据、镜像、路由、环境变量或容器。
+
+## 迁移脚本
+
+- 增量：`deploy/huoke-group-schema-v1.sql`
+  - 只创建上述 5 张新表及其索引，不修改 `group_bridges`、`group_inbox`、`group_reply_links` 或其他表。
+  - 使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`，带事务块，可重复执行。
+  - 列定义由当前分支 SQLAlchemy metadata 的 PostgreSQL DDL 生成并逐项校对。
+  - SQLite 事务级 smoke test 验证脚本可连续执行两次、表与 ORM 列/索引一致（`backend/tests/test_group_schema_migration.py`）；这不是 PostgreSQL 实测，正式发布前必须在隔离 PostgreSQL 17 上执行迁移 + 备份还原演练。
+- 回滚：`deploy/huoke-group-schema-v1-down.sql`
+  - 仅供隔离/测试空数据库清理：除非 5 张新表全部为空，否则以异常拒绝删除。
+  - 正常生产回滚不应运行它；旧 `retired-gateways` 镜像会忽略新增表，保留新数据，不得用数据库还原覆盖新写入。
+
+## 受控发布顺序（待授权后执行）
+
+1. **冻结与记录**
+   - 记录当前 `tower-huoke-web-1` 镜像 digest、nginx/compose/环境配置（只存受保护位置，不入库）、`group_inbox` 行数与状态分布、`group_bridges` 计数和 shadow 状态。
+   - 确认没有旧网关/worker/定时采集恢复任务，确认本次只启用新 Web 与受控 worker，始终让旧协议线路保持退役。
+2. **备份及还原验证**
+   - 在数据库所在主机执行 custom-format 逻辑备份，例如：
+     ```bash
+     docker exec tower-huoke-db-1 pg_dump -U huoke -d huoke -Fc \
+       > /root/huoke-backup-$(date +%Y%m%d-%H%M%S).dump
+     ```
+     记录 SHA-256，复制到获批的受保护位置，并验证能在**隔离 PostgreSQL**（不是生产库）还原；不得把生产 dump 放入仓库或报告。
+   - 保存现有 nginx/compose 与环境配置的安全副本；只记录版本摘要，不记录密钥。
+3. **预检**
+   - 用只读 SQL 确认 `group_bridges`/`group_inbox`/`group_reply_links` 存在、五张新表不存在、当前行数与本文件一致。
+   - 确认设备令牌、`COLLECTOR_DEVICE_ID`、`TOWER_GATEWAY_SECRET`、Nginx 设备精确路由和 `/huoke/api` SSO 配置仍在受保护配置中；未确认前不配置真实设备。
+4. **迁移**
+   - 将 SQL 放进数据库容器临时目录（或通过标准输入），用 `psql -v ON_ERROR_STOP=1` 执行。执行前后核对旧表行数不变：
+     ```bash
+     docker cp deploy/huoke-group-schema-v1.sql tower-huoke-db-1:/tmp/huoke-group-schema-v1.sql
+     docker exec tower-huoke-db-1 psql -U huoke -d huoke -v ON_ERROR_STOP=1 \
+       -f /tmp/huoke-group-schema-v1.sql
+     ```
+   - 复查五张表、索引、`group_inbox` 总数/状态分布未变；重跑迁移只应产生已存在提示。
+5. **暗部署新 Web**
+   - 使用经审阅的新 Web 镜像，保留现有 Java SSO、数据库/Redis、Nginx 配置；新功能默认关闭，不配置设备令牌，worker 不启动。
+   - 核验：`GET /huoke/api/auth/mode` 返回 `{"tower":true}`；匿名/伪造身份被拒；已有 Java 工作台和既有 huoke 页面可用；`POST /huoke/api/groups/ingest` 仅作为精确设备入口并拒绝人用令牌；`group_ingest` 可从容器导入。
+   - 核验工作台显示旧 `group_inbox` 历史行不变，`group_notifications` 初始为空，AI/通知开关默认关闭，worker 未启动。
+6. **受控开流（后续独立授权）**
+   - 先只配置设备凭据/采集器心跳，不接群；确认无目录误识别、无旧 qq selection 被复用、无历史重扫。
+   - 每平台只开一个测试群，确认新收消息入库/缺口/健康；AI 只记录判断并核对原文证据；最后由所有者逐项开启通知和灰度。
+   - 任何账号告警、SSO 异常、越权、重复通知、错群或旧网关活跃时立即停止受影响能力并保留新数据。
+
+## 回滚原则
+
+- **代码回滚**：切回已验证的 `retired-gateways`（或当时记录的前一镜像/digest），保持新五张表存在，不回滚数据库。新表与旧表互不依赖，旧镜像不会使用新表。旧协议网关保持退役，不因回滚恢复。
+- **数据库还原**：仅在隔离环境演练或所有者明确批准且已隔离/导出新数据后执行；禁止直接用备份覆盖新写入。先停止所有 worker，保留当前 dump 和新表数据证据。
+- **通知故障**：可单独关闭通知开关/worker，不应影响已允许的入库。
+- **迁移 down**：只有隔离空库才可执行 guarded down；生产正常回滚不执行 down。
+
+## 仍需完成
+
+- 尚未在隔离 PostgreSQL 17 上执行迁移/回滚/备份还原；本次只有 SQLite smoke 与生产只读 schema 核对。
+- 生产发布授权、真实 SSO/匿名拒绝验证、真实设备心跳、AI provider 实际评估、真实 Telegram 私聊投递、真实 QQ/微信双群 60 分钟、24 小时观察与最终灰度放量均未完成。
+- 当前部署配置/nginx 模板仍需在获得授权后渲染真实网关 secret；本文件不包含 secret。

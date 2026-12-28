@@ -211,3 +211,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 运行 Vite dev server（base `/huoke/`）并以 Chrome 执行 fixture 检查，退出码 0，无页面错误/writes。全量后端 **239 passed, 1 skipped**；定向群/社交测试 77 passed。
 - 本地预览检查尝试失败：`deploy/huoke-local.ps1 start` 成功（使用 JDK17 构建 jar），但 `check` 等待 `#login-user` 超时。干净工作树 Java 根页的 `app.js` 导入 `./workspace.js`、HTML 引用 `workspace.css`，两文件仅存在于主工作树未跟踪状态，jar/干净工作树缺失；并非本次 huoke 改动。未合并主工作树中无关的财务/渠道/巡检/前端重构。预览已停止。
 - 未解决：`deploy/huoke-local.ps1 check` 与真实 Java iframe SSO 仍受阻；需先处理基线 workspace 资源和 demo iframe 最小差异。真实 Telegram 5xx/投递、PostgreSQL、真实双群与生产观察仍缺。
+
+## 2026-12-29 生产只读 schema 核对与增量迁移准备
+
+- 通过已授权 SSH 只读核对生产容器和 public schema：`tower-huoke-web-1` 仍为 `bluebird-huoke:retired-gateways`，DB 为 postgres:17，无 worker/旧网关容器；25 张 public 表，缺 `group_collector_checkpoints`、`group_gaps`、`group_notifications`、`group_switches`、`prompt_revisions`，其余表逐列与当前 ORM 一致。
+- 生产聚合计数：`group_inbox` 5370 行（ignored 5022/review 296/sent 51/unknown 1）；`group_bridges` 四来源均无 `_device`，qq 保留 12 个旧网关 selected 条目，telegram Bot 私聊已绑定。未导出消息正文、账号、密钥或群名。
+- 新增 `deploy/huoke-group-schema-v1.sql`（只创建五张新表与索引，事务/IF NOT EXISTS 幂等）、`deploy/huoke-group-schema-v1-down.sql`（仅空库清理，任一表非空即拒绝删除）和 `deploy/huoke-production-upgrade.md`（备份/还原、预检、迁移、暗部署、灰度、回滚）。
+- 新增 `tests/test_group_schema_migration.py`：SQLite 上连续执行迁移两次并验证五张表及 ORM 列/索引；全量后端 **240 passed, 1 skipped**。这只是 SQLite smoke，尚未在隔离 PostgreSQL 17 执行，也未实际做 pg_dump/restore 演练或生产发布。
+- 未解决：生产发布未授权；只读 qq 遗留 12 个选择需新设备绑定后重新选群；迁移前的备份与还原验证、Nginx secret 渲染、现有 SSO 验证、worker/通知灰度均待执行。
