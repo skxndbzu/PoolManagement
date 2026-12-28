@@ -84,3 +84,12 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 新增 `group_gaps` 表和 `collector_gap` 审计事件；`/api/groups` 返回每个已选群的缺口累计与最近时间；`GroupInbox.tsx` 显示读取缺口计数。
 - 验证：采集器 38 项通过；后端定向 53 项通过；完整后端 210 项通过、1 项跳过（需 PostgreSQL 行锁）；`npm ci` 和 `HUOKE_UI_BASE=/huoke/ npm run build` 通过。证据 `modules/huoke/.agent/evidence/2026-12-28-gap-transport.md`。
 - 尚未生产部署或在隔离 PostgreSQL 上验证新表/并发；没有真实 gap 端到端证据；没有阈值告警/推送；本地 gap 仍未做 DPAPI/ACL/授权代次隔离。
+
+## 2026-12-28 群分析三态判定与严格证据校验
+
+- 群分析结果从仅 `matches` 改为每条消息一条 `decisions`（hit/review/exclude）。hit 必须带 personal/model/intent 三类原文连续子串证据；evidence 与该 index 的正文核对，quoted_context 不能作为证据。
+- 新增严格 schema：每条输入必须覆盖、index 不重复/不越界；漏项、错位、伪造引文、无效 JSON、截断、模型或网络异常会把本批转 review，并不清空待核正文。合法 review 保留正文；合法 exclude 记录原因/证据后才清空正文、标签和发送人。
+- 群聊默认提示词改为“个人自用且明确寻求 GPT 系列 API 服务”的窄口径，包含任务书示例；运行时追加固定判定输出约束，旧自定义群提示词也不能改变输出契约。公开来源提示词未改。
+- AnalysisCall.result 记录命中/待核/排除数量、prompt revision、schema 版本和耗时；模型/用量记录沿用。通知队列、短延迟扫描、开关和提示词历史版本未改。
+- 验证：test_groups 15 项、定向群聊 58 项、完整后端 215 项通过（1 项 PostgreSQL 行锁跳过）。证据 `modules/huoke/.agent/evidence/2026-12-28-group-triage.md`。
+- 尚未用真实 provider 或 100 条冻结标注集评估，不能声称线上精确率/召回率达标；旧保存的群提示词内容未检查，业务口径可能仍受其影响。

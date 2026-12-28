@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from pydantic import ValidationError
+from sqlalchemy import func, select
 
 from app import group_worker as worker
 from app.config import settings
 from app.db import Session, AnalysisCall, Lead
-from app.group_inbox import bridge
+from app.group_inbox import Inbox, bridge
 from app.group_ingest import Batch, persist
 
 
@@ -25,11 +26,12 @@ def test_pack_messages_preserves_attribution_and_defers_overflow():
     assert entries[0]['index'] != entries[1]['index']
 
 
-def upload(platform='qq', room='88', count=0, body='求推荐稳定的 API', cursor=1):
+def upload(platform='qq', room='88', count=0, body='求推荐稳定的 API', cursor=1, bodies=None):
+    values = list(bodies) if bodies is not None else [body] * count
     return persist(Batch(device_id='laptop', platform=platform, account='123', cursor=cursor,
                          groups=[dict(id='88', name='测试群'), dict(id='89', name='安静群')],
-                         messages=[dict(id=str(i), sender=str(i + 4), label='测试昵称', room=room, body=body,
-                                        published='2026-01-01T12:34:56Z') for i in range(count)]))
+                         messages=[dict(id=str(i), sender=str(i + 4), label='测试昵称', room=room, body=value,
+                                        published='2026-01-01T12:34:56Z') for i, value in enumerate(values)]))
 
 
 def setup_group(client, platform='qq'):
@@ -43,21 +45,36 @@ def setup_group(client, platform='qq'):
     return chosen.json()['version']
 
 
-def model(monkeypatch, evidence):
+def hit(entry, quote=None, reason='正在找稳定的模型接口'):
+    text = entry['text'] if quote is None else quote
+    return dict(index=entry['index'], decision='hit', reason=reason,
+                evidence=[dict(kind=kind, text=text) for kind in ('personal', 'model', 'intent')])
+
+
+def model(monkeypatch, make, seen=None):
     config = settings().model_copy(update=dict(llm_model='test', llm_base_url='https://model.test/v1',
                                   llm_api_key='mock', llm_input_per_million=1, llm_output_per_million=1))
     monkeypatch.setattr(worker, 'configured', lambda: True)
     monkeypatch.setattr(worker, 'model_settings', lambda: config)
 
     def post(url, **kwargs):
+        prompt = kwargs['json']['messages'][0]['content']
+        if seen is not None:
+            seen.append(prompt)
         payload = kwargs['json']['messages'][1]['content']
         assert '测试群' not in payload and '测试昵称' not in payload
-        match = dict(index=0, evidence=evidence, reason='正在找稳定的模型接口')
+        entries = json.loads(payload)
+        decisions = make(entries)
         return httpx.Response(200, request=httpx.Request('POST', url), json={
             'usage': {'prompt_tokens': 80, 'completion_tokens': 20},
-            'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'matches': [match]})}}]})
+            'choices': [{'finish_reason': 'stop',
+                         'message': {'content': json.dumps({'decisions': decisions})}}]})
     monkeypatch.setattr(httpx, 'post', post)
     return config
+
+
+def all_hits(entries):
+    return [hit(entry) for entry in entries]
 
 
 def test_gateway_surfaces_removed_and_legacy_selection_inactive(client):
@@ -85,7 +102,7 @@ def test_reader_ai_and_bot_pipeline(client, monkeypatch, platform):
     assert upload(platform, count=1)['accepted'] == 1
     assert upload(platform, count=1)['duplicates'] == 1
     assert client.get('/api/groups').json()['counts'] == {'pending': 1}
-    cfg = model(monkeypatch, '推荐稳定的 API')
+    cfg = model(monkeypatch, all_hits)
     cfg.ai_daily_budget = 0.000001
     assert '识别 1' in worker.analyze_batch()
     with Session() as s:
@@ -109,12 +126,105 @@ def test_reader_ai_and_bot_pipeline(client, monkeypatch, platform):
     assert client.get('/api/groups').json()['leads'][0]['state'] == 'unknown'
 
 
+def test_custom_group_prompt_still_gets_output_schema(client, monkeypatch):
+    setup_group(client)
+    upload(count=1, body='需要购买 API')
+    seen = []
+    model(monkeypatch, all_hits, seen=seen)
+    monkeypatch.setattr(worker, 'current_prompt', lambda s, scope: ('旧提示词只输出 matches', 9))
+    assert '识别 1' in worker.analyze_batch()
+    assert len(seen) == 1 and '【严格判定输出】' in seen[0] and '"decisions"' in seen[0]
+
+
+def test_group_prompt_has_narrow_triage_examples_and_schema_suffix():
+    from app.lead_prompts import PROMPT
+    for phrase in ('个人自用', 'GPT-4.1 API', '哪里有便宜的 GPT API',
+                   '公司采购 GPT API', '我出低价 GPT API', '怎么调 GPT 温度'):
+        assert phrase in PROMPT
+    assert '"decisions"' in worker.TRIAGE_SUFFIX
+    assert 'quoted_context' in worker.TRIAGE_SUFFIX
+    assert 'personal' in worker.TRIAGE_SUFFIX and 'intent' in worker.TRIAGE_SUFFIX
+
+
+def test_triage_hit_review_exclude_and_evidence(client, monkeypatch):
+    setup_group(client)
+    bodies = [
+        "我个人写插件，想买稳定的 GPT-4.1 API，按量付费，有推荐吗",
+        "哪里有便宜的 GPT API",
+        "我出低价 GPT API",
+    ]
+    upload(bodies=bodies)
+
+    def make(entries):
+        decisions = []
+        for entry in entries:
+            if entry['text'].startswith('我个人'):
+                decisions.append(dict(
+                    index=entry['index'], decision='hit', reason='个人明确求购 GPT API',
+                    evidence=[dict(kind='personal', text='我个人写插件'),
+                              dict(kind='model', text='GPT-4.1 API'),
+                              dict(kind='intent', text='想买稳定的 GPT-4.1 API，按量付费')]))
+            elif '哪里有便宜' in entry['text']:
+                decisions.append(dict(index=entry['index'], decision='review', reason='缺少个人自用证据'))
+            else:
+                decisions.append(dict(index=entry['index'], decision='exclude', reason='卖家报价广告',
+                                      evidence=[dict(kind='intent', text='我出低价 GPT API')]))
+        return decisions
+
+    model(monkeypatch, make)
+    result = worker.analyze_batch()
+    assert '识别 1' in result and '待核 1' in result and '排除 1' in result
+    assert client.get('/api/groups').json()['counts'] == {'ready': 1, 'review': 1, 'ignored': 1}
+    with Session() as s:
+        rows = {row.state: row for row in s.scalars(select(Inbox).where(Inbox.room == '88'))}
+        assert set(rows) == {'ready', 'review', 'ignored'}
+        hit_row, review_row, ignored = rows['ready'], rows['review'], rows['ignored']
+        assert review_row.body == '哪里有便宜的 GPT API'
+        assert review_row.label == '测试昵称' and review_row.reason == '缺少个人自用证据'
+        lead = s.get(Lead, hit_row.lead_id)
+        assert lead.author == '测试昵称' and lead.text.startswith('我个人写插件')
+        assert {(item['kind'], item['text']) for item in lead.analysis['evidence_items']} == {
+            ('personal', '我个人写插件'), ('model', 'GPT-4.1 API'),
+            ('intent', '想买稳定的 GPT-4.1 API，按量付费')}
+        assert ignored.body == '' and ignored.label == '' and ignored.sender == ''
+        assert ignored.reason == '卖家报价广告'
+        call = s.scalar(select(AnalysisCall))
+        assert call.result['hits'] == 1 and call.result['review'] == 1 and call.result['exclude'] == 1
+        assert call.result['schema'] == worker.TRIAGE_SCHEMA_VERSION and call.result['elapsed_ms'] >= 0
+
+
+def test_triage_missing_decision_goes_to_review_without_clearing(client, monkeypatch):
+    setup_group(client)
+    upload(bodies=['第一条普通消息', '第二条普通消息'])
+    model(monkeypatch, lambda entries: [hit(entries[0])])
+    assert '核查' in worker.analyze_batch()
+    with Session() as s:
+        rows = list(s.scalars(select(Inbox).where(Inbox.room == '88')))
+        assert {row.state for row in rows} == {'review'}
+        assert {row.body for row in rows} == {'第一条普通消息', '第二条普通消息'}
+        assert all(row.label == '测试昵称' for row in rows)
+        assert s.scalar(select(func.count()).select_from(Lead)) == 1
+
+
+def test_hit_requires_all_three_evidence_kinds():
+    payload = dict(decisions=[dict(index=0, decision='hit', reason='需求', evidence=[
+        dict(kind='personal', text='我个人')])])
+    with pytest.raises(ValidationError):
+        worker.Result.model_validate_json(json.dumps(payload))
+    bad_decision = dict(decisions=[dict(index=0, decision='maybe', reason='需求', evidence=[])])
+    with pytest.raises(ValidationError):
+        worker.Result.model_validate_json(json.dumps(bad_decision))
+
+
 def test_fabricated_evidence_and_deselection(client, monkeypatch):
     version = setup_group(client)
     upload(count=1, body='你好')
-    model(monkeypatch, '采购 API')
+    model(monkeypatch, lambda entries: [hit(entry, quote='采购 API') for entry in entries])
     assert '核查' in worker.analyze_batch()
     assert client.get('/api/groups').json()['counts'] == {'review': 1}
+    with Session() as s:
+        row = s.scalar(select(Inbox).where(Inbox.room == '88'))
+        assert row.state == 'review' and row.body == '你好' and row.label == '测试昵称'
     client.post('/api/groups', json=dict(platform='qq', version=version, groups=[])).raise_for_status()
     with pytest.raises(HTTPException) as exc:
         upload(count=2, body='你好', cursor=2)
@@ -140,7 +250,7 @@ def test_private_pairing_and_successful_push(client, monkeypatch):
         return {'ok': True}
     monkeypatch.setattr(worker, 'telegram', fake)
     upload(count=1, body='需要购买 API')
-    model(monkeypatch, '需要购买 API')
+    model(monkeypatch, all_hits)
     worker.analyze_batch()
     assert worker.notify() == '推送成功'
     worker.notify()
@@ -170,7 +280,7 @@ def test_room_rotation_and_heartbeat(client):
 def test_truncated_batch_requeues_and_splits(client, monkeypatch):
     setup_group(client)
     upload(count=4, body='需要购买 API')
-    model(monkeypatch, '购买 API')
+    model(monkeypatch, all_hits)
     with monkeypatch.context() as patch:
         patch.setattr(httpx,'post',lambda *a,**kw: httpx.Response(200,request=httpx.Request('POST','https://model.test'),
             json={'choices':[{'finish_reason':'length'}]}))
