@@ -57,7 +57,7 @@ DATA = {
         'counts': {'pending': 1, 'ready': 1}, 'leads': [], 'page': 1, 'total': 0,
         'customers': 0, 'unverified_leads': 0,
         'notifications': {'pending': 0, 'sent': 1, 'unconfirmed': 1, 'unknown': 0, 'blocked': 0},
-        'switches': {'ai': True, 'notify': False},
+        'switches': {'ai': True, 'notify': False, 'read': True},
     },
     '/overview': {'role': 'reviewer', 'paused': True, 'real_send_enabled': False,
                   'cost': {'estimated_usd': 0, 'unresolved_reserved_usd': 0},
@@ -147,6 +147,7 @@ with sync_playwright() as p:
         expect(page.get_by_text('最近尝试', exact=False).first).to_be_visible()
         expect(page.get_by_text('读取状态 可读', exact=False).first).to_be_visible()
         expect(page.get_by_text('读取状态 读取异常（窗口未绑定）', exact=False).first).to_be_visible()
+        expect(page.get_by_role('button', name='采集读取：已启用')).to_be_visible()
         expect(page.get_by_text('待本人确认 1', exact=False).first).to_be_visible()
         expect(page.get_by_text('我的电脑', exact=False).first).to_be_visible()
         page.get_by_role('button', name=re.compile(r'^选择群聊')).first.click()

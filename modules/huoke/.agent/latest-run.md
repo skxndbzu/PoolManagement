@@ -272,3 +272,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 工作台新增 `待本人确认` 计数：后端统计 `kind=lead`、`status=sent`、有 `accepted_at` 且 `confirmed_at` 为空的通知；UI 显示该计数，并明确标注 QQ/微信自聊未启用、桌面提醒未启用。平台接受仍不等于本人已读/确认。
 - 验证：`test_groups.py` 30 passed；后端全量 248 passed/1 skipped；前端生产构建通过；Chromium fixture 在 Vite `/huoke/` + Chrome 的 1440/390 通过，校验待本人确认计数与禁用说明；dev server 已停止。
 - 无真实 Telegram E2E、真实 QQ/微信自聊通道、桌面提醒或生产变更。
+
+## 2026-12-29 工作台采集读取暂停开关
+
+- 新增 `read` 群开关（缺记录默认 true）：关闭后服务端心跳返回空 selected/epochs，保留 owner 选群和 epoch，消息/缺口批次返回 409；恢复后原选群/epoch 继续。在线采集器在下一个心跳停止读取，离线时受授权租约限制；本机仍可 `collector.ps1 stop` 立即停止。AI/通知开关仍独立且默认关闭。
+- 工作台加“采集读取”按钮和说明；无新表/迁移。
+- 验证：`test_group_ingest.py` 18 passed、`test_groups.py` 30 passed、后端全量 249 passed/1 skipped、采集器 71 passed（未改）、前端 build 和 Chromium fixture 1440/390 通过。
+- 暂停不是撤销；恢复后已暂存且 epoch 有效的旧批次可入库。无真实停采时延/离线/生产验证，无生产变更。

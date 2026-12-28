@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import settings
 from .db import Base, Session, event, now
-from .group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge, ensure_selection_epochs
+from .group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge, ensure_selection_epochs, switch_enabled
 from .schemas import Strict
 
 
@@ -188,6 +188,9 @@ def persist(data):
             raise HTTPException(422, '健康状态只能随心跳上报')
         if data.gaps and not same_source:
             raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
+        read_enabled = switch_enabled(s, 'read')
+        if not read_enabled and (data.messages or data.gaps):
+            raise HTTPException(409, '群聊采集已暂停')
         if not data.messages:
             # Only discovery/heartbeat changes the catalog. Retrying a spooled
             # message must never restore a stale room list or an old selection.
@@ -276,8 +279,9 @@ def persist(data):
         source.checked = now()
         selection_tokens = source.cursors.get('selection_epochs')
         selection_tokens = selection_tokens if isinstance(selection_tokens, dict) else {}
-        return dict(cursor=cursor, selected=source.selected, version=source.version,
-                    epochs={room: selection_tokens[room] for room in source.selected
+        response_selected = source.selected if read_enabled else []
+        return dict(cursor=cursor, selected=response_selected, version=source.version,
+                    epochs={room: selection_tokens[room] for room in response_selected
                             if isinstance(room, str) and isinstance(selection_tokens.get(room), str)},
                     accepted=accepted, duplicates=len(data.messages) - accepted - len(rejected),
                     rejected=rejected,

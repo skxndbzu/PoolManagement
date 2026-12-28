@@ -583,17 +583,17 @@ def test_scheduled_scan_uses_short_settle_window(client, monkeypatch):
     assert 14 <= delta < 30
 
 
-def test_group_switches_default_off_and_require_reviewer(client):
+def test_group_ai_notify_switches_default_off_and_require_reviewer(client):
     data = client.get('/api/groups').json()
-    assert data['switches'] == {'ai': False, 'notify': False}
+    assert data['switches'] == {'ai': False, 'notify': False, 'read': True}
     assert data['notifications'] == {'blocked': 0, 'pending': 0, 'sending': 0,
                                      'sent': 0, 'unknown': 0, 'rejected': 0, 'unconfirmed': 0}
     assert client.post('/api/groups/switches', json={'ai': True},
                        headers={'Authorization': 'Bearer test-operator'}).status_code == 403
     assert client.post('/api/groups/switches', json={}).status_code == 422
-    assert client.post('/api/groups/switches', json={'ai': True}).json() == {'ai': True, 'notify': False}
-    assert client.get('/api/groups').json()['switches'] == {'ai': True, 'notify': False}
-    assert client.post('/api/groups/switches', json={'notify': True}).json() == {'ai': True, 'notify': True}
+    assert client.post('/api/groups/switches', json={'ai': True}).json() == {'ai': True, 'notify': False, 'read': True}
+    assert client.get('/api/groups').json()['switches'] == {'ai': True, 'notify': False, 'read': True}
+    assert client.post('/api/groups/switches', json={'notify': True}).json() == {'ai': True, 'notify': True, 'read': True}
 
 
 def test_ai_switch_stops_scheduled_scan(client, monkeypatch):

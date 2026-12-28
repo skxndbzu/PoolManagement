@@ -91,6 +91,25 @@ def test_heartbeat_reports_finite_authorization_lease(client, monkeypatch):
     assert post(client).json()['lease_seconds'] == 600
 
 
+def test_read_switch_pauses_selection_and_rejects_batches(client):
+    post(client).raise_for_status()
+    choose(client)
+    first = post(client).json()
+    assert first['selected'] == ['g']
+    token = first['epochs']['g']
+    paused = client.post('/api/groups/switches', json={'read': False}).json()
+    assert paused['read'] is False
+    heartbeat = post(client).json()
+    assert heartbeat['selected'] == [] and heartbeat['epochs'] == {}
+    assert client.get('/api/groups').json()['sources']['qq']['selected'] == ['g']
+    assert post(client, cursor=1, messages=[MSG]).status_code == 409
+    assert post(client, gaps=[GAP]).status_code == 409
+    assert client.post('/api/groups/switches', json={'read': True}).json()['read'] is True
+    heartbeat = post(client).json()
+    assert heartbeat['selected'] == ['g'] and heartbeat['epochs']['g'] == token
+    assert post(client, cursor=1, messages=[MSG]).json()['accepted'] == 1
+
+
 def test_invalid_batch_is_bounded_and_never_echoes_content(client):
     assert client.post(PATH, headers=AUTH, content=b'0' * (MAX_BYTES + 1)).status_code == 413
     for fields in [dict(command='send'), dict(platform='telegram_reader'), dict(groups=GROUPS * 2),

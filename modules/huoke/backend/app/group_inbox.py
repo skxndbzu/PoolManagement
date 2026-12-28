@@ -93,17 +93,17 @@ class GroupSwitch(Base):
     updated_at: Mapped[str] = mapped_column(default=now)
 
 
-SWITCHES = ('ai', 'notify')
+SWITCHES = ('ai', 'notify', 'read')
+DEFAULT_SWITCHES = {'read': True}
+
+def switch_enabled(s, name):
+    row = s.get(GroupSwitch, name)
+    return bool(row.enabled) if row is not None else DEFAULT_SWITCHES.get(name, False)
 
 
 def notification_key(kind, target, recipient, channel='telegram'):
     raw = json.dumps([kind, target, recipient, channel], ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
-
-
-def switch_enabled(s, name):
-    row = s.get(GroupSwitch, name)
-    return bool(row and row.enabled)
 
 
 def ensure_selection_epochs(source):
@@ -141,10 +141,11 @@ class Selection(Strict):
 class Switches(Strict):
     ai: StrictBool | None = None
     notify: StrictBool | None = None
+    read: StrictBool | None = None
 
     @model_validator(mode='after')
     def at_least_one(self):
-        if self.ai is None and self.notify is None:
+        if self.ai is None and self.notify is None and self.read is None:
             raise ValueError('at least one switch is required')
         return self
 

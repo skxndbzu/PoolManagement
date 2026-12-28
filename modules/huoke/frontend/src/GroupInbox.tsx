@@ -36,7 +36,7 @@ type Dashboard = {
   counts: Record<string, number>;
   leads: Lead[]; page:number; total:number; customers:number; unverified_leads?: number;
   notifications?: Record<string, number>;
-  switches?: {ai: boolean; notify: boolean};
+  switches?: {ai: boolean; notify: boolean; read?: boolean};
 };
 const readers = ["qq","wechat","telegram_reader"];
 const titles: Record<string, string> = { qq: "QQ", wechat: "微信", telegram_reader: "Telegram 群聊", ai: "AI 分析", telegram: "Telegram Bot 通知" };
@@ -87,7 +87,7 @@ export function GroupInbox({api, openLead, configure}: {
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
-  async function setSwitch(name: "ai" | "notify", enabled: boolean) {
+  async function setSwitch(name: "ai" | "notify" | "read", enabled: boolean) {
     setBusy(true);
     try {
       await api("/groups/switches", {[name]: enabled});
@@ -129,12 +129,14 @@ export function GroupInbox({api, openLead, configure}: {
     <section className="panel">
       <h3>群聊获客运行开关</h3>
       <div className="actions">
+        <button className={data.switches?.read !== false ? "" : "secondary"} disabled={busy}
+          onClick={() => setSwitch("read", !data.switches?.read)}>采集读取：{data.switches?.read !== false ? "已启用" : "已暂停"}</button>
         <button className={data.switches?.ai ? "" : "secondary"} disabled={busy}
           onClick={() => setSwitch("ai", !data.switches?.ai)}>AI 分析：{data.switches?.ai ? "已启用" : "已暂停"}</button>
         <button className={data.switches?.notify ? "" : "secondary"} disabled={busy}
           onClick={() => setSwitch("notify", !data.switches?.notify)}>自动通知：{data.switches?.notify ? "已启用" : "已暂停"}</button>
       </div>
-      <small>关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
+      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
     </section>
     <p className="muted">通知队列：待发 {data.notifications?.pending || 0} · 平台接受 {data.notifications?.sent || 0} · 待本人确认 {data.notifications?.unconfirmed || 0} · 结果未知 {data.notifications?.unknown || 0} · 未入待发 {data.notifications?.blocked || 0}</p>
     <div className="group-sources">
