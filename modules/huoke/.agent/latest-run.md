@@ -55,3 +55,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 线上只读核对：镜像仍为 `retired-gateways`，Web 容器缺 `app.group_ingest`，没有采集设备凭据，群分析 worker 未运行；旧 QQ/微信网关未运行，约 5,370 条历史 Inbox 保留，Telegram Bot 绑定保留。模型 provider 之前核对为已启用，真实群分析未验证。
 - 已确认 `proxy_reader.py` 只被自身测试引用，collector 主循环不加载，requirements 无旧协议依赖；本地存在 `Huoke Public Collector Recovery` 计划任务，属于公开来源采集恢复，不是群聊旧网关。
 - 新增持续验收台账 `modules/huoke/.agent/acquisition-tasks.md` 和基线证据 `modules/huoke/.agent/evidence/2026-12-28-baseline.md`。真实多群、真机增量、AI 和 QQ/微信本人通知尚无新验收证据；多窗口真机验证等待非告警测试账号、授权测试群和独立窗口环境。下一步先做窗口发现/绑定、逐窗口采样与合成回放测试，不启用真实账号。
+
+## 2026-12-28 多窗口元数据发现组件
+
+- 新增只读组件 `integrations/windows-collector/window_targets.py`：按进程映像路径枚举顶层窗口，读取 HWND、类名、矩形、DPI、visible/minimized/DWM cloaked 元数据；提供 `process_windows` 与 `usable_windows` 和只输出元数据的诊断 CLI。
+- 组件不读取窗口标题或消息正文，不激活/置顶/移动/点击/输入；采集器安全测试已扩展到该文件。新增离线测试覆盖路径匹配、消失窗口、可见/最小化/遮挡/尺寸过滤。
+- 采集器离线测试更新为 23 项通过；本机元数据 smoke 在当前 QQ、微信客户端各发现 1 个可见大窗口，未读取内容。
+- 证据 `modules/huoke/.agent/evidence/2026-12-28-window-targets.md`。这仅是窗口发现基础，不是群绑定或多窗口读取验证；真实双窗口仍缺非告警测试号、授权测试群和独立窗口环境。

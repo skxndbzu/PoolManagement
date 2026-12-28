@@ -170,7 +170,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_collector_never_activates_windows(self):
         folder = Path(__file__).parent
-        for name in ("collector.py", "readers.py"):
+        for name in ("collector.py", "readers.py", "window_targets.py"):
             text = (folder / name).read_text("utf-8")
             for api in ("SetForegroundWindow", "ShowWindow(", "BringWindowToTop",
                         "AttachThreadInput", "SetWindowPos(", "SendInput", "mouse_event"):
