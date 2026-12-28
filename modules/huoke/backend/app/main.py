@@ -19,9 +19,15 @@ from .smtp_check import smtp_status
 @asynccontextmanager
 async def lifespan(app):
     cfg = settings()
-    if not cfg.operator_token or not cfg.reviewer_token or cfg.operator_token == cfg.reviewer_token:
+    gateway_secret = cfg.tower_gateway_secret.get_secret_value()
+    if cfg.tower_auth_mode and len(gateway_secret) < 32:
+        raise RuntimeError('必须设置独立的塔台网关密钥')
+    if cfg.tower_auth_mode and not cfg.tower_reviewer_username:
+        raise RuntimeError('必须设置塔台所有者身份')
+    if not cfg.tower_auth_mode and (not cfg.operator_token or not cfg.reviewer_token or cfg.operator_token == cfg.reviewer_token):
         raise RuntimeError('必须配置不同的运维和人工审核令牌')
-    if cfg.collector_token.get_secret_value() in (cfg.operator_token, cfg.reviewer_token):
+    collector = cfg.collector_token.get_secret_value()
+    if collector and collector in (cfg.operator_token, cfg.reviewer_token, gateway_secret):
         raise RuntimeError('采集设备必须使用独立令牌')
     yield
 
@@ -40,6 +46,14 @@ async def validation_error(request, exc):
 def role(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(auth)):
     token = credentials.credentials if credentials else ''
     cfg = settings()
+    if cfg.tower_auth_mode:
+        identity = request.headers.get('X-Tower-Identity', '')
+        proof = request.headers.get('X-Huoke-Gateway', '')
+        gateway_secret = cfg.tower_gateway_secret.get_secret_value()
+        if (token or not identity or not gateway_secret or
+                not secrets.compare_digest(proof.encode(), gateway_secret.encode())):
+            raise HTTPException(401, '请先登录青鸟塔台')
+        return 'reviewer' if identity == cfg.tower_reviewer_username else 'operator'
     if token and cfg.reviewer_token and secrets.compare_digest(token, cfg.reviewer_token):
         return 'reviewer'
     if token and cfg.operator_token and secrets.compare_digest(token, cfg.operator_token):
@@ -79,6 +93,10 @@ async def headers(request, call_next):
     path = request.url.path.removeprefix(request.scope.get('root_path', ''))
     if path.rstrip('/') in ('/onebot', '/api/groups/qq-login', '/api/groups/wechat-login'):
         response = JSONResponse({'detail': 'Not Found'}, status_code=404)
+    elif request.method == 'GET' and path == '/api/auth/mode':
+        response = JSONResponse({'tower': settings().tower_auth_mode})
+    elif settings().tower_auth_mode and path.startswith('/api/auth/'):
+        response = JSONResponse(status_code=404, content={'detail': '获客工作台使用塔台登录'})
     else:
         response = await call_next(request)
     response.headers['X-Content-Type-Options'] = 'nosniff'
@@ -91,7 +109,7 @@ async def headers(request, call_next):
 
 @app.get('/api/auth/mode')
 def auth_mode():
-    return {'tower': False}
+    return {'tower': settings().tower_auth_mode}
 
 
 @app.get('/healthz')

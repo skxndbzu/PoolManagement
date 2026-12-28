@@ -10,6 +10,10 @@ Windows 单机安装、模拟联调和账号安全检查见[采集器说明](../
 
 新环境先用 `python -m app.db` 创建检查点表。生产环境须保留已有塔台 SSO，单独为 ingest 配置 HTTPS 入口，保留设备 Authorization，禁止信任客户端传入的塔台身份头。原始 Compose 仅提供本机 HTTP 隔离预览，真实采集不要发往该 HTTP 地址。不要用仓库的演示鉴权覆盖线上 SSO。未配置设备凭据时 API 拒绝上传。AI 与官方 Telegram Bot 在独立的 huoke-groups 进程中运行，未配置 TG_TOKEN 时不会发送通知。个人账号读取使用 telegram_reader，Bot 绑定使用 telegram。群聊只手动跟进。
 
+生产塔台模式由 `TOWER_AUTH_MODE=true` 开启：`GET /api/auth/mode` 返回 `{"tower": true}`，其他 `/api/auth/*` 返回 404；人用 API 只接受网关注入的 `X-Tower-Identity` 与 `X-Huoke-Gateway`，拒绝携带 Bearer 的请求，本地token/密码会话在该模式下不使用。`TOWER_GATEWAY_SECRET` 至少 32 字符，`TOWER_REVIEWER_USERNAME` 对应 reviewer，其余塔台身份为 operator；`lifespan` 在启动时校验这些配置。非塔台模式保留本机预览的 token 与密码登录。
+
+生产网关须按 `deploy/nginx-huoke-tower.conf.template` 为精确路径 `POST /huoke/api/groups/ingest` 提供不经 SSO 的独立设备入口，清除 Cookie、代理凭据和外来身份头，只保留设备 Bearer 与 Content-Type；该路径限 4 MiB、限速并有超时，其它 `/huoke/api/` 仍走 `auth_request` 和网关证明头。模板中的 `@HUOKE_GATEWAY_SECRET@` 必须在部署时从受保护配置渲染，不能提交实际值。该模板尚未应用到线上，须先备份、隔离验证并取得发布授权。
+
 空消息心跳可附带有限的读取缺口（`gaps`）：设备、平台、账号、群和缺口 ID 构成幂等键，仅接受当前已选群，缺口元数据写入 `group_gaps`、不进入 Inbox 或模型输入；消息批次不得夹带缺口。工作台群聊响应返回每群累计缺口数与最近时间，供页面显示和后续告警阈值使用。
 
 群分析 worker 对每条打包消息输出 `hit`、`review`、`exclude` 三态判定；命中必须带 personal、model、intent 三类原文证据，证据必须是该消息正文的连续子串，引用上下文不能充当本人证据。漏项、错位、伪造引文、截断或模型异常会把本批转待核并保留正文，不误标为忽略。合法待核保留原文，合法排除才进入忽略；群提示词默认采用个人自用 GPT API 的窄口径，worker 会附加固定输出约束。公开来源提示词、模型配置、人工审核和 SMTP 路径未改；通知队列和短延迟扫描尚未实现。
@@ -27,7 +31,7 @@ docker compose -f compose.huoke.yml up --build -d --wait
 REVIEWER_TOKEN="$HUOKE_REVIEWER_TOKEN" bash tests/test-huoke-module.sh
 ```
 
-访问 `http://127.0.0.1:19090/`，塔台账号 `admin`，密码是本次生成的 `TOWER_DEMO_PASSWORD`。从侧栏选择「获客工作台」可在塔台内容区打开，不离开塔台。仅 `/huoke/embed` 允许同源嵌入，独立入口 `/huoke/` 保持禁止嵌入。预览可以用对应的临时获客 token 登录；正式环境仍保留获客独立运维／所有者审核鉴权，不把塔台管理员自动升级为审核员。登录 Cookie 限制在 `/huoke/` 路径。单独启动 Java 不包含获客代理，完整预览用上述 Compose。
+访问 `http://127.0.0.1:19090/`，塔台账号 `admin`，密码是本次生成的 `TOWER_DEMO_PASSWORD`。从侧栏选择「获客工作台」可在塔台内容区打开，不离开塔台。仅 `/huoke/embed` 允许同源嵌入，独立入口 `/huoke/` 保持禁止嵌入。预览可以用对应的临时获客 token 登录；生产塔台模式由配置的所有者身份映射 reviewer，其余塔台身份只映射 operator，不把任意塔台管理员自动升级为审核员。登录 Cookie 限制在 `/huoke/` 路径。单独启动 Java 不包含获客代理，完整预览用上述 Compose。
 
 ## 工作台界面
 

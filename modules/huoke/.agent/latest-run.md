@@ -93,3 +93,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - AnalysisCall.result 记录命中/待核/排除数量、prompt revision、schema 版本和耗时；模型/用量记录沿用。通知队列、短延迟扫描、开关和提示词历史版本未改。
 - 验证：test_groups 15 项、定向群聊 58 项、完整后端 215 项通过（1 项 PostgreSQL 行锁跳过）。证据 `modules/huoke/.agent/evidence/2026-12-28-group-triage.md`。
 - 尚未用真实 provider 或 100 条冻结标注集评估，不能声称线上精确率/召回率达标；旧保存的群提示词内容未检查，业务口径可能仍受其影响。
+
+## 2026-12-28 生产塔台 SSO 兼容与设备入口模板
+
+- 只读核对生产：线上 `/huoke/api/auth/mode` 已是 `tower=true`，生产 Web 镜像包含未进入本分支的 `TOWER_AUTH_MODE`/网关证明补丁；线上 Nginx 目前没有精确设备入口。生产未配置设备凭据，镜像仍为 `retired-gateways`。
+- 分支补齐 `tower_auth_mode`、`tower_gateway_secret`、`tower_reviewer_username` 配置，以及网关身份/证明校验、reviewer/operator 映射、塔台模式禁用本地登录和 auth 端点。
+- 新增 `deploy/nginx-huoke-tower.conf.template`：精确 `POST /huoke/api/groups/ingest` 设备入口不走 SSO，关闭原始请求头转发并清除用户身份头/Cookie/代理凭据，保留设备 Authorization，4 MiB、限流、超时；其它 `/huoke/api/` 保持 Tower SSO。模板使用 `@HUOKE_GATEWAY_SECRET@` 占位符，未包含生产密钥。
+- 验证：`test_tower_auth.py` 4 项通过；完整后端 **219 项通过、1 项跳过**。证据 `modules/huoke/.agent/evidence/2026-12-28-tower-sso-ingress.md`。
+- 尚未部署/应用模板，未用真实 Nginx 和真实 Tower 会话验证登录/退出/角色；采集器对网关 429 的 `Retry-After` 退避尚未实现，生产仍无设备凭据。
