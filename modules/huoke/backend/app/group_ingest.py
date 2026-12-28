@@ -61,6 +61,7 @@ class Gap(Strict):
     previous_rows: int = Field(strict=True, ge=0, le=10000)
     current_rows: int = Field(strict=True, ge=0, le=10000)
     legacy_baseline: StrictBool = False
+    epoch: Identifier | None = None
 
 
 class RoomHealth(Strict):
@@ -127,10 +128,10 @@ def append_messages(s, source, data, messages=None):
     return len(unique) - len(existing)
 
 
-def append_gaps(s, source, data):
+def append_gaps(s, source, data, gaps=None):
     selected = set(source.selected).intersection(source.groups)
     unique = {}
-    for gap in data.gaps:
+    for gap in (data.gaps if gaps is None else gaps):
         if gap.room not in selected:
             raise HTTPException(409, '仅接收已选群的读取缺口')
         key = gap_key(source.name, data.account, gap.room, gap.id)
@@ -176,6 +177,8 @@ def persist(data):
         accepted = 0
         rejected = []
         gaps_accepted = 0
+        gaps_considered = 0
+        gaps_rejected = []
         if data.gaps and data.messages:
             raise HTTPException(422, '读取缺口只能随心跳上报')
         if data.health is not None and data.messages:
@@ -221,12 +224,24 @@ def persist(data):
                     }
                     source.cursors = cursors
             source.status = STATUS[data.reader_status]
-            ensure_selection_epochs(source)
+            epochs = ensure_selection_epochs(source)
             if data.gaps:
-                gaps_accepted = append_gaps(s, source, data)
-                if gaps_accepted:
+                selected = set(source.selected).intersection(source.groups)
+                valid_gaps = []
+                for gap in data.gaps:
+                    if gap.room not in selected:
+                        raise HTTPException(409, '仅接收已选群的读取缺口')
+                    token = epochs.get(gap.room)
+                    if not token or gap.epoch != token:
+                        gaps_rejected.append(gap.id)
+                    else:
+                        valid_gaps.append(gap)
+                gaps_considered = len(valid_gaps)
+                gaps_accepted = append_gaps(s, source, data, gaps=valid_gaps)
+                if gaps_accepted or gaps_rejected:
                     event(s, 'collector_gap', platform, device=data.device_id,
-                          accepted=gaps_accepted, duplicates=len(data.gaps) - gaps_accepted)
+                          accepted=gaps_accepted, duplicates=len(valid_gaps) - gaps_accepted,
+                          rejected=len(gaps_rejected))
         else:
             if not same_source:
                 raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
@@ -263,7 +278,8 @@ def persist(data):
                             if isinstance(room, str) and isinstance(selection_tokens.get(room), str)},
                     accepted=accepted, duplicates=len(data.messages) - accepted - len(rejected),
                     rejected=rejected,
-                    gaps_accepted=gaps_accepted, gaps_duplicates=len(data.gaps) - gaps_accepted)
+                    gaps_accepted=gaps_accepted, gaps_duplicates=gaps_considered - gaps_accepted,
+                    gaps_rejected=gaps_rejected)
 
 
 def register_ingest(app):

@@ -50,6 +50,20 @@ def post(client, **changes):
                     message = dict(message, epoch=token)
             filled.append(message)
         changes = dict(changes, messages=filled)
+    if changes.get("gaps"):
+        platform = "telegram_reader" if changes.get("platform", "qq") == "telegram" else changes.get("platform", "qq")
+        account = changes.get("account", "me")
+        with Session() as s:
+            source = s.scalar(select(Bridge).filter_by(name=platform))
+            epochs = source.cursors.get('selection_epochs', {}) if source and source.account == account else {}
+        filled = []
+        for gap in changes["gaps"]:
+            if "epoch" not in gap:
+                token = epochs.get(gap.get("room"))
+                if token:
+                    gap = dict(gap, epoch=token)
+            filled.append(gap)
+        changes = dict(changes, gaps=filled)
     return client.post(PATH, json=data | changes, headers=AUTH)
 
 
@@ -221,6 +235,36 @@ def test_gap_heartbeat_requires_selection_and_is_idempotent(client):
     with Session() as s:
         events = list(s.scalars(select(Event).filter_by(kind='collector_gap')))
         assert len(events) == 1 and 'gp1' not in str(events[0].detail)
+
+
+def test_gap_epoch_must_match_current_selection(client):
+    post(client).raise_for_status()
+    choose(client)
+    first = post(client).json()['epochs']['g']
+    source = client.get('/api/groups').json()['sources']['qq']
+    client.post('/api/groups', json=dict(platform='qq', version=source['version'], groups=[])).raise_for_status()
+    choose(client)
+    second = post(client).json()['epochs']['g']
+    assert first and second and first != second
+
+    stale = dict(GAP, id='gp-stale', epoch=first)
+    body = post(client, gaps=[stale]).json()
+    assert body['gaps_rejected'] == ['gp-stale']
+    assert body['gaps_accepted'] == 0 and body['gaps_duplicates'] == 0
+
+    missing = dict(GAP, id='gp-missing', epoch=None)
+    body = post(client, gaps=[missing]).json()
+    assert body['gaps_rejected'] == ['gp-missing']
+
+    fresh = dict(GAP, id='gp-fresh', epoch=second)
+    body = post(client, gaps=[fresh]).json()
+    assert body['gaps_accepted'] == 1 and body['gaps_rejected'] == []
+    with Session() as s:
+        assert s.scalar(select(GroupGap).filter_by(key=gap_key('qq', 'me', 'g', 'gp-fresh')))
+        assert s.scalar(select(GroupGap).filter_by(key=gap_key('qq', 'me', 'g', 'gp-stale'))) is None
+        events = list(s.scalars(select(Event).filter_by(kind='collector_gap')))
+        assert any(row.detail.get('rejected') == 1 for row in events)
+        assert any(row.detail.get('accepted') == 1 for row in events)
 
 
 def test_gap_shapes_and_mixed_message_batches_are_rejected(client):

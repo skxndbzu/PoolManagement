@@ -71,11 +71,16 @@ class Endpoint:
             if self.lose_ack:
                 raise ConnectionError()
         gap_accepted = 0
+        gaps_rejected = []
         gaps = payload.get("gaps", [])
         if gaps:
             assert not payload["messages"]
             for gap in gaps:
                 assert gap["room"] in self.selected
+                token = self.epochs.get(gap["room"])
+                if not token or gap.get("epoch") != token:
+                    gaps_rejected.append(gap["id"])
+                    continue
                 if gap["id"] not in self.gaps:
                     self.gaps[gap["id"]] = gap
                     gap_accepted += 1
@@ -85,7 +90,9 @@ class Endpoint:
                     duplicates=len(payload["messages"]) - accepted - len(rejected),
                     rejected=rejected,
                     epochs=dict(self.epochs),
-                    gaps_accepted=gap_accepted, gaps_duplicates=len(gaps) - gap_accepted)
+                    gaps_accepted=gap_accepted,
+                    gaps_duplicates=len(gaps) - gap_accepted - len(gaps_rejected),
+                    gaps_rejected=gaps_rejected)
 
 
 class CollectorTests(unittest.TestCase):
@@ -399,6 +406,38 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(reopened.batch({"r"})[1][0]["body"], "legacy-body")
         self.assertEqual(reopened.gaps("r")[0]["detail"]["secret"], "legacy-gap")
 
+    def test_spool_adds_epoch_column_to_legacy_gap_schema(self):
+        path = self.path.with_name("legacy-gap-schema.sqlite")
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE state (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            CREATE TABLE queue (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                room TEXT NOT NULL, mid TEXT NOT NULL, payload TEXT NOT NULL,
+                UNIQUE(room, mid)
+            );
+            CREATE TABLE gaps (
+                gid TEXT PRIMARY KEY,
+                room TEXT NOT NULL,
+                observed TEXT NOT NULL,
+                previous_observed TEXT,
+                reason TEXT NOT NULL,
+                detail TEXT NOT NULL
+            );
+        """)
+        conn.execute(
+            "INSERT INTO gaps(gid,room,observed,previous_observed,reason,detail)"
+            " VALUES('legacy','r',?,NULL,'no_overlap',?)",
+            (now(), json.dumps({"secret": "old-gap"})))
+        conn.commit()
+        conn.close()
+        reopened = Spool(path)
+        self.addCleanup(reopened.db.close)
+        columns = {row[1] for row in reopened.db.execute("PRAGMA table_info(gaps)")}
+        self.assertIn("epoch", columns)
+        self.assertEqual(reopened.gaps("r")[0]["epoch"], None)
+        self.assertEqual(reopened.gaps("r")[0]["detail"]["secret"], "old-gap")
+
     def test_spool_pending_quota_requires_ack_before_more_reads(self):
         path = self.path.with_name("quota.sqlite")
         small = Spool(path, max_pending=1)
@@ -447,6 +486,7 @@ class CollectorTests(unittest.TestCase):
         async def waiting(*args):
             return "waiting"
 
+        self.assertTrue(self.poll(waiting))
         desktop_delta(self.db, "r", [("张", "甲")])
         desktop_delta(self.db, "r", [("张", "乙")])
         self.assertEqual(len(self.db.gaps("r")), 1)
@@ -458,6 +498,7 @@ class CollectorTests(unittest.TestCase):
         async def waiting(*args):
             return "waiting"
 
+        self.assertTrue(self.poll(waiting))
         desktop_delta(self.db, "r", [("张", "甲")])
         desktop_delta(self.db, "r", [("张", "乙")])
         self.api.lose_gap_ack = True
@@ -469,6 +510,36 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(self.poll(waiting))
         self.assertEqual(self.db.gaps("r"), [])
         self.assertEqual(len(self.api.gaps), 1)
+
+    def test_legacy_gap_without_epoch_is_rejected_and_removed(self):
+        async def waiting(*args):
+            return "waiting"
+
+        # These gaps were created before a selection epoch was obtained.
+        desktop_delta(self.db, "r", [("张", "甲")])
+        desktop_delta(self.db, "r", [("张", "乙")])
+        self.assertIsNone(self.db.gaps("r")[0]["epoch"])
+        self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.api.gaps, {})
+        self.assertEqual(self.db.gaps(), [])
+
+    def test_gap_retains_creation_epoch_after_reselection(self):
+        async def waiting(*args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        old_epoch = self.db.get("epochs")["r"]
+        desktop_delta(self.db, "r", [("张", "甲")])
+        desktop_delta(self.db, "r", [("张", "乙")])
+        gap = self.db.gaps("r")[0]
+        self.assertEqual(gap["epoch"], old_epoch)
+
+        self.api.selected = []
+        self.assertTrue(self.poll(waiting))
+        self.api.selected = ["r"]
+        self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.db.gaps(), [])
+        self.assertEqual(self.api.gaps, {})
 
     def test_qq_skips_self_and_messages_without_sender(self):
         def node(cls, name="", children=(), kind="GroupControl"):

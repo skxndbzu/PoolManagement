@@ -237,3 +237,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - `group_worker.py` 抽出 `compose_prompt`，worker 与评估器使用同一提示词后缀，行为回归通过。
 - 验证：`python -m evaluation.evaluate_groups` dry-run（100 条；数据集 SHA-256 `7f8f0591…`，prompt SHA-256 `0d9e72b5…`）；`pytest tests/test_group_eval.py tests/test_groups.py -q` 36 passed；全量后端 246 passed、1 skipped。
 - 未运行实际 provider、未产生模型费用，也没有真实混淆矩阵/精确率/召回率/预算记录；标签为本任务编写者的合成标注，不能当作线上质量证据。无生产变更。
+
+## 2026-12-29 读取缺口 epoch 校验
+
+- 采集器 spool 的 `gaps` 表增加 sealed `epoch` 列，旧库打开时自动 `ALTER TABLE` 迁移；缺口在生成时写入当前房间 epoch，上传携带 epoch，旧本地无 epoch 缺口返回 None。
+- 服务端 `Gap.epoch` 校验当前选择 epoch；未选房间仍 409，旧/缺失 epoch 缺口通过新响应字段 `gaps_rejected` 返回，客户端确认回执后删除对应本地缺口；未确认仍保留本地行。
+- 新增/扩展测试：旧/无 epoch 缺口拒绝并本地清理、重选后旧缺口拒绝、旧 spool 缺 epoch 列的兼容迁移、后端缺口 epoch 测试；采集器 **66 passed**；`test_group_ingest.py` **16 passed**；SQLite 全量 **247 passed, 1 skipped**。
+- 本轮未改消息 epoch 或 409 行为；旧版采集器必须和服务器一起升级，否则新增 `gaps_rejected` 会导致其缺口回执判断失败。无真实撤销/重选/生产验证，无生产变更。

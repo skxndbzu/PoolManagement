@@ -151,9 +151,14 @@ class Spool:
                 observed TEXT NOT NULL,
                 previous_observed TEXT,
                 reason TEXT NOT NULL,
-                detail TEXT NOT NULL
+                detail TEXT NOT NULL,
+                epoch TEXT NOT NULL DEFAULT ''
             );
         """)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(gaps)")}
+        if "epoch" not in columns:
+            with self.db:
+                self.db.execute("ALTER TABLE gaps ADD COLUMN epoch TEXT NOT NULL DEFAULT ''")
         self._migrate_legacy()
 
     def _seal(self, value):
@@ -162,6 +167,12 @@ class Spool:
     def _unseal(self, value):
         return unseal_text(value, SPOOL_ENTROPY)
 
+    def _optional_epoch(self, value):
+        if not value:
+            return None
+        value = self._unseal(value) if is_sealed_text(value) else value
+        return value or None
+
     def _migrate_legacy(self):
         updates = []
         for table, idcol, valuecol in (
@@ -169,6 +180,9 @@ class Spool:
             for identifier, value in self.db.execute(f"SELECT {idcol},{valuecol} FROM {table}"):
                 if isinstance(value, str) and not is_sealed_text(value):
                     updates.append((table, idcol, valuecol, identifier, self._seal(value)))
+        for identifier, value in self.db.execute("SELECT gid,epoch FROM gaps WHERE epoch <> ''"):
+            if not is_sealed_text(value):
+                updates.append(("gaps", "gid", "epoch", identifier, self._seal(value)))
         if not updates:
             return
         with self.db:
@@ -206,11 +220,14 @@ class Spool:
             if events:
                 self.set("last_new:" + room, observed or now())
             if gap is not None:
+                gap_epoch = epochs.get(room) if isinstance(epochs, dict) else None
+                gap_epoch = gap_epoch if isinstance(gap_epoch, str) else ""
                 self.db.execute(
-                    "INSERT OR IGNORE INTO gaps(gid,room,observed,previous_observed,reason,detail)"
-                    " VALUES(?,?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO gaps(gid,room,observed,previous_observed,reason,detail,epoch)"
+                    " VALUES(?,?,?,?,?,?,?)",
                     (gap["id"], room, gap["observed"], gap.get("previous_observed"),
-                     gap["reason"], self._seal(json.dumps(gap.get("detail", {}), ensure_ascii=False))))
+                     gap["reason"], self._seal(json.dumps(gap.get("detail", {}), ensure_ascii=False)),
+                     self._seal(gap_epoch)))
 
     def batch(self, selected):
         if not selected:
@@ -231,28 +248,33 @@ class Spool:
         return self.db.execute("SELECT count(*) FROM queue WHERE room=?", (room,)).fetchone()[0]
 
     def gaps(self, room=None):
-        query = "SELECT gid,room,observed,previous_observed,reason,detail FROM gaps"
+        query = "SELECT gid,room,observed,previous_observed,reason,detail,epoch FROM gaps"
         params = ()
         if room is not None:
             query += " WHERE room=?"
             params = (room,)
         query += " ORDER BY rowid"
-        keys = ("id", "room", "observed", "previous_observed", "reason", "detail")
-        return [dict(zip(keys, row[:5] + (json.loads(self._unseal(row[5])),)))
-                for row in self.db.execute(query, params).fetchall()]
+        result = []
+        for row in self.db.execute(query, params).fetchall():
+            result.append(dict(
+                id=row[0], room=row[1], observed=row[2], previous_observed=row[3],
+                reason=row[4], detail=json.loads(self._unseal(row[5])),
+                epoch=self._optional_epoch(row[6])))
+        return result
 
     def batch_gaps(self, selected, limit=50):
         if not selected or limit <= 0:
             return [], []
         slots = ",".join("?" for _ in selected)
         rows = self.db.execute(
-            "SELECT gid,room,observed,previous_observed,reason,detail FROM gaps"
+            "SELECT gid,room,observed,previous_observed,reason,detail,epoch FROM gaps"
             f" WHERE room IN ({slots}) ORDER BY rowid LIMIT ?",
             (*sorted(selected), limit)).fetchall()
         return [row[0] for row in rows], [
             dict(id=gid, room=room, observed=observed, previous_observed=previous,
-                 reason=reason, detail=json.loads(self._unseal(detail)))
-            for gid, room, observed, previous, reason, detail in rows
+                 reason=reason, detail=json.loads(self._unseal(detail)),
+                 epoch=self._optional_epoch(epoch))
+            for gid, room, observed, previous, reason, detail, epoch in rows
         ]
 
     def ack_gaps(self, ids):
@@ -314,6 +336,7 @@ def _gap_payload(gap):
         previous_rows=int(detail.get("previous_rows", 0)),
         current_rows=int(detail.get("current_rows", 0)),
         legacy_baseline=bool(detail.get("legacy_baseline", False)),
+        epoch=gap.get("epoch"),
     )
 
 
@@ -326,7 +349,12 @@ def push_gaps(api, spool, base, selected, status):
         payload = [_gap_payload(gap) for gap in gaps]
         reply = api.post(dict(base, messages=[], gaps=payload, cursor=0,
                               reader_status=status, health=health_payload(spool, base)))
-        if reply.get("gaps_accepted", 0) + reply.get("gaps_duplicates", 0) != len(payload):
+        rejected = reply.get("gaps_rejected", [])
+        if (not isinstance(rejected, list)
+                or any(not isinstance(item, str) for item in rejected)
+                or not set(rejected).issubset({gap["id"] for gap in payload})
+                or (reply.get("gaps_accepted", 0) + reply.get("gaps_duplicates", 0)
+                    + len(rejected) != len(payload))):
             raise ValueError("unconfirmed gap receipt")
         spool.ack_gaps(ids)
         uploaded += reply.get("gaps_accepted", 0)
