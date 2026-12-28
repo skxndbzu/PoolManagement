@@ -187,3 +187,11 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 工作台来源卡显示绑定模式和已绑定数量；各群进度显示人工绑定/前台/异常、最近读屏、最近新消息、本机待传、基线，并保留今日采集、待审、线索、缺口、最久等待。
 - 验证：采集器 **62 项通过**；后端全套 **235 passed, 1 skipped**；前端 `HUOKE_UI_BASE=/huoke/ npm run build` 通过。证据见 `2026-12-29-group-health.md`。
 - 未解决：健康最多晚一个心跳，无每群故障/耗时/帧新鲜度；AI 状态、待核、暂停仍全局；真实窗口/账号、真实浏览器、PostgreSQL 与 60 分钟测试未完成。
+
+## 2026-12-29 房间级选择代次与旧批次拒绝
+
+- 服务端为每个选中群保存不透明 selection epoch：取消后重选生成新 epoch，持续选中保留；群目录变化只保留同名且仍选中房间的 epoch，来源设备/账号变化清空。心跳响应返回 epochs。
+- 消息协议增加可选 `epoch`。服务端强制校验当前 token；旧/伪造/缺失 epoch 的消息记为 rejected，不入 Inbox/回复关联/线索。批次即使部分拒绝也推进游标和 fingerprint，响应 accepted/duplicates/rejected 之和覆盖整批。
+- 采集器心跳保存 epochs，Spool 在事件入队时写入当前 token；旧队列保留旧 token。`push` 收到 rejected 后按整批回执确认并清除本地行，不反复重试。新增假服务端 token 重选测试。
+- 验证：采集器 **63 项通过**；后端全套 **237 passed, 1 skipped**；新增旧/缺失 epoch、持续选中保留、取消重选等服务端测试。前端本轮未改，沿用上一轮 build 通过结果。
+- 未解决：旧采集器与服务端需一起升级；设备/账号排他绑定、在途 409 清理、gap epoch、真实断网/生产/PostgreSQL 演练仍未实现。

@@ -30,6 +30,17 @@ class Endpoint:
         self.rate_messages = False
         self.post_count = 0
         self.healths = []
+        self.epochs = {}
+        self.selection_version = 0
+
+    def sync_epochs(self):
+        current = set(self.selected)
+        epochs = {room: token for room, token in self.epochs.items() if room in current}
+        for room in sorted(current):
+            if room not in epochs:
+                self.selection_version += 1
+                epochs[room] = f"epoch-{self.selection_version}-{room}"
+        self.epochs = epochs
 
     def post(self, payload):
         self.post_count += 1
@@ -41,12 +52,19 @@ class Endpoint:
             raise RateLimited(30)
         if not payload.get("messages") and not payload.get("gaps") and self.rate_heartbeat:
             raise RateLimited(30)
+        if not payload.get("messages"):
+            self.sync_epochs()
         accepted = 0
+        rejected = []
         if payload["messages"]:
             assert payload["cursor"] == self.cursor + 1
             self.cursor += 1
             for row in payload["messages"]:
                 assert row["room"] in self.selected
+                token = self.epochs.get(row["room"])
+                if row.get("epoch") and token and row["epoch"] != token:
+                    rejected.append(row["id"])
+                    continue
                 if row["id"] not in self.items:
                     self.items[row["id"]] = row
                     accepted += 1
@@ -64,7 +82,9 @@ class Endpoint:
             if self.lose_gap_ack:
                 raise ConnectionError()
         return dict(cursor=self.cursor, selected=self.selected, accepted=accepted,
-                    duplicates=len(payload["messages"]) - accepted,
+                    duplicates=len(payload["messages"]) - accepted - len(rejected),
+                    rejected=rejected,
+                    epochs=dict(self.epochs),
                     gaps_accepted=gap_accepted, gaps_duplicates=len(gaps) - gap_accepted)
 
 
@@ -139,7 +159,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.db.pending(), 0)
         self.assertEqual(len(self.api.items), 1)
 
-    def test_offline_then_deselection_holds_unsent_messages(self):
+    def test_reselect_rejects_stale_batch_and_clears_queue(self):
         async def waiting(*args):
             return "waiting"
 
@@ -148,6 +168,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.db.pending(), 0)
         self.api.fail = False
         self.poll(waiting)
+        old_token = self.db.get("epochs")["r"]
         self.api.fail = True
         self.assertFalse(self.poll())
         self.assertEqual(self.db.pending(), 1)
@@ -158,7 +179,10 @@ class CollectorTests(unittest.TestCase):
         self.api.selected = ["r"]
         self.poll()
         self.assertEqual(self.db.pending(), 0)
-        self.assertEqual(len(self.api.items), 1)
+        self.assertEqual(self.api.items, {})
+        new_token = self.db.get("epochs")["r"]
+        self.assertNotEqual(new_token, old_token)
+        self.assertEqual(self.api.epochs["r"], new_token)
 
     def test_permission_failure_invalidates_offline_read_selection(self):
         self.poll()
@@ -390,6 +414,15 @@ class CollectorTests(unittest.TestCase):
         small.ack(ids)
         small.append("r", [second], [["n", "two"]])
         self.assertEqual(small.pending(), 1)
+
+    def test_new_event_is_stamped_with_current_selection_epoch(self):
+        async def waiting(*args):
+            return "waiting"
+
+        self.poll(waiting)
+        token = self.db.get("epochs")["r"]
+        self.poll()
+        self.assertEqual(self.api.items["demo-v1"]["epoch"], token)
 
     def test_heartbeat_reports_per_room_health_and_binding(self):
         observed = now()

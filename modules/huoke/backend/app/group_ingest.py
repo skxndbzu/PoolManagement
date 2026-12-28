@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .config import settings
 from .db import Base, Session, event, now
-from .group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge
+from .group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge, ensure_selection_epochs
 from .schemas import Strict
 
 
@@ -48,6 +48,7 @@ class Message(Strict):
     body: Annotated[str, StringConstraints(min_length=1, max_length=4000, pattern=r'^[^\x00]+$', strip_whitespace=True)]
     published: AwareDatetime
     reply_to: Identifier | None = None
+    epoch: Identifier | None = None
 
 
 class Gap(Strict):
@@ -103,10 +104,10 @@ def redact(value):
     return re.sub(r'(?i)(?:sk-[\w-]{12,}|\d{8,11}:[\w-]{35}|bearer\s+\S+)', '[已隐藏密钥]', value)
 
 
-def append_messages(s, source, data):
+def append_messages(s, source, data, messages=None):
     selected = set(source.selected).intersection(source.groups)
     unique = {}
-    for msg in data.messages:
+    for msg in (data.messages if messages is None else messages):
         if msg.room not in selected or msg.sender == data.account:
             raise HTTPException(409, '仅接收已选群的其他成员消息')
         key = message_key(source.name, data.account, msg.room, msg.id)
@@ -171,6 +172,7 @@ def persist(data):
         checkpoint = s.get(Checkpoint, (data.device_id, platform, data.account))
         cursor = checkpoint.cursor if checkpoint else 0
         accepted = 0
+        rejected = []
         gaps_accepted = 0
         if data.gaps and data.messages:
             raise HTTPException(422, '读取缺口只能随心跳上报')
@@ -185,10 +187,19 @@ def persist(data):
             if len(groups) != len(data.groups):
                 raise HTTPException(422, '群标识重复')
             stable = same_source and groups == source.groups
+            old_epochs = source.cursors.get('selection_epochs') if same_source else {}
+            old_epochs = old_epochs if isinstance(old_epochs, dict) else {}
+            kept = ([room for room in source.selected if room in groups
+                     and groups[room] == source.groups.get(room)] if same_source else [])
             if not stable:
-                source.selected = [r for r in source.selected if r in groups
-                                   and groups[r] == source.groups.get(r)] if same_source else []
-                source.account, source.cursors = data.account, {'_device': data.device_id}
+                cursors = {'_device': data.device_id}
+                preserved = {room: old_epochs[room] for room in kept
+                             if isinstance(old_epochs.get(room), str) and old_epochs[room]}
+                if preserved:
+                    cursors['selection_epochs'] = preserved
+                source.selected = kept
+                source.account = data.account
+                source.cursors = cursors
                 source.groups = groups
                 source.version += 1
                 event(s, 'collector_discovery', platform, device=data.device_id, count=len(groups))
@@ -208,6 +219,7 @@ def persist(data):
                     }
                     source.cursors = cursors
             source.status = STATUS[data.reader_status]
+            ensure_selection_epochs(source)
             if data.gaps:
                 gaps_accepted = append_gaps(s, source, data)
                 if gaps_accepted:
@@ -216,23 +228,39 @@ def persist(data):
         else:
             if not same_source:
                 raise HTTPException(409, '请先上报当前设备和账号的群列表，再由所有者选群')
+            selected = set(source.selected).intersection(source.groups)
+            epochs = ensure_selection_epochs(source)
+            valid = []
+            for msg in data.messages:
+                if msg.room not in selected or msg.sender == data.account:
+                    raise HTTPException(409, '仅接收已选群的其他成员消息')
+                token = epochs.get(msg.room)
+                if not token or msg.epoch != token:
+                    rejected.append(msg.id)
+                else:
+                    valid.append(msg)
             raw = json.dumps([m.model_dump(mode='json') for m in data.messages], ensure_ascii=False)
             fingerprint = hashlib.sha256(raw.encode()).hexdigest()
             if data.cursor <= cursor:
                 if not checkpoint or data.cursor != cursor or checkpoint.fingerprint != fingerprint:
                     raise HTTPException(409, '游标回退或批次冲突，请核对本地暂存')
             else:
-                accepted = append_messages(s, source, data)
+                accepted = append_messages(s, source, data, messages=valid)
                 cursor = data.cursor
                 if not checkpoint:
                     checkpoint = Checkpoint(device=data.device_id, platform=platform, account=data.account)
                     s.add(checkpoint)
                 checkpoint.cursor, checkpoint.fingerprint = cursor, fingerprint
                 event(s, 'collector_ingest', platform, device=data.device_id, cursor=cursor,
-                      accepted=accepted, duplicates=len(data.messages) - accepted)
+                      accepted=accepted, duplicates=len(valid) - accepted, rejected=len(rejected))
         source.checked = now()
+        selection_tokens = source.cursors.get('selection_epochs')
+        selection_tokens = selection_tokens if isinstance(selection_tokens, dict) else {}
         return dict(cursor=cursor, selected=source.selected, version=source.version,
-                    accepted=accepted, duplicates=len(data.messages) - accepted,
+                    epochs={room: selection_tokens[room] for room in source.selected
+                            if isinstance(room, str) and isinstance(selection_tokens.get(room), str)},
+                    accepted=accepted, duplicates=len(data.messages) - accepted - len(rejected),
+                    rejected=rejected,
                     gaps_accepted=gaps_accepted, gaps_duplicates=len(data.gaps) - gaps_accepted)
 
 

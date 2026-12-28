@@ -106,6 +106,26 @@ def switch_enabled(s, name):
     return bool(row and row.enabled)
 
 
+def ensure_selection_epochs(source):
+    """Give every selected room an opaque generation token.
+
+    The token changes whenever a room is deselected and later selected again.
+    Tokens for rooms that stay selected across unrelated changes are preserved.
+    """
+    selected = [room for room in source.selected if room in source.groups]
+    cursors = dict(source.cursors or {})
+    existing = cursors.get('selection_epochs')
+    existing = existing if isinstance(existing, dict) else {}
+    epochs = {}
+    for room in selected:
+        token = existing.get(room)
+        epochs[room] = token if isinstance(token, str) and token else secrets.token_hex(12)
+    if epochs != existing:
+        cursors['selection_epochs'] = epochs
+        source.cursors = cursors
+    return epochs
+
+
 ReaderPlatform = Literal['qq', 'wechat', 'telegram_reader']
 READER_PLATFORMS = get_args(ReaderPlatform)
 STABLE_SENDER_PLATFORMS = frozenset({'telegram_reader'})
@@ -307,6 +327,7 @@ def register_groups(app, reviewer):
             if not b.cursors.get('_device') or b.version != data.version or not set(data.groups).issubset(b.groups):
                 raise HTTPException(409, '群列表已更新，请刷新后重选')
             b.selected = sorted(set(data.groups))
+            ensure_selection_epochs(b)
             b.version += 1
             event(s, 'group_selection', b.name, count=len(b.selected))
             return {'version': b.version}

@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from app import group_worker as worker
 from app.config import settings
 from app.db import Session, AnalysisCall, ChannelRun, Lead, now
-from app.group_inbox import GroupNotification, Inbox, bridge
+from app.group_inbox import Bridge, GroupNotification, Inbox, bridge
 from app.group_ingest import Batch, persist
 
 
@@ -28,10 +28,20 @@ def test_pack_messages_preserves_attribution_and_defers_overflow():
 
 def upload(platform='qq', room='88', count=0, body='求推荐稳定的 API', cursor=1, bodies=None):
     values = list(bodies) if bodies is not None else [body] * count
+    source_name = 'telegram_reader' if platform == 'telegram' else platform
+    with Session() as s:
+        source = s.scalar(select(Bridge).filter_by(name=source_name))
+        token = source.cursors.get('selection_epochs', {}).get(room) if source else None
+    messages = []
+    for i, value in enumerate(values):
+        message = dict(id=str(i), sender=str(i + 4), label='测试昵称', room=room, body=value,
+                       published='2026-01-01T12:34:56Z')
+        if token:
+            message['epoch'] = token
+        messages.append(message)
     return persist(Batch(device_id='laptop', platform=platform, account='123', cursor=cursor,
                          groups=[dict(id='88', name='测试群'), dict(id='89', name='安静群')],
-                         messages=[dict(id=str(i), sender=str(i + 4), label='测试昵称', room=room, body=value,
-                                        published='2026-01-01T12:34:56Z') for i, value in enumerate(values)]))
+                         messages=messages))
 
 
 def setup_group(client, platform='qq'):

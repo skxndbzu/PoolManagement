@@ -35,6 +35,20 @@ def device(monkeypatch):
 
 def post(client, **changes):
     data = dict(device_id=DEVICE, platform='qq', account='me', groups=GROUPS, cursor=0, messages=[])
+    if changes.get("messages"):
+        platform = "telegram_reader" if changes.get("platform", "qq") == "telegram" else changes.get("platform", "qq")
+        account = changes.get("account", "me")
+        with Session() as s:
+            source = s.scalar(select(Bridge).filter_by(name=platform))
+            epochs = source.cursors.get('selection_epochs', {}) if source and source.account == account else {}
+        filled = []
+        for message in changes["messages"]:
+            if "epoch" not in message:
+                token = epochs.get(message.get("room"))
+                if token:
+                    message = dict(message, epoch=token)
+            filled.append(message)
+        changes = dict(changes, messages=filled)
     return client.post(PATH, json=data | changes, headers=AUTH)
 
 
@@ -89,6 +103,45 @@ def test_heartbeat_health_is_stored_scoped_and_cleared_on_source_change(client):
     assert post(client, health=dict(HEALTH, rooms=HEALTH['rooms'] * 2)).status_code == 422
     assert post(client, account='other').status_code == 200
     assert client.get('/api/groups').json()['sources']['qq']['health'] == {}
+
+
+def test_selection_epoch_rejects_stale_and_missing_epochs(client):
+    post(client).raise_for_status()
+    choose(client)
+    first = post(client).json()['epochs']['g']
+    assert first
+    source = client.get('/api/groups').json()['sources']['qq']
+    client.post('/api/groups', json=dict(platform='qq', version=source['version'], groups=[])).raise_for_status()
+    choose(client)
+    second = post(client).json()['epochs']['g']
+    assert second and second != first
+    stale = post(client, messages=[dict(MSG, id='stale', epoch=first)], cursor=1)
+    assert stale.status_code == 200
+    assert stale.json()['rejected'] == ['stale']
+    assert stale.json()['accepted'] == 0 and stale.json()['duplicates'] == 0
+    with Session() as s:
+        assert s.scalar(select(Inbox).where(Inbox.key == message_key('qq', 'me', 'g', 'stale'))) is None
+    valid = post(client, messages=[dict(MSG, id='fresh', epoch=second)], cursor=2)
+    assert valid.json()['accepted'] == 1
+    raw = client.post(PATH, json=dict(
+        device_id=DEVICE, platform='qq', account='me', groups=GROUPS, cursor=3,
+        messages=[dict(MSG, id='noepoch')]), headers=AUTH)
+    assert raw.status_code == 200
+    assert raw.json()['rejected'] == ['noepoch']
+    with Session() as s:
+        assert s.scalar(select(Inbox).where(Inbox.key == message_key('qq', 'me', 'g', 'fresh')))
+        assert s.scalar(select(Inbox).where(Inbox.key == message_key('qq', 'me', 'g', 'noepoch'))) is None
+
+
+def test_epoch_for_continued_selection_survives_adding_another_group(client):
+    post(client).raise_for_status()
+    choose(client)
+    first = post(client).json()['epochs']['g']
+    source = client.get('/api/groups').json()['sources']['qq']
+    client.post('/api/groups', json=dict(platform='qq', version=source['version'], groups=['g', 'other'])).raise_for_status()
+    after = post(client).json()['epochs']
+    assert after['g'] == first
+    assert after['other']
 
 
 def test_no_gateway_selection_inheritance_or_cross_account_checkpoint(client):

@@ -118,6 +118,11 @@ class Ingest:
             reply = json.loads(result.read(256 * 1024))
             if type(reply["cursor"]) is not int or reply["cursor"] < 0 or not isinstance(reply["selected"], list):
                 raise ValueError("invalid receipt")
+            epochs = reply.get("epochs", {})
+            if not isinstance(epochs, dict) or any(
+                    not isinstance(room, str) or not isinstance(token, str) or not token
+                    for room, token in epochs.items()):
+                raise ValueError("invalid receipt")
             return reply
         finally:
             conn.close()
@@ -185,11 +190,16 @@ class Spool:
         if self.pending() + gaps_pending + len(events) + (1 if gap is not None else 0) > self.max_pending:
             raise LocalError("local spool queue/gap quota reached")
         with self.db:
+            epochs = self.get("epochs", {}) or {}
             for event in events:
                 if event["room"] != room:
                     raise ValueError("wrong room")
+                payload = dict(event)
+                token = epochs.get(room) if isinstance(epochs, dict) else None
+                if isinstance(token, str) and token:
+                    payload["epoch"] = token
                 self.db.execute("INSERT OR IGNORE INTO queue(room,mid,payload) VALUES(?,?,?)",
-                                (room, event["id"], self._seal(json.dumps(event, ensure_ascii=False))))
+                                (room, event["id"], self._seal(json.dumps(payload, ensure_ascii=False))))
             self.set("last:" + room, checkpoint)
             if observed is not None:
                 self.set("last_at:" + room, observed)
@@ -285,7 +295,10 @@ def push(api, spool, base, selected, cursor):
         # Re-submission with the same message IDs is safe across process restarts.
         cursor += 1
         reply = api.post(dict(base, messages=messages, cursor=cursor))
-        if reply["cursor"] != cursor or reply["accepted"] + reply["duplicates"] != len(messages):
+        rejected = reply.get("rejected", [])
+        if (not isinstance(rejected, list)
+                or reply["cursor"] != cursor
+                or reply["accepted"] + reply["duplicates"] + len(rejected) != len(messages)):
             raise ValueError("unconfirmed receipt")
         spool.ack(ids)
         uploaded += reply["accepted"]
@@ -351,8 +364,13 @@ async def cycle(api, source, spool, reader):
             pong = None
     if pong is not None:
         selected = allowed.intersection(pong["selected"])
+        epochs = pong.get("epochs", {})
+        if not isinstance(epochs, dict):
+            epochs = {}
         with spool.db:
             spool.set("selected", sorted(selected))
+            spool.set("epochs", {room: token for room, token in epochs.items()
+                                 if room in selected and isinstance(token, str) and token})
     else:
         selected = allowed.intersection(spool.get("selected", []))
     previous = status
@@ -375,8 +393,13 @@ async def cycle(api, source, spool, reader):
                 pong = api.post(dict(base, messages=[], cursor=0, reader_status=status,
                                      health=health_payload(spool, source)))
                 selected &= set(pong["selected"])
+                epochs = pong.get("epochs", {})
+                if not isinstance(epochs, dict):
+                    epochs = {}
                 with spool.db:
                     spool.set("selected", sorted(selected))
+                    spool.set("epochs", {room: token for room, token in epochs.items()
+                                         if room in selected and isinstance(token, str) and token})
             accepted = push(api, spool, base, selected, pong["cursor"])
             gap_accepted, selected = push_gaps(api, spool, base, selected, status)
         except RateLimited as exc:
