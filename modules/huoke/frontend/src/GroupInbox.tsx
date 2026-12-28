@@ -12,6 +12,10 @@ type Source = {
   stats?: Record<string, {today:number; pending:number; oldest:string|null; leads:number}>;
   gaps?: Record<string, {count:number; last:string}>;
 };
+type Notice = {
+  id: number; status: string; attempts: number;
+  accepted_at: string; confirmed_at: string; retry_at: number;
+};
 type Lead = {
   lead_id: number;
   platform: string;
@@ -22,16 +26,20 @@ type Lead = {
   evidence: string;
   published: string;
   state: string;
+  notification?: Notice | null;
 };
 type Dashboard = {
   sources: Record<string, Source>;
   counts: Record<string, number>;
   leads: Lead[]; page:number; total:number; customers:number;
+  notifications?: Record<string, number>;
+  switches?: {ai: boolean; notify: boolean};
 };
 const readers = ["qq","wechat","telegram_reader"];
 const titles: Record<string, string> = { qq: "QQ", wechat: "微信", telegram_reader: "Telegram 群聊", ai: "AI 分析", telegram: "Telegram Bot 通知" };
-const methods: Record<string, string> = {qq:"官方客户端 · UIA 只读（需前台）", wechat:"可见窗口 · 本地 OCR（需前台）", telegram_reader:"个人账号 · 官方 API"};
+const methods: Record<string, string> = {qq:"官方客户端 · UIA 只读（人工绑定窗口优先；未绑定为前台单群）", wechat:"可见窗口 · 本地 OCR（人工绑定窗口优先；未绑定为前台单群）", telegram_reader:"个人账号 · 官方 API"};
 const delivery: Record<string, string> = { ready: "待推送", sending: "推送中", sent: "已推送", unknown: "结果未知", rejected: "推送被拒" };
+const noticeStatus: Record<string, string> = { blocked: "未入待发", pending: "待发送", sending: "发送中", sent: "平台已接受", unknown: "结果未知", rejected: "平台拒绝" };
 const when = (date: string) => date ? new Date(date).toLocaleString("zh-CN", { hour12: false }) : "时间未知";
 
 export function GroupInbox({api, openLead, configure}: {
@@ -69,6 +77,24 @@ export function GroupInbox({api, openLead, configure}: {
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+  async function setSwitch(name: "ai" | "notify", enabled: boolean) {
+    setBusy(true);
+    try {
+      await api("/groups/switches", {[name]: enabled});
+      setData(await api(listPath));
+      setError("");
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function confirmNotice(id: number) {
+    setBusy(true);
+    try {
+      await api(`/groups/notifications/${id}/confirm`, {});
+      setData(await api(listPath));
+      setError("");
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
   if (!data) return <p role="status">{error || "正在读取采集状态…"}</p>;
   const {counts, sources, leads} = data;
   const total = Object.values(counts).reduce((a,b) => a+b, 0);
@@ -79,6 +105,17 @@ export function GroupInbox({api, openLead, configure}: {
       {Object.entries({"累计采集":total, "待分析":count("pending","analyzing"), "需求线索":count("ready","sending","sent","rejected","unknown"), "已推送":count("sent"), "待核查":count("review","unknown","rejected")}).map(([label,n]) =>
         <div key={label}><span>{label}</span><strong>{n}</strong></div>)}
     </section>
+    <section className="panel">
+      <h3>群聊获客运行开关</h3>
+      <div className="actions">
+        <button className={data.switches?.ai ? "" : "secondary"} disabled={busy}
+          onClick={() => setSwitch("ai", !data.switches?.ai)}>AI 分析：{data.switches?.ai ? "已启用" : "已暂停"}</button>
+        <button className={data.switches?.notify ? "" : "secondary"} disabled={busy}
+          onClick={() => setSwitch("notify", !data.switches?.notify)}>自动通知：{data.switches?.notify ? "已启用" : "已暂停"}</button>
+      </div>
+      <small>关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
+    </section>
+    <p className="muted">通知队列：待发 {data.notifications?.pending || 0} · 平台接受 {data.notifications?.sent || 0} · 结果未知 {data.notifications?.unknown || 0} · 未入待发 {data.notifications?.blocked || 0}</p>
     <div className="group-sources">
       {Object.entries(titles).map(([key,title]) => {
         const source = sources[key];
@@ -123,7 +160,7 @@ export function GroupInbox({api, openLead, configure}: {
                 catch(e){setError((e as Error).message);} finally{setBusy(false);}
               }}>确认绑定</button></details>
           </>}
-          {key === "telegram" && source?.bound && <small>私聊已绑定 · 每半小时最多一条获客汇总。{source.report}</small>}
+          {key === "telegram" && source?.bound && <small>私聊已绑定 · 高置信线索即时提醒，活跃时每 30 分钟一条汇总 · 自动通知{data.switches?.notify ? "已启用" : "已暂停"}。{source.report}</small>}
           {key === "ai" && <button className="secondary" onClick={configure}>配置模型</button>}
         </section>;
       })}
@@ -154,7 +191,7 @@ export function GroupInbox({api, openLead, configure}: {
           {stat?.oldest && " · 最久等待 "+Math.max(0,Math.floor((Date.now()-Date.parse(stat.oldest))/1000))+" 秒"}</p>;
       }))}
     </details>
-    <p className="muted">QQ 和微信只在目标群窗口位于前台时采集；采集器不会自动切换、置顶或抢焦点，窗口最小化、被遮挡或切换会话时会等待或漏读。需要同时使用其他程序时，请放到独立 Windows 环境运行。微信文字和发言人需人工核对。群消息可交给模型分析，汇总只通过 Telegram Bot 发送。请在官方客户端手动跟进。</p>
+    <p className="muted">QQ 和微信支持人工确认的绑定窗口读取；未绑定时仍只读当前前台单群。绑定窗口必须可见且不被遮挡，最小化、布局变化或身份不一致会等待/报错；采集器不会自动激活、置顶、切换、点击或写入窗口。微信文字和发言人需人工核对。群消息可交给模型分析，高置信线索会即时提醒，30 分钟摘要只在有活动时发送。请在官方客户端手动跟进。</p>
     {counts.review > 0 && <p className="error">{counts.review} 条消息的模型调用或证据校验异常，请核对模型设置和调用记录。</p>}
     <section className="panel">
       <h2>全部候选客户 · {data.customers} 人</h2>
@@ -167,7 +204,15 @@ export function GroupInbox({api, openLead, configure}: {
       {leads.map(l => <article className="group-lead" key={l.lead_id}>
         <div><strong>{l.label}</strong> · {l.sender}<small>{titles[l.platform]} / {l.room} · {when(l.published)}</small></div>
         <div><strong>{l.reason}</strong><p>“{l.evidence}”</p></div>
-        <div>{delivery[l.state]}<button className="text" onClick={() => openLead(l.lead_id)}>线索 #{l.lead_id}</button></div>
+        <div>{l.notification ? <>
+          <span>{noticeStatus[l.notification.status] || l.notification.status}</span>
+          {l.notification.accepted_at && <small>平台接受 {when(l.notification.accepted_at)}</small>}
+          {l.notification.confirmed_at
+            ? <small>本人已确认 {when(l.notification.confirmed_at)}</small>
+            : l.notification.status === "sent" && <button className="text" disabled={busy}
+                onClick={() => l.notification && confirmNotice(l.notification.id)}>确认本人已收到</button>}
+        </> : delivery[l.state]}
+          <button className="text" onClick={() => openLead(l.lead_id)}>线索 #{l.lead_id}</button></div>
       </article>)}
     </section>
   </div>;

@@ -17,7 +17,7 @@ from .analysis import configured, record_usage
 from .db import (AnalysisCall, CaptureEvidence, ChannelRun, Lead, Session, engine, event, init_db,
                  locked_control, now)
 from .group_inbox import (READER_PLATFORMS, Bridge, GroupNotification, Inbox, ReplyLink,
-                          bridge, notification_key)
+                          bridge, notification_key, switch_enabled)
 from .market import refresh_market
 from .providers import model_settings, validate_endpoint
 from .schemas import Strict
@@ -127,14 +127,17 @@ def verified_owner(s):
 def enqueue_lead_notification(s, lead_id, platform):
     """Create the durable owner alert in the same transaction as the lead."""
     owner = verified_owner(s)
+    active = switch_enabled(s, 'notify')
     key = notification_key('lead', str(lead_id), owner, 'telegram')
     if s.scalar(select(GroupNotification.id).filter_by(key=key)):
         return
+    pending = bool(owner) and active
+    error = '' if pending else ('owner_unbound' if not owner else 'notify_paused')
     s.add(GroupNotification(
         key=key, kind='lead', lead_id=lead_id, channel='telegram', recipient=owner,
-        status='pending' if owner else 'blocked', payload={'platform': platform}))
+        status='pending' if pending else 'blocked', last_error=error, payload={'platform': platform}))
     event(s, 'group_notification_queued', str(lead_id), notification_kind='lead',
-          status='pending' if owner else 'blocked')
+          status='pending' if pending else 'blocked')
 
 
 def save_lead(s, row, decision, model):
@@ -538,6 +541,9 @@ def notify():
         owner = pair()
     if not owner:
         return '等待私聊绑定'
+    with Session() as s:
+        if not switch_enabled(s, 'notify'):
+            return '通知已暂停'
     enqueue_summary(owner)
     result = deliver_notifications(owner)
     if result['unknown']:
@@ -556,6 +562,9 @@ def notify():
 
 def scheduled_scan():
     """Process eligible pending messages after a short 15-second settle time."""
+    with Session() as s:
+        if not switch_enabled(s, 'ai'):
+            return '分析已暂停'
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=15)).isoformat()
     with Session() as s:
         while eligible(s, 'pending', 1, cutoff):

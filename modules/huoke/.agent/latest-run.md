@@ -125,3 +125,12 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - AI 线程从 30 分钟冷却改为每 15 秒扫描，只处理到达满 15 秒的 pending 消息；高置信线索随后由通知线程每 10 秒投递。旧 UI 通过 Inbox.state 镜像显示单通道状态，`group_notifications` 才是通道级真值。
 - 验证：`test_groups.py` 24 项通过；后端定向 **67 项通过**；完整后端 **228 项通过、1 项跳过**。新增 429/unknown/拒绝/blocked 不补发/摘要无变化/幂等/启动恢复/15 秒调度测试。证据 `modules/huoke/.agent/evidence/2026-12-29-notification-outbox.md`。
 - 仍未改独立分析/通知开关、通知队列 UI、本人确认流程、真实模型与真实 Telegram E2E；没有生产部署。只改了后端与模块文档，未改前端。
+
+## 2026-12-29 独立开关与通知确认 API/工作台
+
+- 新增 `group_switches` 持久开关 `ai`、`notify`，默认关闭；`POST /api/groups/switches` 仅 reviewer 可设置，严格校验并写审计事件。AI 线程关闭时返回“分析已暂停”，通知线程关闭时不再生成摘要或投递，但可完成 Telegram 绑定设置。
+- 通知关闭期间新线索写 blocked（`notify_paused`/`owner_unbound`），重新开启不补发；已入队的 pending 保留，重新开启后继续。该暂停/恢复语义已写进工作台说明。
+- `/api/groups` 增加开关、通知按状态计数以及每条线索的通知队列状态、平台接受时间、本人确认时间。新增只有平台已接受（sent）通知才能确认的 reviewer 接口。
+- `GroupInbox.tsx` 增加 AI/通知开关、通知队列计数、平台接受/本人确认状态、“确认本人已收到”按钮，并更新绑定窗口/前台限制和 Telegram 汇总说明。
+- 验证：`test_groups.py` **27 项通过**；后端定向 **70 项通过**；后端全套 **231 项通过、1 项跳过**；`HUOKE_UI_BASE=/huoke/ npm run build` 通过。证据 `modules/huoke/.agent/evidence/2026-12-29-switches-notification-ui.md`。
+- 未做真实 Telegram/provider 投递、浏览器级 1440/390 验收、真实双窗口/生产发布。按群绑定、心跳、上次成功读屏、最近新消息等更细健康 UI 仍未实现。

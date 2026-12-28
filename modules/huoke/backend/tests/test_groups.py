@@ -42,6 +42,7 @@ def setup_group(client, platform='qq'):
     assert chosen.status_code == 200
     assert client.post('/api/groups', json=selection).status_code == 409
     assert client.get('/api/groups', headers={'Authorization': 'Bearer test-operator'}).status_code == 403
+    assert client.post('/api/groups/switches', json={'ai': True, 'notify': True}).status_code == 200
     return chosen.json()['version']
 
 
@@ -268,8 +269,19 @@ def test_private_pairing_and_successful_push(client, monkeypatch):
         notice = s.scalar(select(GroupNotification))
         assert notice.status == 'sent' and notice.accepted_at and not notice.confirmed_at
         assert notice.attempts == 1
+        notice_id = notice.id
     assert client.post(path, json={}).status_code == 409
     assert client.get('/api/groups').json()['counts'] == {'sent': 1}
+    dashboard = client.get('/api/groups').json()
+    shown = dashboard['leads'][0]['notification']
+    assert shown['id'] == notice_id and shown['status'] == 'sent'
+    assert shown['accepted_at'] and not shown['confirmed_at']
+    assert dashboard['notifications']['sent'] == 1
+    assert client.post(f'/api/groups/notifications/{notice_id}/confirm',
+                       headers={'Authorization': 'Bearer test-operator'}).status_code == 403
+    confirmed = client.post(f'/api/groups/notifications/{notice_id}/confirm')
+    assert confirmed.status_code == 200 and confirmed.json()['confirmed_at']
+    assert confirmed.json()['confirmed_at'] == client.get('/api/groups').json()['leads'][0]['notification']['confirmed_at']
 
 
 def test_room_rotation_and_heartbeat(client):
@@ -309,7 +321,9 @@ def test_unbound_lead_notification_is_blocked_and_not_backfilled(client, monkeyp
     with Session() as s:
         notice = s.scalar(select(GroupNotification))
         assert notice.kind == 'lead' and notice.status == 'blocked' and notice.recipient == ''
-        lead_id = notice.lead_id
+        assert notice.last_error == 'owner_unbound'
+        lead_id, notice_id = notice.lead_id, notice.id
+    assert client.post(f'/api/groups/notifications/{notice_id}/confirm').status_code == 409
     sent = []
     monkeypatch.setenv('TG_TOKEN', 'mock')
 
@@ -454,7 +468,8 @@ def test_owner_alert_429_then_success_uses_retry(client, monkeypatch):
     assert len(sent) == 2
 
 
-def test_lead_notification_enqueue_is_idempotent():
+def test_lead_notification_enqueue_is_idempotent(client):
+    client.post('/api/groups/switches', json={'notify': True}).raise_for_status()
     with Session.begin() as s:
         bridge(s, 'telegram').account = '42'
     with Session.begin() as s:
@@ -476,7 +491,8 @@ def test_startup_marks_sending_notifications_unknown():
         assert notice.status == 'unknown' and notice.last_error == 'worker_restart'
 
 
-def test_scheduled_scan_uses_short_settle_window(monkeypatch):
+def test_scheduled_scan_uses_short_settle_window(client, monkeypatch):
+    client.post('/api/groups/switches', json={'ai': True}).raise_for_status()
     calls = []
 
     def eligible(_session, _state, _limit, cutoff):
@@ -495,8 +511,61 @@ def test_scheduled_scan_uses_short_settle_window(monkeypatch):
     assert 14 <= delta < 30
 
 
+def test_group_switches_default_off_and_require_reviewer(client):
+    data = client.get('/api/groups').json()
+    assert data['switches'] == {'ai': False, 'notify': False}
+    assert data['notifications'] == {'blocked': 0, 'pending': 0, 'sending': 0,
+                                     'sent': 0, 'unknown': 0, 'rejected': 0}
+    assert client.post('/api/groups/switches', json={'ai': True},
+                       headers={'Authorization': 'Bearer test-operator'}).status_code == 403
+    assert client.post('/api/groups/switches', json={}).status_code == 422
+    assert client.post('/api/groups/switches', json={'ai': True}).json() == {'ai': True, 'notify': False}
+    assert client.get('/api/groups').json()['switches'] == {'ai': True, 'notify': False}
+    assert client.post('/api/groups/switches', json={'notify': True}).json() == {'ai': True, 'notify': True}
+
+
+def test_ai_switch_stops_scheduled_scan(client, monkeypatch):
+    calls = []
+
+    def eligible(*args, **kwargs):
+        calls.append('eligible')
+        return [object()] if len(calls) == 1 else []
+
+    def analyze(*args, **kwargs):
+        calls.append('analyze')
+        return '本批 1 条 · 模型审核 1 段 · 识别 1 条 · 待核 0 条 · 排除 0 条'
+    monkeypatch.setattr(worker, 'eligible', eligible)
+    monkeypatch.setattr(worker, 'analyze_batch', analyze)
+    assert worker.scheduled_scan() == '分析已暂停'
+    assert calls == []
+    client.post('/api/groups/switches', json={'ai': True}).raise_for_status()
+    assert worker.scheduled_scan() == '扫描完成 · 等待新消息'
+    assert calls == ['eligible', 'analyze', 'eligible']
+
+
+def test_notify_switch_blocks_alert_and_delivery(client, monkeypatch):
+    setup_group(client)
+    client.post('/api/groups/switches', json={'notify': False}).raise_for_status()
+    with Session.begin() as s:
+        bridge(s, 'telegram').account = '42'
+    monkeypatch.setenv('TG_TOKEN', 'mock')
+    upload(count=1, body='需要购买 API')
+    model(monkeypatch, all_hits)
+    worker.analyze_batch()
+    with Session() as s:
+        notice = s.scalar(select(GroupNotification))
+        assert notice.status == 'blocked' and notice.last_error == 'notify_paused'
+        inbox = s.scalar(select(Inbox).where(Inbox.lead_id == notice.lead_id))
+        assert inbox.state == 'ready'
+    sent = []
+    monkeypatch.setattr(worker, 'telegram', lambda *args, **kwargs: sent.append((args, kwargs)) or {'ok': True})
+    assert worker.notify() == '通知已暂停'
+    assert sent == []
+
+
 def test_outbound_owner_pair_and_hourly_result(client, monkeypatch):
     monkeypatch.setenv('TG_TOKEN','test')
+    client.post('/api/groups/switches', json={'notify': True}).raise_for_status()
     sent = []
     def fake(method, **params):
         assert method == 'sendMessage'

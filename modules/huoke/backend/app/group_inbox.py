@@ -7,7 +7,7 @@ from typing import Annotated, Literal, get_args
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException
-from pydantic import Field
+from pydantic import Field, StrictBool, model_validator
 from sqlalchemy import JSON, Float, String, func, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -86,9 +86,24 @@ class GroupNotification(Base):
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class GroupSwitch(Base):
+    __tablename__ = 'group_switches'
+    name: Mapped[str] = mapped_column(String(16), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(default=False)
+    updated_at: Mapped[str] = mapped_column(default=now)
+
+
+SWITCHES = ('ai', 'notify')
+
+
 def notification_key(kind, target, recipient, channel='telegram'):
     raw = json.dumps([kind, target, recipient, channel], ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def switch_enabled(s, name):
+    row = s.get(GroupSwitch, name)
+    return bool(row and row.enabled)
 
 
 ReaderPlatform = Literal['qq', 'wechat', 'telegram_reader']
@@ -100,6 +115,17 @@ class Selection(Strict):
     platform: ReaderPlatform
     version: int
     groups: list[str] = Field(max_length=500)
+
+
+class Switches(Strict):
+    ai: StrictBool | None = None
+    notify: StrictBool | None = None
+
+    @model_validator(mode='after')
+    def at_least_one(self):
+        if self.ai is None and self.notify is None:
+            raise ValueError('at least one switch is required')
+        return self
 
 
 def bridge(s, name):
@@ -130,6 +156,37 @@ class PairCode(Strict):
 
 
 def register_groups(app, reviewer):
+    @app.post('/api/groups/switches')
+    def set_switches(data: Switches, actor=Depends(reviewer)):
+        with Session.begin() as s:
+            for name in SWITCHES:
+                value = getattr(data, name)
+                if value is None:
+                    continue
+                row = s.get(GroupSwitch, name)
+                if row is None:
+                    row = GroupSwitch(name=name, enabled=value)
+                    s.add(row)
+                else:
+                    row.enabled, row.updated_at = value, now()
+                event(s, 'group_switch', name, enabled=value)
+            s.flush()
+            result = {name: switch_enabled(s, name) for name in SWITCHES}
+        return result
+
+    @app.post('/api/groups/notifications/{notice_id}/confirm')
+    def confirm_notification(notice_id: int, actor=Depends(reviewer)):
+        with Session.begin() as s:
+            notice = s.get(GroupNotification, notice_id)
+            if notice is None:
+                raise HTTPException(404, '通知不存在')
+            if notice.status != 'sent':
+                raise HTTPException(409, '只有平台已接受的通知可以确认收到')
+            if not notice.confirmed_at:
+                notice.confirmed_at = now()
+                event(s, 'group_notification_confirmed', str(notice.id), notification_kind=notice.kind)
+            return {'confirmed_at': notice.confirmed_at}
+
     @app.post('/api/groups/telegram/challenge')
     def challenge(data: PrivateChat, actor=Depends(reviewer)):
         with Session.begin() as s:
@@ -205,11 +262,31 @@ def register_groups(app, reviewer):
             customers = s.scalar(select(func.count()).select_from(
                 matched.with_only_columns(Inbox.platform, Inbox.sender).distinct().subquery()))
             total = s.scalar(select(func.count(Inbox.lead_id)))
-            leads = [dict(platform=m.platform, room=m.name, sender=m.sender, label=m.label,
-                          published=m.published, state=m.state, reason=m.reason,
-                          evidence=m.evidence, lead_id=m.lead_id)
-                     for m in s.scalars(matched.order_by(Inbox.lead_id.desc()).offset((page-1)*100).limit(100))]
-            return dict(sources=sources, counts=counts, leads=leads, page=page, total=total, customers=customers)
+            lead_rows = list(s.scalars(matched.order_by(Inbox.lead_id.desc()).offset((page-1)*100).limit(100)))
+            notices = {}
+            if lead_rows:
+                lead_ids = [m.lead_id for m in lead_rows]
+                for notice in s.scalars(select(GroupNotification).where(
+                        GroupNotification.lead_id.in_(lead_ids)).order_by(GroupNotification.id)):
+                    notices[notice.lead_id] = notice
+            leads = []
+            for m in lead_rows:
+                item = dict(platform=m.platform, room=m.name, sender=m.sender, label=m.label,
+                            published=m.published, state=m.state, reason=m.reason,
+                            evidence=m.evidence, lead_id=m.lead_id)
+                notice = notices.get(m.lead_id)
+                item['notification'] = None if notice is None else dict(
+                    id=notice.id, status=notice.status, attempts=notice.attempts,
+                    accepted_at=notice.accepted_at, confirmed_at=notice.confirmed_at,
+                    retry_at=notice.retry_at)
+                leads.append(item)
+            notice_counts = dict(s.execute(select(GroupNotification.status, func.count())
+                                  .group_by(GroupNotification.status)).all())
+            notifications = {status: notice_counts.get(status, 0)
+                             for status in ('blocked', 'pending', 'sending', 'sent', 'unknown', 'rejected')}
+            switches = {name: switch_enabled(s, name) for name in SWITCHES}
+            return dict(sources=sources, counts=counts, leads=leads, page=page, total=total,
+                        customers=customers, notifications=notifications, switches=switches)
 
     @app.post('/api/groups')
     def choose(data: Selection, actor=Depends(reviewer)):
