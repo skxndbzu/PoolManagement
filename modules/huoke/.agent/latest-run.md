@@ -219,3 +219,13 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 新增 `deploy/huoke-group-schema-v1.sql`（只创建五张新表与索引，事务/IF NOT EXISTS 幂等）、`deploy/huoke-group-schema-v1-down.sql`（仅空库清理，任一表非空即拒绝删除）和 `deploy/huoke-production-upgrade.md`（备份/还原、预检、迁移、暗部署、灰度、回滚）。
 - 新增 `tests/test_group_schema_migration.py`：SQLite 上连续执行迁移两次并验证五张表及 ORM 列/索引；全量后端 **240 passed, 1 skipped**。这只是 SQLite smoke，尚未在隔离 PostgreSQL 17 执行，也未实际做 pg_dump/restore 演练或生产发布。
 - 未解决：生产发布未授权；只读 qq 遗留 12 个选择需新设备绑定后重新选群；迁移前的备份与还原验证、Nginx secret 渲染、现有 SSO 验证、worker/通知灰度均待执行。
+
+## 2026-12-29 隔离 PostgreSQL 17 迁移与并发验证
+
+- 在生产主机启动临时独立 `postgres:17` 容器和两个测试库，仅绑定主机 loopback 端口并通过 SSH 转发；未连接生产 `tower-huoke-db-1` 数据库、卷或数据。测试结束后容器/转发/临时文件销毁。
+- 在 `huoke_migration_test` 连续执行增量迁移两次成功，五张新表正确出现；空库执行 guarded down 成功；再应用迁移并插入一条 `group_switches` 后执行 down 被 `refusing to drop non-empty table group_switches` 拒绝，数据保留。
+- PostgreSQL 并发：
+  - `test_group_ingest.py::test_concurrent_retries_commit_once` 通过（63.97s）。
+  - `test_safety.py::test_concurrent_dispatch_claims_only_once`（SQLite 下跳过的行锁测试）通过（79.60s）。
+- 尝试更大范围 PostgreSQL 套件时，每测 `drop_all`/`create_all` 在远程库上极慢；运行超过 20 分钟仍无结果，已停止并记录。SQLite 全量仍为 240 passed/1 skipped；未声称完整 PostgreSQL 套件通过。
+- 未做 pg_dump/restore、生产迁移/发布、真实账号/群、真实 SSO 或 24 小时观察。测试容器已销毁，生产数据库未变更。

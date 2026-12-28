@@ -32,7 +32,7 @@
 
 ## 未完成 / 风险
 
-- 迁移只在 SQLite 验证语法和幂等；生产迁移前必须在隔离 PostgreSQL 验证，并实际做备份可还原演练。
+- 迁移已在后续轮次用临时隔离 PostgreSQL 17 验证两次执行、空库 down、非空 guard 和两个并发测试（见 `2026-12-29-isolated-postgres.md`）；生产迁移前仍需完整 PostgreSQL 套件和隔离环境备份可还原演练，且生产未获发布授权。
 - 迁移脚本依赖已有的 `group_bridges`/`group_inbox`/`group_reply_links` 结构；若生产 schema 在发布前变化，须重新比较。
 - 没有生产发布授权、镜像基线 digest、Nginx 配置渲染或备份落地；生产环境未改变。
 - 旧 `qq` selection=12 需所有者在新设备绑定后重新选群；不自动继承。
