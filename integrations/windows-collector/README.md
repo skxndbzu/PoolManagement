@@ -35,6 +35,33 @@ Pop-Location
 .\deploy\huoke-local.ps1 check
 ```
 
+## 本机安装与运行（真实采集）
+
+仅在当前 Windows 用户已登录的交互桌面会话中运行，不使用服务或 Session 0。安装、配置和启动脚本都在 `integrations/windows-collector/collector.ps1`；脚本会创建一个独立的 Python 3.12 虚拟环境，只复制显式运行时文件，不复制 `proxy_reader.py`、测试文件或旧网关。
+
+```powershell
+.\integrations\windows-collector\collector.ps1 install
+# 按提示输入设备 ID、HTTPS ingest 地址、可选 CA 文件和隐藏输入的 COLLECTOR_TOKEN
+.\integrations\windows-collector\collector.ps1 configure
+```
+
+- 尚未提供测试账号时，不要执行 `start`。`install` 只安装代码；`configure` 把 token 用当前用户 DPAPI 加密保存到 `%LOCALAPPDATA%\PoolGuardCollector\collector-token.dpapi`，不在命令行、仓库或日志中保存 token。
+- 安装后的脚本位于 `%LOCALAPPDATA%\PoolGuardCollector\collector\collector.ps1`。在仓库外复制并编辑 `%LOCALAPPDATA%\PoolGuardCollector\collector.json`，只把获准测试源设为 enabled，再按上面的绑定流程用安装目录里的 `window_bind.py` 和该 config 绑定窗口。
+- 以下命令使用安装后的脚本。`start` 会拒绝没有 enabled 源的配置，会先检查已有进程，不重复启动；`stop` 停止读写进程，但不会删除登录启动项。
+```powershell
+$ops = "$env:LOCALAPPDATA\PoolGuardCollector\collector\collector.ps1"
+& $ops status
+& $ops start
+& $ops stop
+```
+- 日志位于 `%LOCALAPPDATA%\PoolGuardCollector\collector.log` 和 `collector.err.log`；安装摘要（文件 SHA-256 和源码提交）位于 `collector.install.json`。
+- 升级从新的源码目录运行 `.\integrations\windows-collector\collector.ps1 upgrade`：会停止正在运行的采集器、替换代码、保留 config/凭据/绑定/暂存，并在原来运行时重新启动。
+- 卸载使用安装目录的 `collector.ps1 uninstall`：移除代码、venv 和登录启动项，但保留 config、凭据、spool 和 bindings；只有明确加 `-PurgeData` 才删除这些数据。该开关是不可逆操作，先做好独立备份。
+- 自动启动必须显式执行 `& $ops install-startup`（当前用户 Startup 快捷方式，只在交互登录会话中运行）；`& $ops remove-startup` 关闭。重复执行不会创建多个入口；建议在配置、绑定和手工 `start` 验证后再启用。
+- 离线脚本测试：`powershell -NoProfile -ExecutionPolicy Bypass -File .\integrations\windows-collector\test_ops.ps1`。它只使用临时目录、假采集器和假凭据，不连接网络、不读取真实账号、不修改用户 Startup 目录。
+- `-PythonPath`/`-SkipDependencies` 仅用于开发测试；`-BaseDir`/`-StartupDir` 可覆盖路径做隔离测试。不要用预览设备 ID 或 HTTP 预览地址配置真实采集。
+- 当前 token 使用 DPAPI；config、绑定文件和 SQLite spool 仍是当前用户目录下的本地文件，依赖用户目录 ACL，尚未实现 spool/绑定文件级 DPAPI、独立配额和清理策略。不要把 spool、绑定文件、配置或 token 文件复制到仓库。
+
 ## 仅在获准使用测试号之后
 
 > **前台与绑定窗口：** 未创建人工窗口绑定时，QQ 和微信 reader 只读取当前前台的群窗口。存在通过 `window_bind.py` 人工确认的绑定文件后，采集器按窗口目标读取：QQ 按绑定 HWND 的 UIA，微信按绑定窗口的可见区域；不激活、不切换窗口。绑定模式目前只有合成测试，尚未用真实两个窗口验证；窗口最小化、被遮挡或切到其他会话时仍可能等待或漏读。真实采集联调时也不要留下会定时激活窗口的辅助脚本。

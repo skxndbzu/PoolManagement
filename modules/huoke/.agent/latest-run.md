@@ -151,3 +151,13 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - `PromptSettings.tsx` 新增历史版本列表、动作/时间显示和带确认的“回滚到此版本”按钮，切换分析场景重新读取对应历史。
 - 验证：`test_lead_prompts.py` 2 项通过；后端全套 **234 项通过、1 项跳过**；前端生产构建通过。证据 `modules/huoke/.agent/evidence/2026-12-29-prompt-history.md`。
 - 未做真实模型效果对比、100 条冻结样本、生产 PostgreSQL 并发/迁移演练和浏览器级 UI 验收。公开来源提示词内容未改。
+
+## 2026-12-29 Windows 采集器安装与运维脚本
+
+- 新增 `collector.ps1`：`install`、`upgrade`、`configure`、`start`、`stop`、`status`、`install-startup`、`remove-startup`、`uninstall`；拒绝 Session 0/非交互会话执行安装与启动操作。
+- token 通过隐藏输入并用当前用户 DPAPI 保存；start 只通过子进程环境变量传递，命令行和日志不包含 token；status 不输出 token。
+- install/upgrade 从显式运行时清单复制，不复制 `proxy_reader.py`、测试或旧网关；写入含文件 SHA-256、源码提交和 Python 路径的安装摘要。升级保留 config/凭据/绑定/暂存并在原先运行时重启；卸载默认保留数据，只有 `-PurgeData` 才删除。
+- `install-startup` 只在显式调用时创建当前用户 Startup 快捷方式，固定文件名避免重复；`stop` 会提示启动项仍在，需用 `remove-startup` 关闭。
+- 验证：`test_ops.ps1` 使用假源码/假凭据通过 install/configure/start/status/重复 start/upgrade/启动项/stop/从安装副本卸载；token 文件不含明文，子进程收到正确 device/endpoint 与 token 长度；真实源码临时安装创建 Python 3.12 venv 并成功 import Pillow/uiautomation/Telethon/winrt OCR。
+- 未用真实测试账号或真实窗口启动真实采集器；Startup 快捷方式只验证创建和参数，未实际注销/登录；spool/绑定仍为本地明文文件，尚未做 DPAPI/配额/ACL 强化。
+- 本轮未改后端/前端业务逻辑；上一轮后端 234 项通过、前端构建通过。
