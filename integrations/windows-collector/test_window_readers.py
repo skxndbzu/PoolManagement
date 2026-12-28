@@ -22,7 +22,8 @@ WX = r"D:\weichat\Weixin\Weixin.exe"
 
 def make_target(hwnd, executable, class_name, rect):
     return WindowTarget(hwnd=hwnd, executable=executable, class_name=class_name,
-                        rect=rect, dpi=120, visible=True, minimized=False, cloaked=False)
+                        rect=rect, dpi=120, visible=True, minimized=False, cloaked=False,
+                        pid=hwnd)
 
 
 class FakeHeader:

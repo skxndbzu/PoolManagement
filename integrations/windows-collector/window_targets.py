@@ -28,6 +28,7 @@ class WindowTarget:
     visible: bool
     minimized: bool
     cloaked: bool
+    pid: int
 
     @property
     def width(self) -> int:
@@ -49,6 +50,16 @@ def use_dpi_awareness() -> None:
 
 def _normal_path(value: str) -> str:
     return os.path.normcase(os.path.abspath(value))
+
+
+def _process_id(hwnd: int) -> int:
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.GetWindowThreadProcessId.restype = wintypes.DWORD
+    pid = wintypes.DWORD()
+    if not user.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid)) or not pid.value:
+        return 0
+    return int(pid.value)
 
 
 def _process_path(hwnd: int) -> str:
@@ -135,6 +146,7 @@ def window_target(hwnd: int) -> WindowTarget:
         visible=bool(user.IsWindowVisible(wintypes.HWND(hwnd))),
         minimized=bool(user.IsIconic(wintypes.HWND(hwnd))),
         cloaked=_is_cloaked(hwnd),
+        pid=_process_id(hwnd),
     )
 
 

@@ -10,6 +10,7 @@ import unicodedata
 from uuid import uuid4
 
 from collector import digest, now
+import window_bindings
 import window_targets
 
 ROOM = "selected"
@@ -243,6 +244,7 @@ def _target_current(source, target):
             and current.rect == target.rect
             and current.dpi == target.dpi
             and current.class_name == target.class_name
+            and current.pid == target.pid
             and _same_process(current.executable, source["executable"]))
 
 
@@ -485,8 +487,39 @@ async def read_telegram(source, spool, selected):
         await client.disconnect()
 
 
+async def read_bound_windows(source, spool, selected):
+    """Use an explicitly confirmed local binding set when it exists.
+
+    Returns None only when no binding file is present, allowing the legacy
+    foreground reader to run. An existing invalid binding file is fail-closed.
+    """
+    try:
+        bindings = window_bindings.load_bindings(source)
+    except window_bindings.BindingError:
+        return "error"
+    if bindings is None:
+        return None
+    if not selected:
+        return "waiting"
+    if any(room_id not in bindings for room_id in selected):
+        return "error"
+    for room_id in selected:
+        if not window_bindings.target_is_current(source, bindings[room_id].target):
+            return "error"
+    statuses = []
+    for room_id in sorted(selected):
+        statuses.append(await read_window_target(source, spool, {room_id}, bindings[room_id].target))
+    if "error" in statuses:
+        return "error"
+    return "ready" if "ready" in statuses else "waiting"
+
+
 async def read(source, spool, selected):
     rooms = {r["name"]: r["id"] for r in source["groups"] if r["id"] in selected}
+    if source["platform"] in ("qq", "wechat"):
+        bound = await read_bound_windows(source, spool, selected)
+        if bound is not None:
+            return bound
     if source["platform"] == "qq":
         return read_qq(source, spool, rooms)
     if source["platform"] == "wechat":

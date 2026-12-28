@@ -12,7 +12,8 @@ from window_targets import WindowTarget, process_windows, usable_windows
 
 def target(hwnd, executable, rect=(0, 0, 900, 800), *, visible=True, minimized=False, cloaked=False):
     return WindowTarget(hwnd=hwnd, executable=executable, class_name="Chrome_WidgetWin_1",
-                        rect=rect, dpi=120, visible=visible, minimized=minimized, cloaked=cloaked)
+                        rect=rect, dpi=120, visible=visible, minimized=minimized, cloaked=cloaked,
+                        pid=hwnd)
 
 
 class WindowTargetTests(unittest.TestCase):
@@ -53,10 +54,11 @@ class WindowTargetTests(unittest.TestCase):
         self.assertEqual(found[0].height, 800)
 
     def test_metadata_reader_does_not_read_titles_or_activate(self):
-        source = (Path(__file__).parent / "window_targets.py").read_text("utf-8")
-        for forbidden in ("GetWindowText", "GetWindowTextLength", "SetForegroundWindow",
-                          "ShowWindow(", "BringWindowToTop", "SetWindowPos(", "SendInput", "mouse_event"):
-            self.assertNotIn(forbidden, source, forbidden)
+        for name in ("window_targets.py", "window_bindings.py"):
+            source = (Path(__file__).parent / name).read_text("utf-8")
+            for forbidden in ("GetWindowText", "GetWindowTextLength", "SetForegroundWindow",
+                              "ShowWindow(", "BringWindowToTop", "SetWindowPos(", "SendInput", "mouse_event"):
+                self.assertNotIn(forbidden, source, f"{name}: {forbidden}")
 
 
 if __name__ == "__main__":
