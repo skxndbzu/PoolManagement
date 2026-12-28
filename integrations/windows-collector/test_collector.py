@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from collector import Ingest, Spool, cycle, demo_reader, digest, validate
+from collector import (Ingest, RateLimited, Spool, cycle, demo_reader, digest, now,
+                       retry_after_seconds, validate)
 from readers import desktop_delta, qq_rows, wechat_name
 
 SOURCE = dict(enabled=True, platform="qq", account="tester", groups=[dict(id="r", name="群")])
@@ -23,10 +24,18 @@ class Endpoint:
         self.fail = False
         self.lose_ack = False
         self.lose_gap_ack = False
+        self.rate_heartbeat = False
+        self.rate_messages = False
+        self.post_count = 0
 
     def post(self, payload):
+        self.post_count += 1
         if self.fail:
             raise ConnectionError()
+        if payload.get("messages") and self.rate_messages:
+            raise RateLimited(30)
+        if not payload.get("messages") and not payload.get("gaps") and self.rate_heartbeat:
+            raise RateLimited(30)
         accepted = 0
         if payload["messages"]:
             assert payload["cursor"] == self.cursor + 1
@@ -230,6 +239,96 @@ class CollectorTests(unittest.TestCase):
         desktop_delta(self.db, "r", [("张", "今天天气真不错啊！"), ("张", "新消息")])
         self.assertEqual(self.db.batch({"r"}), ([], []))
         self.assertEqual(len(self.db.gaps("r")), 1)
+
+    def test_rate_limit_parser(self):
+        self.assertEqual(retry_after_seconds(None), 30)
+        self.assertEqual(retry_after_seconds("7"), 7)
+        self.assertEqual(retry_after_seconds("0"), 1)
+        self.assertEqual(retry_after_seconds("9999"), 300)
+        self.assertEqual(retry_after_seconds("bad"), 30)
+
+    def test_ingest_maps_http_429_with_retry_after(self):
+        class Response:
+            status = 429
+
+            def getheader(self, name):
+                self.assert_header = name
+                return "17"
+
+            def read(self, _size):
+                return b""
+
+        class Connection:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                pass
+
+        environment = dict(ENV, COLLECTOR_ENDPOINT="http://127.0.0.1/api/groups/ingest",
+                           COLLECTOR_DEVICE_ID="windows-preview")
+        with patch.dict(os.environ, environment, clear=True), \
+                patch("collector.http.client.HTTPConnection", Connection):
+            with self.assertRaises(RateLimited) as raised:
+                Ingest(True).post({"messages": [], "cursor": 0})
+        self.assertEqual(raised.exception.retry_after, 17)
+
+    def test_rate_limit_keeps_selection_and_local_sampling(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        produced = []
+
+        async def produce(source, spool, selected):
+            if not produced:
+                spool.append("r", [dict(id="rate-1", room="r", sender="u", label="访客",
+                                        body="本地待传", published=now())], True)
+                produced.append(True)
+            return "ready"
+
+        self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.db.get("selected"), ["r"])
+        self.api.rate_heartbeat = True
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertFalse(self.poll(produce))
+        self.assertEqual(self.db.get("selected"), ["r"])
+        self.assertEqual(self.db.get("retry_until"), 1030.0)
+        self.assertEqual(self.db.pending(), 1)
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=1020.0):
+            self.assertFalse(self.poll(waiting))
+        self.assertEqual(self.api.post_count, before)
+        self.assertEqual(self.db.pending(), 1)
+        self.api.rate_heartbeat = False
+        with patch("collector.time.time", return_value=1031.0):
+            self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.db.pending(), 0)
+        self.assertEqual(self.db.get("retry_until"), 0)
+
+    def test_rate_limit_on_message_push_keeps_pending(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="rate-2", room="r", sender="u", label="访客",
+                                  body="本地待传", published=now())], True)
+        self.api.rate_messages = True
+        with patch("collector.time.time", return_value=2000.0):
+            self.assertFalse(self.poll(waiting))
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(self.api.cursor, 0)
+        self.assertEqual(self.db.get("selected"), ["r"])
+        self.assertEqual(self.db.get("retry_until"), 2030.0)
+        self.api.rate_messages = False
+        with patch("collector.time.time", return_value=2031.0):
+            self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.db.pending(), 0)
 
     def test_local_gap_upload_heartbeat_and_ack(self):
         async def waiting(*args):

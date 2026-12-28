@@ -101,3 +101,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 新增 `deploy/nginx-huoke-tower.conf.template`：精确 `POST /huoke/api/groups/ingest` 设备入口不走 SSO，关闭原始请求头转发并清除用户身份头/Cookie/代理凭据，保留设备 Authorization，4 MiB、限流、超时；其它 `/huoke/api/` 保持 Tower SSO。模板使用 `@HUOKE_GATEWAY_SECRET@` 占位符，未包含生产密钥。
 - 验证：`test_tower_auth.py` 4 项通过；完整后端 **219 项通过、1 项跳过**。证据 `modules/huoke/.agent/evidence/2026-12-28-tower-sso-ingress.md`。
 - 尚未部署/应用模板，未用真实 Nginx 和真实 Tower 会话验证登录/退出/角色；采集器对网关 429 的 `Retry-After` 退避尚未实现，生产仍无设备凭据。
+
+## 2026-12-28 采集器 429 退避与采样连续性
+
+- 采集器新增 `RateLimited` 和 `retry_after_seconds`：HTTP 429 单独处理，解析 `Retry-After`（1–300 秒，缺失或非数字默认 30 秒），不再和 4xx/5xx 混为同步权限失败。
+- 每个 spool 持久化 `retry_until`：初次心跳 429 时不清空已确认选择；退避期间跳过 HTTPS 请求但继续用已确认选择在本机只读采样和暂存；到期后重试；消息/gap 上传 429 时保留待传、不前进游标，退避后重发。
+- 采集器测试更新为 **42 项通过**，其中新增 4 项覆盖 `Retry-After` 解析、HTTP 429 映射、心跳 429 时继续采样、消息上传 429 时保留待传。证据 `modules/huoke/.agent/evidence/2026-12-28-collector-rate-limit.md`。
+- 仍未与真实 Nginx/网关做 429 联调；5xx 退避、坏批次隔离、完全采样/上传解耦、本地 DPAPI/ACL 和授权代次仍未完成。本轮未改后端/前端。

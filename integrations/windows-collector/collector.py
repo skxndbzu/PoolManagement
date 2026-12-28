@@ -11,9 +11,24 @@ import re
 import sqlite3
 import ssl
 import sys
+import time
 from urllib.parse import urlsplit
 
 PLATFORMS = ("qq", "wechat", "telegram")
+
+
+class RateLimited(Exception):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+        super().__init__("rate limited")
+
+
+def retry_after_seconds(value, default=30):
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(seconds, 300))
 
 
 def digest(value):
@@ -86,6 +101,8 @@ class Ingest:
             conn.request("POST", u.path, body, {
                 "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
             result = conn.getresponse()
+            if result.status == 429:
+                raise RateLimited(retry_after_seconds(result.getheader("Retry-After")))
             if result.status >= 500:
                 raise ConnectionError(f"ingest {result.status}")
             if result.status != 200:
@@ -246,14 +263,23 @@ async def cycle(api, source, spool, reader):
             spool.set("selected", [])
             spool.set("catalog", catalog)
     status = spool.get("status", "waiting")
-    try:
-        pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
-    except (PermissionError, ssl.SSLError):
-        with spool.db:
-            spool.set("selected", [])
-        raise
-    except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
-        pong = None
+    retry_until = float(spool.get("retry_until", 0) or 0)
+    pong = None
+    if retry_until <= time.time():
+        try:
+            pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
+            with spool.db:
+                spool.set("retry_until", 0)
+        except (PermissionError, ssl.SSLError):
+            with spool.db:
+                spool.set("selected", [])
+            raise
+        except RateLimited as exc:
+            with spool.db:
+                spool.set("retry_until", time.time() + exc.retry_after)
+            pong = None
+        except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
+            pong = None
     if pong is not None:
         selected = allowed.intersection(pong["selected"])
         with spool.db:
@@ -274,13 +300,20 @@ async def cycle(api, source, spool, reader):
     accepted = 0
     gap_accepted = 0
     if pong is not None:
-        if status != previous:
-            pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
-            selected &= set(pong["selected"])
+        try:
+            if status != previous:
+                pong = api.post(dict(base, messages=[], cursor=0, reader_status=status))
+                selected &= set(pong["selected"])
+                with spool.db:
+                    spool.set("selected", sorted(selected))
+            accepted = push(api, spool, base, selected, pong["cursor"])
+            gap_accepted, selected = push_gaps(api, spool, base, selected, status)
+        except RateLimited as exc:
             with spool.db:
-                spool.set("selected", sorted(selected))
-        accepted = push(api, spool, base, selected, pong["cursor"])
-        gap_accepted, selected = push_gaps(api, spool, base, selected, status)
+                spool.set("retry_until", time.time() + exc.retry_after)
+            print(source["platform"], status, "rate limited", "selected", len(selected),
+                  "accepted", accepted, "gaps", gap_accepted, "pending", spool.pending(), flush=True)
+            return False
     print(source["platform"], status, "online" if pong else "offline", "selected", len(selected),
           "accepted", accepted, "gaps", gap_accepted, "pending", spool.pending(), flush=True)
     return pong is not None and status != "error"

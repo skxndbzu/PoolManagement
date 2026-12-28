@@ -41,7 +41,7 @@
 | ENV-01 | 独立工作树、工作分支、iteration lock | 本工作树 `.agent` | `git -C D:/Project/poolManagement-multiwindow status`；锁进程检查 | 工作树从 af467b5 建立，锁已持有 | 已实现 | 本文件、baseline 证据 | 无 | 本阶段完成后释放锁并提交 |
 | ENV-02 | 本机官方客户端、Windows、Python | `integrations/windows-collector/requirements.txt` | 客户端文件版本/Authenticode/窗口元数据检查 | QQ 9.9.37.54395、微信 4.2.2.14；Windows 26300/DPI 120 | 已实现 | [baseline 证据](evidence/2026-12-28-baseline.md) | 微信版本与历史验证版本不同 | 重新校准微信 OCR |
 | ENV-03 | 线上只读检查权限 | `/root/poolGuard/huoke`（由远程只读核对，未改） | 容器状态、导入 `app.group_ingest`、环境变量名、bridge/Inbox 计数 | 生产仍为 retired-gateways；group_ingest 缺失；worker 未运行 | 已实现 | 本文件、baseline 证据 | 新版本尚未部署 | 完成差异核对与发布设计 |
-| QA-A1 | 独立工作树、隔离数据 | `integrations/windows-collector/test_*.py` | `python -B -m unittest discover -s integrations/windows-collector -p "test_*.py"` | 期望全部通过；实测 38 项通过 | 模拟通过 | 本轮终端运行；baseline/window-targets/delta-gap/windowed-readers/gap-transport 证据 | 无 | 后续每次改动回归 |
+| QA-A1 | 独立工作树、隔离数据 | `integrations/windows-collector/test_*.py` | `python -B -m unittest discover -s integrations/windows-collector -p "test_*.py"` | 期望全部通过；实测 42 项通过 | 模拟通过 | 本轮终端运行；baseline/window-targets/delta-gap/windowed-readers/gap-transport/backoff 证据 | 无 | 后续每次改动回归 |
 | QA-A2 | 独立工作树、隔离 SQLite | `modules/huoke/backend/tests/test_group_ingest.py`、`test_groups.py`、`test_social.py` | `python -m pytest tests/test_group_ingest.py tests/test_groups.py tests/test_social.py -q` | 期望通过；实测 58 项通过 | 模拟通过 | 本轮终端运行；baseline/gap-transport/group-triage 证据 | 无 | 后续全量 pytest/PostgreSQL |
 | QA-A3 | 干净工作树、Node/npm、PostgreSQL | 全仓库 | `npm ci`、`HUOKE_UI_BASE=/huoke/ npm run build`、全量 pytest、PostgreSQL 并发/迁移、UI 脚本、本地预览 check | 已执行 npm ci、前端 build、全量 pytest（219 passed, 1 skipped：需 PostgreSQL 行锁）；仍缺隔离 PostgreSQL 并发/迁移、tests/check-huoke-ui.py、deploy/huoke-local.ps1 check | 未启用 | gap-transport/group-triage/tower-sso 证据；本轮终端运行 | 剩余 PostgreSQL/UI/本地预览环境尚未执行；1 项 PostgreSQL 行锁测试跳过 | 下一阶段安排完整构建验证 |
 | READ-01 | 非告警测试 QQ、授权测试群、官方客户端、编号新消息 | `integrations/windows-collector/readers.py`（现有前台单群 reader） | 两台授权窗口分别发送/核对编号消息；目前只能先复测单群 | 期望真机增量；当前未执行 | 受阻 | baseline 证据 | 没有测试账号/测试群；告警主号禁用 | 等待用户提供测试条件后复测当前版本 |
@@ -58,10 +58,11 @@
 | READ-09 | 当前可见窗口（只读元数据） | 计划采集器探针 | 记录前台单群、同桌面并排多窗口、系统选择器单窗口捕获比较 | 每窗必须拿到编号新消息，静态首帧不算 | 未启用 | baseline 证据 | 无授权测试号/测试群；当前每平台只有 1 个可见大窗 | 做窗口级 PoC，失败则降级并评估官方事件接口 |
 | READ-10 | 专用 Windows 会话/测试窗口 | 计划测试矩阵 | 最小化、遮挡、锁屏、DPI 改变、RDP 断开/恢复 | 逐项记录可用性；不自动解锁 | 未启用 | — | 缺少专用交互测试环境 | 准备测试环境后执行 |
 | DEV-01 | 生产 SSO、Nginx、设备入口设计/备份 | `modules/huoke/backend/app/group_ingest.py` 等 | 生产镜像/SSO/精确路径、4MiB、鉴权、限流审计；仅暗部署 | 当前生产缺 group_ingest，未部署 | 未启用 | baseline 证据 | 发布需要完整差异审计和授权 | 核对生产登录/代理/迁移后做暗部署 |
-| DEV-01A | 线上 Tower SSO 实际配置（只读核对） | `main.py`、`config.py`、`deploy/nginx-huoke-tower.conf.template`、`tests/test_tower_auth.py` | `pytest tests/test_tower_auth.py -q`；全量 219 passed；Nginx 模板静态断言 | 分支已支持塔台网关身份/证明、角色映射、禁用本地登录；设备精确入口模板清头、4MiB、限流、超时且不走 SSO；线上未应用 | 模拟通过 | [tower SSO 证据](evidence/2026-12-28-tower-sso-ingress.md) | 未部署；未在真实 Nginx 和真实塔台会话上验证；采集器 429 Retry-After 退避未实现 | 先备份并在隔离/灰度环境应用模板，验证真实 SSO 后受控发布 |
+| DEV-01A | 线上 Tower SSO 实际配置（只读核对） | `main.py`、`config.py`、`deploy/nginx-huoke-tower.conf.template`、`tests/test_tower_auth.py` | `pytest tests/test_tower_auth.py -q`；全量 219 passed；Nginx 模板静态断言 | 分支已支持塔台网关身份/证明、角色映射、禁用本地登录；设备精确入口模板清头、4MiB、限流、超时且不走 SSO；线上未应用 | 模拟通过 | [tower SSO 证据](evidence/2026-12-28-tower-sso-ingress.md) | 未部署；未在真实 Nginx 和真实塔台会话上验证；429 退避已在采集器模拟通过，但真实网关未联调 | 先备份并在隔离/灰度环境应用模板，验证真实 SSO 后受控发布 |
 | DEV-02 | 设备/账号/来源隔离 | `group_ingest.py`、`group_inbox.py`、DB 约束 | 多设备冲突、旧设备心跳、令牌轮换、平台/账号隔离测试 | 当前 Bridge 按平台一行，需修复多设备冲突 | 未启用 | 设计评审第 4 节 | 需扩展数据模型/约束 | 设计单设备排他+多设备隔离 |
 | DEV-03 | 断网/崩溃/重试测试设施 | `collector.py`、`Spool`、HTTPS 上传 | 丢回执、崩溃、并发、乱序、429/5xx、磁盘满、撤权在途 | 期望零重复、已持久化授权有效事件最终入库 100% | 未启用 | `test_collector.py` 现有模拟测试 | 现有实现未满足授权代次/撤权绑定/保护细节 | 补失败测试并改造暂存/授权状态 |
 | DEV-04 | 设备令牌/身份/越权测试集 | `modules/huoke/backend/tests/` | 匿名、错误设备/账号、过期令牌、伪造身份、未选群、撤权 | 期望零越权、零串群、零泄密 | 未启用 | 现有 58 项群测试仅覆盖部分 | 缺少完整测试与生产 SSO 目标 | 扩充授权/隔离测试 |
+| DEV-05 | 本地 429 模拟、采集器 spool | `collector.py` RateLimited/retry_until、`Ingest.post`、`test_collector.py` | 采集器离线测试 42 项 | 429 不清空已选、按 Retry-After（默认 30秒、上限 300秒）退避；期间继续采样；消息/gap 待传保留；退避后重试 | 模拟通过 | [429 退避证据](evidence/2026-12-28-collector-rate-limit.md) | 真实网关未联调；5xx 退避和坏批次隔离未实现；采样/上传仍未彻底分离 | 真实 Nginx/网关 429 联调并补 5xx/坏批次处理 |
 | AI-01 | 已确认的模拟模型响应、隔离工作树；真实 provider/100 条标注集待就绪 | `group_worker.py`、`lead_prompts.py` | `python -m pytest tests/test_groups.py -q`（15 项）；后端定向 58 项；全量 215 项 | 三态严格 schema、每条必须判定、hit 三类证据、逐字子串与归属、漏项/伪造证据转 review 且不清空待核内容；旧自定义群提示词仍附加新输出 schema | 模拟通过 | [group triage 证据](evidence/2026-12-28-group-triage.md) | 无真实 provider 评估；无 100 条冻结标注集；待核 UI 未实现 | 冻结标注集并做受控 provider 评估 |
 | AI-02 | 已授权模型 provider、预算、提示词版本 | `group_worker.py`、`lead_prompts.py`、provider 设置 | 默认提示词检查；`AnalysisCall.result` 记录模型、prompt_revision、schema、elapsed | 默认群口径已改为个人自用 GPT API；运行时强制附加输出 schema；公开来源提示词/模型配置未改；真实调用、预算与提示词回滚历史尚未验证 | 未启用 | group triage 证据；baseline 记录模型 provider 已配置但未验收 | 真实调用未验收；需冻结样本；提示词仅版本号，无历史版本存储 | 验证真实调用/成本并补提示词历史与回滚 |
 | AI-03 | 小批次调度、单实例锁 | `group_worker.py` | 15–30 秒等待、高置信及时、普通摘要 30 分钟、跨群公平 | 新消息不因 30 分钟扫描长期积压 | 未启用 | 现有 worker 30 分钟冷却 | 需持久队列与独立开关 | 设计队列/延迟/恢复 |
@@ -96,6 +97,6 @@
 ## 当前下一步
 
 1. 在上述最小测试条件准备期间，先在离线层拆分窗口发现/绑定、逐窗口采样、解析、增量和上传，补合成 UIA 树与合成帧。
-2. 已完成只读窗口元数据、本地 `desktop_delta` gap/重复回归、按窗口读取组件、gap 心跳上传/服务端存储/工作台缺口计数、群分析三态严格判定，以及生产塔台 SSO 兼容代码和独立设备入口 Nginx 模板；采集器 38 项、后端定向 58 项、后端全套 219 项通过，前端构建通过。下一步做人工确认窗口绑定、多窗口编排、完整健康 UI、群分析短延迟/通知队列和真实模型评估；生产入口仍需备份/隔离验证/真实 SSO 后受控发布。真机 60 分钟测试仍等待授权测试账号、测试群和窗口环境。
+2. 已完成只读窗口元数据、本地 `desktop_delta` gap/重复回归、按窗口读取组件、gap 心跳上传/服务端存储/工作台缺口计数、群分析三态严格判定、生产塔台 SSO 兼容代码与独立设备入口 Nginx 模板，以及采集器 429 退避；采集器 42 项、后端定向 58 项、后端全套 219 项通过，前端构建通过。下一步做人工确认窗口绑定、多窗口编排、完整健康 UI、群分析短延迟/通知队列和真实模型评估；生产入口仍需备份/隔离验证/真实 SSO 后受控发布。真机 60 分钟测试仍等待授权测试账号、测试群和窗口环境。
 3. 测试条件到位后，按 QQ、微信各 2 群执行 60 分钟真机 PoC，分别报告覆盖、误报、重复、串群和最长中断。
 4. 真实多窗口失败时按任务书降级并给出准确容量，不得宣称全自动多群完成。

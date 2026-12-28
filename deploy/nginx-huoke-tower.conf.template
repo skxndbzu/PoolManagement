@@ -39,6 +39,7 @@ location = /huoke/api/groups/ingest {
         return 405;
     }
     limit_req zone=huoke_ingest burst=60 nodelay;
+    # The collector honours Retry-After; without that header it uses a bounded 30s backoff.
     limit_req_status 429;
     client_max_body_size 4m;
     proxy_pass http://127.0.0.1:18091/api/groups/ingest;
