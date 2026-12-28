@@ -265,3 +265,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 绑定多窗口改为逐房间隔离：某群缺绑定、窗口不可用或 reader 异常不再阻止其他健康窗口读取；异常日志只写平台/房间 ID/类型，不写异常消息。前台单群模式也标记非前台房间等待状态。
 - 验证：采集器 **71 passed**；后端 `test_group_ingest.py` **17 passed**；SQLite 全量 **248 passed, 1 skipped**；前端生产构建通过；Chromium fixture 在 Vite `/huoke/` + Chrome 的 1440/390 通过（fixture 含可读与窗口未绑定故障房间）。
 - 未改 AI/通知、epoch 或 409 行为；无真实账号/窗口、耗时、帧新鲜度或 60 分钟多群观察，无生产变更。
+
+## 2026-12-29 P1 本人通知通道评估与工作台待确认计数
+
+- 核对官方文档：QQ 机器人单聊是独立 Bot 账号的官方能力，不等同个人 QQ「我的电脑」；微信服务号模板消息面向认证服务号粉丝的服务通知，企业微信应用消息面向企业成员；未找到个人账号向「我的电脑」/「文件传输助手」程序化发送的官方接口。两通道保持未启用，不用模拟/其他通道抵算；Telegram Bot 仍为独立 P0 本人通道，Telethon 仍关闭。
+- 工作台新增 `待本人确认` 计数：后端统计 `kind=lead`、`status=sent`、有 `accepted_at` 且 `confirmed_at` 为空的通知；UI 显示该计数，并明确标注 QQ/微信自聊未启用、桌面提醒未启用。平台接受仍不等于本人已读/确认。
+- 验证：`test_groups.py` 30 passed；后端全量 248 passed/1 skipped；前端生产构建通过；Chromium fixture 在 Vite `/huoke/` + Chrome 的 1440/390 通过，校验待本人确认计数与禁用说明；dev server 已停止。
+- 无真实 Telegram E2E、真实 QQ/微信自聊通道、桌面提醒或生产变更。

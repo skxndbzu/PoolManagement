@@ -316,8 +316,12 @@ def register_groups(app, reviewer):
                 leads.append(item)
             notice_counts = dict(s.execute(select(GroupNotification.status, func.count())
                                   .group_by(GroupNotification.status)).all())
+            unconfirmed = s.scalar(select(func.count(GroupNotification.id)).where(
+                GroupNotification.kind == 'lead', GroupNotification.status == 'sent',
+                GroupNotification.accepted_at != '', GroupNotification.confirmed_at == '')) or 0
             notifications = {status: notice_counts.get(status, 0)
                              for status in ('blocked', 'pending', 'sending', 'sent', 'unknown', 'rejected')}
+            notifications['unconfirmed'] = unconfirmed
             switches = {name: switch_enabled(s, name) for name in SWITCHES}
             return dict(sources=sources, counts=counts, leads=leads, page=page, total=total,
                         customers=customers, unverified_leads=unverified_leads,

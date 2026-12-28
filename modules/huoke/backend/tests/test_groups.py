@@ -320,11 +320,13 @@ def test_private_pairing_and_successful_push(client, monkeypatch):
     assert shown['id'] == notice_id and shown['status'] == 'sent'
     assert shown['accepted_at'] and not shown['confirmed_at']
     assert dashboard['notifications']['sent'] == 1
+    assert dashboard['notifications']['unconfirmed'] == 1
     assert client.post(f'/api/groups/notifications/{notice_id}/confirm',
                        headers={'Authorization': 'Bearer test-operator'}).status_code == 403
     confirmed = client.post(f'/api/groups/notifications/{notice_id}/confirm')
     assert confirmed.status_code == 200 and confirmed.json()['confirmed_at']
     assert confirmed.json()['confirmed_at'] == client.get('/api/groups').json()['leads'][0]['notification']['confirmed_at']
+    assert client.get('/api/groups').json()['notifications']['unconfirmed'] == 0
 
 
 def test_room_rotation_and_heartbeat(client):
@@ -585,7 +587,7 @@ def test_group_switches_default_off_and_require_reviewer(client):
     data = client.get('/api/groups').json()
     assert data['switches'] == {'ai': False, 'notify': False}
     assert data['notifications'] == {'blocked': 0, 'pending': 0, 'sending': 0,
-                                     'sent': 0, 'unknown': 0, 'rejected': 0}
+                                     'sent': 0, 'unknown': 0, 'rejected': 0, 'unconfirmed': 0}
     assert client.post('/api/groups/switches', json={'ai': True},
                        headers={'Authorization': 'Bearer test-operator'}).status_code == 403
     assert client.post('/api/groups/switches', json={}).status_code == 422

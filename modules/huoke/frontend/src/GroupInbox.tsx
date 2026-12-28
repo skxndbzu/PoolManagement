@@ -136,7 +136,7 @@ export function GroupInbox({api, openLead, configure}: {
       </div>
       <small>关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
     </section>
-    <p className="muted">通知队列：待发 {data.notifications?.pending || 0} · 平台接受 {data.notifications?.sent || 0} · 结果未知 {data.notifications?.unknown || 0} · 未入待发 {data.notifications?.blocked || 0}</p>
+    <p className="muted">通知队列：待发 {data.notifications?.pending || 0} · 平台接受 {data.notifications?.sent || 0} · 待本人确认 {data.notifications?.unconfirmed || 0} · 结果未知 {data.notifications?.unknown || 0} · 未入待发 {data.notifications?.blocked || 0}</p>
     <div className="group-sources">
       {Object.entries(titles).map(([key,title]) => {
         const source = sources[key];
@@ -226,6 +226,7 @@ export function GroupInbox({api, openLead, configure}: {
       }))}
     </details>
     <p className="muted">QQ 和微信支持人工确认的绑定窗口读取；未绑定时仍只读当前前台单群。绑定窗口必须可见且不被遮挡，最小化、布局变化或身份不一致会等待/报错；采集器不会自动激活、置顶、切换、点击或写入窗口。微信文字和发言人需人工核对。群消息可交给模型分析，高置信线索会即时提醒，30 分钟摘要只在有活动时发送。QQ/微信的昵称和 OCR 文本仅用于显示，不作为唯一客户身份，也不能保证同一人跨消息合并。请在官方客户端手动跟进。</p>
+    <p className="muted">本人通知通道：Telegram Bot 私聊（已启用时由服务端本人绑定校验）；工作台“待本人确认”统计平台已接受但尚未确认的线索提醒。经核对当前官方开放能力，未找到向个人 QQ「我的电脑」或微信「文件传输助手」仅发给本人的程序化通知接口，这两条通道保持未启用；可选独立桌面提醒也未启用。采集器不写入 QQ/微信，不代发消息。</p>
     {counts.review > 0 && <p className="error">{counts.review} 条消息的模型调用或证据校验异常，请核对模型设置和调用记录。</p>}
     <section className="panel">
       <h2>全部候选发言 · {data.total} 条</h2>
