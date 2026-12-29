@@ -286,3 +286,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 完整结果：100/100 有效、hit 精确率/召回率 100%、伪造引文 0、准确率 99%；唯一失败 `g076`（期望 review，预测 exclude）。用量 65,262 输入 + 17,023 输出 token，100 次调用，184.8 秒；pilot 另 1,980/765 tokens。`cost_usd=null`，美元费用/剩余预算未知；标签是编写者自标合成集。
 - 生产只读发现 `source_policies.prompt:groups` 仍为 v6（enabled、333 字符、MD5 `33ba3de1…`），是旧的 GPT+Claude/团队宽口径、只输出 matches 的提示词；新默认为 539 字符、MD5 `9b4f4f90…`。当前代码会优先用 DB 的 v6，仅部署新代码不会切换；发布时必须先保存 v6 历史快照，再用工作台载入/保存新默认并核对版本/哈希，之后才能开启 AI。此次评估结果对应新默认 prompt，不对应生产当前 v6。
 - 临时容器和临时目录已清理；没有修改生产 DB、配置、镜像或 secret volume。真实 Telegram 投递、真实账号/群读取、生产发布和 24 小时观察仍未完成。
+
+## 2026-12-29 生产 prompt 受保护迁移工具
+
+- 新增 `app.prompt_migration`：默认只读检查；`--apply` 仅在数据库当前 `prompt:groups` 精确匹配 v6/`33ba3de1…` 时执行，先用 `keep_revision` 保存 v6 快照，再写入默认窄口径 v7（`9b4f4f90…`），并写审计事件。未知/已修改提示词、旧快照冲突或目标 revision 已存在时拒绝覆盖。
+- 运行方式写入生产发布清单：完成 `prompt_revisions` 表迁移和备份后，先检查，再 apply，核对 v7/哈希后才可开启生产 AI。未对生产执行 apply；本轮仅隔离 SQLite 测试。
+- 验证：`pytest tests/test_prompt_migration.py -q` 3 passed；全量后端 **252 passed, 1 skipped**；采集器 71 项未改；前端本轮未改。
+- 生产旧 v6 prompt 仍生效，生产 prompt 迁移/发布授权、真实 Telegram 和真实账号/群测试仍未完成。

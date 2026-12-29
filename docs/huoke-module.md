@@ -26,7 +26,7 @@ QQ/微信的昵称与 OCR 文本不作为稳定身份。`/api/groups` 只把具�
 
 提示词保存会追加版本快照；工作台可以查看历史并回滚，回滚会创建新版本而不是删除历史。首次读取历史时才会把当前版本存入历史表，因此部署前已有的更早版本没有历史文本，无法恢复。冻结的 100 条脱敏合成评估集与离线评估器位于 `modules/huoke/backend/evaluation/`：覆盖 22 条明确个人正例、18 条个人属性不明、卖家/机构/技术闲聊、ChatGPT 会员、OCR 错字、提示注入和引用上下文；评估器复用 worker 的 `compose_prompt`、严格 `decisions` schema 和原文子串校验，默认只做无网络校验，`--run` 才调用 provider，报告记录混淆矩阵、失败 ID、模型、提示词/数据集哈希、实际用量与未知费用。该评估集为本任务编写的合成标签；2026-12-29 已用生产当前 active provider（`deepseek-v4.1-flash`）完成 100 条真实调用：100/100 有效，hit 精确率 100%、召回率 100%、伪造引文 0、准确率 99%，唯一失败样本 `g076`（期望 review，预测 exclude）；pilot 3 条另计。token 用量为完整评估 65,262 输入 + 17,023 输出，另 pilot 1,980 输入 + 765 输出。结果使用新默认 prompt，不使用生产现存 v6 自定义 prompt；标签为编写者合成标注、不是第三方标注，美元费用/剩余预算未知（`cost_usd=null`）。详见 [实际评估证据](../modules/huoke/.agent/evidence/2026-12-29-group-eval-real.md)。
 
-2026-12-29 生产只读核对还发现 `source_policies.prompt:groups` 为 v6、enabled=true、333 字符、MD5 `33ba3de1…`；它是旧的 GPT+Claude/团队宽口径、只输出 `matches` 的提示词。当前分支的新默认是 539 字符的个人自用 GPT API 窄口径（MD5 `9b4f4f90…`），而 `current_prompt` 会优先使用数据库中的 v6。生产发布前必须先保存 v6 历史快照，再用工作台载入/保存新默认（生成新版本），核对版本和哈希后才能开启 AI 开关；仅部署新代码不会自动替换 v6。
+2026-12-29 生产只读核对还发现 `source_policies.prompt:groups` 为 v6、enabled=true、333 字符、MD5 `33ba3de1…`；它是旧的 GPT+Claude/团队宽口径、只输出 `matches` 的提示词。当前分支的新默认是 539 字符的个人自用 GPT API 窄口径（MD5 `9b4f4f90…`），而 `current_prompt` 会优先使用数据库中的 v6。生产发布前必须先保存 v6 历史快照，再用工作台载入/保存新默认（生成新版本），核对版本和哈希后才能开启 AI 开关；仅部署新代码不会自动替换 v6。已提供 `python -m app.prompt_migration`：默认只读检查；`--apply` 仅在数据库当前内容精确匹配已知 v6/MD5 时执行，先保存 v6 快照再写入窄口径新版本，拒绝覆盖未知自定义提示词；须先执行新增表迁移。
 
 ## 本地验收
 
