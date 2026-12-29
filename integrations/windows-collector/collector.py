@@ -25,6 +25,8 @@ CONFLICT_CODE = "source_binding_conflict"
 CONFLICT_OPERATIONS = ("heartbeat", "messages", "gaps")
 CONFLICT_BACKOFF_SECONDS = 30
 BAD_BATCH_STATUSES = (400, 413, 422)
+TRANSIENT_BACKOFF_BASE = 30
+TRANSIENT_BACKOFF_CAP = 300
 
 
 class LocalError(RuntimeError):
@@ -58,6 +60,39 @@ def retry_after_seconds(value, default=30):
     except (TypeError, ValueError):
         return default
     return max(1, min(seconds, 300))
+
+
+def transient_backoff(spool, current=None):
+    current = time.time() if current is None else current
+    try:
+        attempts = int(spool.get("transient_failures", 0) or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    attempts += 1
+    delay = min(TRANSIENT_BACKOFF_CAP,
+                TRANSIENT_BACKOFF_BASE * (2 ** min(attempts - 1, 4)))
+    retry_until = current + delay
+    with spool.db:
+        spool.set("transient_failures", attempts)
+        spool.set("retry_until", retry_until)
+    return retry_until, attempts, delay
+
+
+def transient_retry_pending(spool):
+    try:
+        return float(spool.get("retry_until", 0) or 0) > time.time()
+    except (TypeError, ValueError):
+        return False
+
+
+def clear_transient(spool):
+    try:
+        if not int(spool.get("transient_failures", 0) or 0):
+            return
+    except (TypeError, ValueError):
+        pass
+    with spool.db:
+        spool.set("transient_failures", 0)
 
 
 def digest(value):
@@ -471,6 +506,15 @@ def push(api, spool, base, selected, cursor):
             print("quarantine messages", len(ids), f"http_{exc.status}",
                   "pending", spool.pending(), flush=True)
             return uploaded
+        except PermissionError:
+            raise
+        except ssl.SSLError:
+            raise
+        except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
+            retry_until, attempts, delay = transient_backoff(spool)
+            print("transient messages", len(ids), "attempt", attempts,
+                  "backoff", delay, "pending", spool.pending(), flush=True)
+            return uploaded
         rejected = reply.get("rejected", [])
         message_ids = {message.get("id") for message in messages}
         if (not isinstance(rejected, list)
@@ -511,6 +555,15 @@ def push_gaps(api, spool, base, selected, status):
             spool.quarantine("gaps", ids, f"http_{exc.status}")
             print("quarantine gaps", len(ids), f"http_{exc.status}",
                   "pending", spool.pending(), flush=True)
+            return uploaded, selected
+        except PermissionError:
+            raise
+        except ssl.SSLError:
+            raise
+        except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
+            retry_until, attempts, delay = transient_backoff(spool)
+            print("transient gaps", len(ids), "attempt", attempts,
+                  "backoff", delay, "pending", spool.pending(), flush=True)
             return uploaded, selected
         rejected = reply.get("gaps_rejected", [])
         if (not isinstance(rejected, list)
@@ -634,8 +687,21 @@ async def cycle(api, source, spool, reader):
                     spool.set("lease_until", lease_until)
             operation = "messages"
             accepted = push(api, spool, base, selected, pong["cursor"])
+            if transient_retry_pending(spool):
+                return False
             operation = "gaps"
             gap_accepted, selected = push_gaps(api, spool, base, selected, status)
+            if transient_retry_pending(spool):
+                return False
+        except PermissionError:
+            raise
+        except ssl.SSLError:
+            raise
+        except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
+            retry_until, attempts, delay = transient_backoff(spool)
+            print(source["platform"], "transient", operation, "attempt", attempts,
+                  "backoff", delay, "pending", spool.pending(), flush=True)
+            return False
         except RateLimited as exc:
             with spool.db:
                 spool.set("retry_until", time.time() + exc.retry_after)
@@ -650,6 +716,8 @@ async def cycle(api, source, spool, reader):
             print(source["platform"], "conflict", operation, "backoff",
                   max(1, int(retry_until - time.time())), "pending", spool.pending(), flush=True)
             return False
+    if pong is not None and not transient_retry_pending(spool):
+        clear_transient(spool)
     print(source["platform"], status, "online" if pong else "offline", "selected", len(selected),
           "accepted", accepted, "gaps", gap_accepted, "pending", spool.pending(), flush=True)
     return pong is not None and status != "error"

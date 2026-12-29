@@ -186,16 +186,48 @@ class CollectorTests(unittest.TestCase):
 
     def test_lost_receipt_after_commit_then_restart(self):
         self.api.lose_ack = True
-        with self.assertRaises(ConnectionError):
-            self.poll()
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertFalse(self.poll())
         self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(self.db.get("transient_failures"), 1)
+        self.assertEqual(self.db.get("retry_until"), 1030.0)
         self.db.db.close()
         self.db = Spool(self.path)
         self.addCleanup(self.db.db.close)
         self.api.lose_ack = False
-        self.assertTrue(self.poll())
+        with patch("collector.time.time", return_value=1031.0):
+            self.assertTrue(self.poll())
         self.assertEqual(self.db.pending(), 0)
         self.assertEqual(len(self.api.items), 1)
+        self.assertEqual(self.db.get("transient_failures"), 0)
+        self.assertEqual(self.db.get("retry_until"), 0)
+
+    def test_transient_upload_backoff_grows_and_resets(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="backoff-1", room="r", sender="u", label="n",
+                                  body="retry me", published=now())], True)
+        self.api.lose_ack = True
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertFalse(self.poll(waiting))
+        self.assertEqual(self.db.get("transient_failures"), 1)
+        self.assertEqual(self.db.get("retry_until"), 1030.0)
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=1020.0):
+            self.assertFalse(self.poll(waiting))
+        self.assertEqual(self.api.post_count, before)
+        with patch("collector.time.time", return_value=1031.0):
+            self.assertFalse(self.poll(waiting))
+        self.assertEqual(self.db.get("transient_failures"), 2)
+        self.assertEqual(self.db.get("retry_until"), 1091.0)
+        self.api.lose_ack = False
+        with patch("collector.time.time", return_value=1092.0):
+            self.assertTrue(self.poll(waiting))
+        self.assertEqual(self.db.get("transient_failures"), 0)
+        self.assertEqual(self.db.get("retry_until"), 0)
+        self.assertEqual(self.db.pending(), 0)
 
     def test_duplicate_rejected_message_ids_do_not_ack_batch(self):
         async def waiting(*args):
@@ -972,12 +1004,15 @@ class CollectorTests(unittest.TestCase):
         desktop_delta(self.db, "r", [("张", "甲")])
         desktop_delta(self.db, "r", [("张", "乙")])
         self.api.lose_gap_ack = True
-        with self.assertRaises(ConnectionError):
-            self.poll(waiting)
+        with patch("collector.time.time", return_value=2000.0):
+            self.assertFalse(self.poll(waiting))
         self.assertEqual(len(self.db.gaps("r")), 1)
         self.assertEqual(len(self.api.gaps), 1)
+        self.assertEqual(self.db.get("transient_failures"), 1)
+        self.assertEqual(self.db.get("retry_until"), 2030.0)
         self.api.lose_gap_ack = False
-        self.assertTrue(self.poll(waiting))
+        with patch("collector.time.time", return_value=2031.0):
+            self.assertTrue(self.poll(waiting))
         self.assertEqual(self.db.gaps("r"), [])
         self.assertEqual(len(self.api.gaps), 1)
 

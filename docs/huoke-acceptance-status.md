@@ -10,7 +10,7 @@
 | 后端隔离 PostgreSQL 17 | **271 collected；266 passed；5 skipped；0 failed**，退出码 0 | 同上；5 个跳过均为仅 Windows DPAPI 的 `test_group_e2e.py` 五项，已在 Windows SQLite 全量通过，并在 b66c283 的 Windows+PG 补跑中通过 |
 | 新增凭据锁并发测试 | reset/rotation 与在途 ingest 在 PG 上均通过，日志实际出现 `pg_advisory_xact_lock` | `2026-12-29-credential-rotation.md` |
 | 六表迁移 | PG17 up 两次幂等、空库 down、六表逐一非空 guard、ORM 结构对比全部通过；SQL 自 b66c283 未变 | `2026-12-29-full-postgres-suite.md` |
-| 采集器 | **93 passed**（含坏批次隔离）；Windows 安装/配置/启停/ACL `test_ops.ps1` 通过 | `2026-12-29-collector-acl-hardening.md`、`2026-12-30-collector-bad-batch.md` |
+| 采集器 | **94 passed**（含坏批次隔离与上传瞬时退避）；Windows 安装/配置/启停/ACL `test_ops.ps1` 通过 | `2026-12-29-collector-acl-hardening.md`、`2026-12-30-collector-bad-batch.md`、`2026-12-30-collector-transient-backoff.md` |
 | 前端 | `HUOKE_UI_BASE=/huoke/` 构建通过；Chromium fixture 1440/390 通过；真实 Chrome iframe **56 checks** 通过 | `2026-12-29-notification-ui-check.md`、`2026-12-29-iframe-browser.md` |
 | 独立 Web 镜像 | 从 `fd8e134`/`152897c` 成功构建，`HUOKE_UI_BASE=/huoke/`；临时镜像 `sha256:32104ac2…`，容器烟测通过，未推送/未部署、已删除 | `2026-12-30-huoke-image-build.md` |
 | AI（合成集，真实 provider） | 100/100 有效；hit 精确率/召回率 100%；伪造引文 0；准确率 99%；1 条 review→exclude；成本 `null`，标签自编 | `2026-12-29-group-eval-real.md` |
@@ -24,7 +24,7 @@
 | A 构建与回归 | **受阻** | 本地/隔离测试、PG 全量、迁移、前端构建、UI/iframe、镜像构建通过 | `deploy/huoke-local.ps1 check` 及 Java 根页 local 预览依赖缺失的基线资源；生产镜像发布未做 |
 | B 授权与隔离 | **受阻** | 设备鉴权、旧令牌、冲突、轮换、409、isolated Nginx 路由/头/上限烟测 | 生产 SSO 登录/退出/角色逐项验收；真实网关与设备路径未在生产验证 |
 | C 真机读取 | **受阻** | 合成窗口/OCR/UIA/增量、单窗口/多窗口隔离、gap/epoch 逻辑测试 | 授权测试账号、QQ/微信各 2 群、60 分钟真实编号流量；无真机覆盖数据 |
-| D 持久性与恢复 | **受阻** | 合成 E2E（丢回执/重启/暂停/重选/租约）、spool/配额/回执与并发测试、批量 4xx 本地隔离测试 | 真实 10 分钟断网、Web/worker/数据库短时不可用、真实配额耗尽和撤权在途；凭据轮换与重置自动轮换已有模拟与 PG 测试 |
+| D 持久性与恢复 | **受阻** | 合成 E2E（丢回执/重启/暂停/重选/租约）、spool/配额/回执与并发测试、批量 4xx 本地隔离测试、上传瞬时错误指数退避测试 | 真实 10 分钟断网、Web/worker/数据库短时不可用、真实配额耗尽和撤权在途；凭据轮换与重置自动轮换已有模拟与 PG 测试 |
 | E AI 验证 | **模拟通过** | 100 条冻结合成集真实 provider 评估；严格 schema、三态、伪造引文防护测试 | 生产仍为自定义 prompt v6；v6→v7 迁移未获执行；费用/预算未知；非第三方独立标注 |
 | F 端到端 | **未启用** | 合成五段链路测试（fake provider/Telegram/TestClient） | 真机正/反例、trace、Bot 回执和本人收件确认；真实时延 |
 | G 界面与兼容 | **受阻** | 工作台 1440/390 fixture、真实 Chrome iframe、群页选择/冲突/暂停/恢复/深链 | 真实 Java iframe/Tower SSO、生产 CSP、真实数据与 POST 联调；本地预览基线 |
@@ -76,7 +76,7 @@
 
 以下问题不依赖新的账号或生产授权，但截至本记录仍未被真机试点检验，必须作为 P0 后续加固或明确接受的风险：
 
-- **5xx 退避与隔离恢复**：批量消息/缺口的 400/413/422 现在会在本地 spool 中标记隔离（保留 DPAPI 行、排除后续批次），下一心跳上报 `upload_rejected`；但隔离行没有工作台一键恢复，需手工清标记，413 不自动拆批。429 已有 `Retry-After` 退避；5xx/断网仍按 15 秒周期重试，尚无完整可配置指数退避。
+- **5xx 退避与隔离恢复**：批量消息/缺口的 400/413/422 会在本地 spool 中标记隔离（保留 DPAPI 行、排除后续批次），下一心跳上报 `upload_rejected`；但隔离行没有工作台一键恢复，需手工清标记，413 不自动拆批。消息/缺口上传的 5xx、超时、连接错误和丢回执已按 30→60→120→240→300 秒持久化退避并成功清零；初始心跳的 5xx 仍仅按 15 秒主循环重试。
 - **紧急停采最坏时延**：本机 `collector.ps1 stop` 可立即停止；集中读取开关在下一个心跳生效，但在途 OCR/UIA 读取没有硬超时，尚未实测最坏生效延迟。任务书要求的最坏时延还没有可验收的量化证据。
 - **凭据模型**：当前是单设备全局令牌；没有多设备/分来源独立凭据、过期、限速或失败尝试审计。重置任意来源会令所有采集器的旧令牌失效，需要统一更新。
 - **409 分类**：服务端没有结构化 reason code；采集器靠下一次初始心跳区分绑定冲突/读取暂停/批次冲突，工作台只能看到设备离线，缺少持久的冲突原因告警。
