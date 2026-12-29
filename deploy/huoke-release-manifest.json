@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "project": "qingniao-tower-huoke",
+  "generated_at": "2026-12-30",
+  "source": {
+    "branch": "feature/huoke-multiwindow-collector",
+    "base_commit": "af467b5",
+    "code_commit": "152897c",
+    "evidence_head": "fd8e134",
+    "worktree": "D:/Project/poolManagement-multiwindow"
+  },
+  "acceptance_document": "docs/huoke-acceptance-status.md",
+  "production": {
+    "deployed": false,
+    "migrated": false,
+    "authorization_received": false
+  },
+  "image": {
+    "dockerfile": "modules/huoke/Dockerfile",
+    "build_arg": {
+      "HUOKE_UI_BASE": "/huoke/"
+    },
+    "digest": "sha256:32104ac2e849693781b8bc0759ead0a21f6dc85e16d6cea517e81cb37412ba3f",
+    "size_bytes": 332672236,
+    "pushed": false,
+    "retained": false,
+    "runtime_user": "huoke",
+    "exposed_port": 8000,
+    "smoke": "default uvicorn imported app, started as uid 10001, GET /api/auth/mode=200 {tower:false}, GET /healthz=200, GET /=200 with /huoke/assets references and asset requests 200; direct /huoke/ in container is 404 because the gateway strips the prefix"
+  },
+  "tests": {
+    "backend_sqlite": {
+      "collected": 271,
+      "passed": 270,
+      "skipped": 1,
+      "failed": 0
+    },
+    "backend_postgresql_17": {
+      "collected": 271,
+      "passed": 266,
+      "skipped": 5,
+      "failed": 0,
+      "duration_seconds": 78.98,
+      "skip_reason": "Windows-DPAPI-only test_group_e2e.py tests; they pass in the Windows SQLite full run and passed in a b66c283 Windows+PG run"
+    },
+    "collector": {
+      "passed": 89,
+      "failed": 0
+    },
+    "frontend": {
+      "build": "passed with HUOKE_UI_BASE=/huoke/",
+      "chromium_fixture": "passed at 1440 and 390",
+      "real_chrome_iframe_checks": 56
+    },
+    "collector_ops_acl": "passed including ACL assertions"
+  },
+  "migration": {
+    "up_sql": "deploy/huoke-group-schema-v1.sql",
+    "up_git_blob": "2c2b9947813d1b46a53d722737228c4598b7e647",
+    "down_sql": "deploy/huoke-group-schema-v1-down.sql",
+    "down_git_blob": "5f487baa038ff033ccdcd9f65aa2425f2ca52fec",
+    "tables_added": [
+      "group_collector_checkpoints",
+      "group_gaps",
+      "group_notifications",
+      "group_switches",
+      "prompt_revisions",
+      "group_device_credentials"
+    ],
+    "postgresql_validation": "up twice idempotent, empty down, per-table non-empty guards, ORM column/index/PK equality on PostgreSQL 17.12; SQL unchanged since b66c283"
+  },
+  "ai_evaluation": {
+    "sample_count": 100,
+    "valid_count": 100,
+    "hit_precision": 1.0,
+    "hit_recall": 1.0,
+    "accuracy": 0.99,
+    "fabricated_quotes": 0,
+    "expected_review_predicted_exclude": [
+      "g076"
+    ],
+    "input_tokens": 65262,
+    "output_tokens": 17023,
+    "pilot_input_tokens": 1980,
+    "pilot_output_tokens": 765,
+    "cost_usd": null,
+    "labels": "self-authored frozen synthetic set",
+    "production_prompt_version": "v6",
+    "production_prompt_migrated": false
+  },
+  "remaining_external_conditions": [
+    "authorized non-warning QQ/WeChat test accounts, at least two groups per platform, and a 60-minute manual test window",
+    "production release, backup, migration and SSO acceptance window and authorization",
+    "AI provider cost/budget confirmation and production prompt v6 migration authorization",
+    "Java baseline workspace.js/workspace.css and demo iframe differences",
+    "real owner Telegram delivery/receipt test"
+  ],
+  "not_released_statement": "P0 real-machine reading, production SSO/release, real Telegram delivery and 24-hour observation remain unaccepted; do not describe the chain as live."
+}

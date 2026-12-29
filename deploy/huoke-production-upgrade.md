@@ -2,6 +2,8 @@
 
 > 当前生产发布策略未确认；本文件是已准备好的可审阅脚本与受控发布清单，不表示已执行或已授权发布。所有生产命令须在所有者明确批准、备份可还原、暗部署/灰度步骤通过后执行；不得重启或恢复已退役的 NapCat、agent-wechat、OneBot、LLBot、旧扫码或旧网关，不得运行两套 worker。
 
+> 2026-12-30 候选构建（仅在隔离环境验证，未推送/未部署；临时镜像已删除）：代码提交 `152897c`，Dockerfile `modules/huoke/Dockerfile`，`HUOKE_UI_BASE=/huoke/`，镜像摘要 `sha256:32104ac2e849693781b8bc0759ead0a21f6dc85e16d6cea517e81cb37412ba3f`；容器默认启动、`/api/auth/mode`、`/healthz` 和静态资源烟测通过。生产 Nginx 现有 `/huoke/`、`/huoke/embed` 路由会剥离前缀再转发，与镜像内挂载 `/` 的契约一致。当前验收状态见 `docs/huoke-acceptance-status.md`，结构化摘要见 `deploy/huoke-release-manifest.json`。
+
 ## 2026-12-29 只读核对现状
 
 只读检查生产主机容器和 `tower-huoke-db-1` 的 schema/聚合计数，未读取或导出消息正文、账号、密钥或群名：

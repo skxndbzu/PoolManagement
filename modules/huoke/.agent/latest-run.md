@@ -342,3 +342,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 当前 152897c 本地回归：后端 **270 passed, 1 skipped**；采集器 **89 passed**；focused group/ingest/schema 29 passed；重置/轮换并发测试重复 3 次通过；前端构建、Chromium fixture 1440/390 和真实 Chrome iframe 56 checks 通过。
 - 收尾期间并发子 agent 最多 2 个，现已全部结束；后续按最新目标最多 2 个，不再使用六个/九个并行。
 - 仍需：真实 QQ/微信 60 分钟、生产 SSO/发布/备份、真实 Telegram、prompt v6 生产迁移与费用确认、Java 工作区基线。
+
+## 2026-12-30 候选镜像构建与验收清单
+
+- 隔离 Docker 构建 `modules/huoke/Dockerfile` 成功（`HUOKE_UI_BASE=/huoke/`），临时镜像摘要 `sha256:32104ac2e849693781b8bc0759ead0a21f6dc85e16d6cea517e81cb37412ba3f`，约 317 MiB；容器以 `huoke` 用户启动，`/api/auth/mode`、`/healthz`、SPA 资源烟测通过。临时容器/镜像/上下文/基础镜像已清理，未推送、未部署；镜像内 `/huoke/` 直接 404 是网关剥离前缀设计。
+- 只读核对生产 Nginx：`location ^~ /huoke/` 与精确 `/huoke/embed` 均指向 `127.0.0.1:18091/` 并剥离前缀；公开 `/huoke/`、`/huoke/embed` 返回 200；没有修改生产。候选镜像挂载 `/` 与 `/huoke/assets` 构建契约兼容。
+- 新增 [验收状态与发布清单](../../../docs/huoke-acceptance-status.md)、[候选镜像证据](evidence/2026-12-30-huoke-image-build.md) 和 [发布摘要](../../../deploy/huoke-release-manifest.json)。当前验收仍受阻于真机账号/群、生产发布与 SSO、真实 Telegram、AI 费用/生产 prompt、Java 基线等外部条件。
+- 此阶段没有新增子 agent；本机测试与构建验证由 root 直接完成。

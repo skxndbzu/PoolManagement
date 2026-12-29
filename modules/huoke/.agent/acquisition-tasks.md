@@ -6,7 +6,7 @@
 - 本轮独立工作树：`D:/Project/poolManagement-multiwindow`
 - 本轮工作分支：`feature/huoke-multiwindow-collector`
 - 本轮基线证据：[2026-12-28-baseline.md](evidence/2026-12-28-baseline.md)
-- 当前测试基线（2026-12-30 提交 `152897c`）：采集器 **89 passed**；后端 **270 passed/1 skipped**（SQLite）；隔离 PostgreSQL 17 上 `152897c` 收集 271 项：266 passed、5 个 Windows-DPAPI e2e 平台跳过、0 failed；这 5 项已在当前 Windows SQLite 全量与 b66c283 的 Windows+PG 补验中通过；六表迁移 up-twice/down/非空 guard/ORM 对比通过；前端构建、Chromium fixture 1440/390、真实 Chrome iframe 56 checks 和 `test_ops.ps1` ACL 断言通过。历史行中的较小计数仅代表当时轮次。
+- 当前测试基线（2026-12-30 提交 `152897c`）：采集器 **89 passed**；后端 **270 passed/1 skipped**（SQLite）；隔离 PostgreSQL 17 上 `152897c` 收集 271 项：266 passed、5 个 Windows-DPAPI e2e 平台跳过、0 failed；这 5 项已在当前 Windows SQLite 全量与 b66c283 的 Windows+PG 补验中通过；六表迁移 up-twice/down/非空 guard/ORM 对比通过；前端构建、Chromium fixture 1440/390、真实 Chrome iframe 56 checks、`test_ops.ps1` ACL 断言和候选 Web 镜像构建/容器烟测通过。历史行中的较小计数仅代表当时轮次。
 - 本轮持锁：`modules/huoke/scripts/iteration_lock.py`（退出时释放）
 
 > 本文件是持续更新的验收台账，不是完成声明。旧日期的单群测试（QQ 9 条、微信 3 行）不自动计入当前验收；状态必须与最新证据一致。
@@ -94,7 +94,8 @@
 | QA-F | 真机正例/反例、模型、通知绑定 | 全链路 | 脱敏 trace：观察→spool→HTTPS→Inbox→AI→Lead→通知→本人确认 | 合成 E2E 5 项通过（当前环境、fake provider/Telegram）；每平台真机正例+反例、真实 trace 和 P95 时延未执行 | 未启用 | [合成 E2E 证据](evidence/2026-12-29-synthetic-e2e.md) | 受 READ/AI/NOTIF 真实账号、真实 Telegram 和真机条件阻塞 | 真机条件到位后每平台跑正/反例并记录 trace ID、时延和本人确认 |
 | QA-G | Chrome/Playwright、1440/390 | 工作台前端 | 选群、冲突、停采、恢复、翻页、待核、深链、健康状态；旧公开来源/审核/设置回归 | `tests/check-huoke-ui.py` 的 fixtures 在 1440/390 通过；真实 Chrome 159 的 `/huoke/embed` 嵌套 iframe 合成宿主/API fixtures 56 checks 通过（18 次 token 请求、选群 409 重试、暂停恢复、深链、无横向溢出）；真实 Java iframe/Tower SSO、真实数据/POST、生产 CSP 和本地预览仍未验收 | 受阻 | [通知/UI 证据](evidence/2026-12-29-notification-ui-check.md)、[iframe 证据](evidence/2026-12-29-iframe-browser.md)、[Java 预览基线证据](evidence/2026-12-29-java-preview-baseline.md) | 基线 workspace.js/css 缺失；真实 Java iframe 和 SSO 未验；iframe 测试全是 API fixtures | 先由基线负责人提交资源与 demo iframe 差异，再执行真实 Java iframe/Tower SSO 验收 |
 | QA-H | 生产灰度、遥测、24 小时观察 | 线上部署 | 备份恢复、迁移幂等、回退/重复部署；观察覆盖/CPU/内存/磁盘/积压/失败/模型用量 | 至少一个完整业务日；无人活动只证明存活 | 未启用 | — | 未发布新版本，未进入灰度 | 先完成本地/测试号和隔离验收 |
-| PUB-01 | 生产权限、备份、迁移、灰度授权 | 生产部署与回滚脚本 | 阶段顺序：差异核对→备份→兼容迁移→暗部署→心跳→单群→AI 记录→本人通知→灰度→逐群放量 | 每阶段有可复查结果；不重扫历史/重发旧通知/并行 worker | 未启用 | baseline 中未核对项 | 未获具体发布许可与完整测试证据 | 先准备发布清单，在授权后执行 |
+| PUB-01 | 生产权限、备份、迁移、灰度授权 | 生产部署与回滚脚本 | 阶段顺序：差异核对→备份→兼容迁移→暗部署→心跳→单群→AI 记录→本人通知→灰度→逐群放量 | 每阶段有可复查结果；不重扫历史/重发旧通知/并行 worker | 未启用 | baseline 中未核对项；候选构建见 REL-01 | 未获具体发布许可与完整测试证据 | 先准备发布清单，在授权后执行 |
+| REL-01 | 隔离 Docker 构建/容器烟测；生产只读 Nginx 路由 | `modules/huoke/Dockerfile`、`deploy/huoke.Caddyfile`、`deploy/nginx-huoke-tower.conf.template`、`compose.huoke.yml` | `git archive HEAD`；`docker build --build-arg HUOKE_UI_BASE=/huoke/`；临时容器烟测；只读 Nginx 路由与公开静态页状态检查 | 候选镜像构建成功（`sha256:32104ac2…`）；容器默认 uvicorn 启动、`/api/auth/mode` 200、`/healthz` 200、index 引用 `/huoke/assets/...` 且资源 200；生产 Nginx 已有 `/huoke/`、`/huoke/embed` 剥离前缀路由，公开静态页 200；临时资源清理，未推送/未部署 | 模拟通过 | [镜像构建证据](evidence/2026-12-30-huoke-image-build.md) | 候选镜像已删除且未推送；生产 SSO/iframe、真实数据/POST、24 小时观察未验 | 获发布授权后重建/推送/固定 digest 并按 runbook 暗部署 |
 
 ## 当前阻塞与未完成（2026-12-29）
 
