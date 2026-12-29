@@ -3,6 +3,7 @@ import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event as ThreadEvent
 
 import pytest
 from fastapi import HTTPException
@@ -10,6 +11,9 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
+import app.group_credentials as credentials_module
+import app.group_inbox as inbox_module
+import app.group_ingest as ingest_module
 from app.config import settings
 from app.db import Event, Session, engine
 from app.group_credentials import DeviceCredential
@@ -137,6 +141,8 @@ def test_rotation_is_owner_only_version_guarded_and_returns_token_once(client):
     issued = rotated.json()
     assert len(issued['token']) >= 43 and issued['device_id'] == DEVICE
     assert issued['version'] == 1 and issued['rotated_at']
+    assert issued['scope'] == 'all_sources'
+    assert '所有来源' in issued['notice'] and '更新采集器配置' in issued['notice']
     with Session() as s:
         row = s.get(DeviceCredential, 1)
         assert row.version == 1
@@ -178,17 +184,23 @@ def test_persist_rechecks_rotated_credential_before_any_mutation(client):
         assert s.scalar(select(Bridge).filter_by(name='wechat')) is None
 
 
-def test_new_token_binds_after_reset_and_wrong_device_or_account_is_rejected(client):
+def test_reset_rotates_token_and_old_token_cannot_reclaim(client):
     post(client).raise_for_status()
     choose(client)
     version = client.get('/api/groups').json()['sources']['qq']['version']
-    new_token = client.post('/api/groups/device/rotate', json={'version': 0}).json()['token']
-    # Rotation preserves the exclusive binding; the new token holder keeps it.
-    assert post(client, token=new_token).status_code == 200
-    # The owner reset clears the old device; the old token cannot reclaim.
-    assert client.post('/api/groups/device/reset',
-                       json={'platform': 'qq', 'version': version}).status_code == 200
+    reset = client.post('/api/groups/device/reset', json={'platform': 'qq', 'version': version})
+    assert reset.status_code == 200
+    assert reset.headers.get('cache-control') == 'no-store'
+    credential = reset.json()['credential']
+    assert credential['scope'] == 'all_sources'
+    assert '所有来源' in credential['notice'] and '更新采集器配置' in credential['notice']
+    new_token = credential['token']
+    # The old token cannot heartbeat/rebind, message or gap after reset.
     assert post(client).status_code == 401
+    assert post(client, cursor=1, messages=[MSG]).status_code == 401
+    assert post(client, gaps=[GAP]).status_code == 401
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert not source['device_id'] and not source['account'] and not source['selected']
     # The new token with the configured device and account can bind.
     assert post(client, token=new_token).status_code == 200
     source = client.get('/api/groups').json()['sources']['qq']
@@ -200,6 +212,158 @@ def test_new_token_binds_after_reset_and_wrong_device_or_account_is_rejected(cli
     assert snapshot() == before
     assert post(client).status_code == 401
     assert snapshot() == before
+
+
+def test_reset_rotates_global_token_and_other_source_requires_new_token(client):
+    post(client).raise_for_status()
+    post(client, platform='wechat').raise_for_status()
+    choose(client, 'wechat')
+    version = client.get('/api/groups').json()['sources']['qq']['version']
+    reset = client.post('/api/groups/device/reset', json={'platform': 'qq', 'version': version})
+    assert reset.status_code == 200
+    new_token = reset.json()['credential']['token']
+    sources = client.get('/api/groups').json()['sources']
+    assert not sources['qq']['device_id']
+    assert (sources['wechat']['device_id'] == DEVICE and sources['wechat']['account'] == 'me'
+            and sources['wechat']['selected'] == ['g'])
+    assert post(client, platform='wechat').status_code == 401
+    heartbeat = post(client, token=new_token, platform='wechat')
+    assert heartbeat.status_code == 200 and heartbeat.json()['selected'] == ['g']
+
+
+def test_reset_auto_rotation_is_audited_without_credential_leak(client, caplog):
+    post(client).raise_for_status()
+    choose(client)
+    version = client.get('/api/groups').json()['sources']['qq']['version']
+    with caplog.at_level(logging.DEBUG):
+        reset = client.post('/api/groups/device/reset', json={'platform': 'qq', 'version': version})
+    assert reset.status_code == 200
+    credential = reset.json()['credential']
+    token = credential['token']
+    assert len(token) >= 43 and credential['version'] == 1 and credential['rotated_at']
+    assert credential['device_id'] == DEVICE
+    with Session() as s:
+        row = s.get(DeviceCredential, 1)
+        assert row.version == 1
+        assert row.token_hash == hashlib.sha256(token.encode()).hexdigest()
+        assert token not in row.token_hash
+        stored_hash = row.token_hash
+        rotated_events = list(s.scalars(
+            select(Event).filter_by(kind='group_device_credential_rotated')))
+        reset_events = list(s.scalars(select(Event).filter_by(kind='group_device_reset')))
+        assert len(rotated_events) == 1 and len(reset_events) == 1
+        assert rotated_events[0].detail['reason'] == 'device_reset'
+        assert rotated_events[0].detail['version'] == 1
+        assert reset_events[0].detail['credential_version'] == 1
+        assert token not in str(rotated_events[0].detail)
+        assert token not in str(reset_events[0].detail)
+    assert token not in caplog.text
+    dashboard = client.get('/api/groups').text
+    activity = client.get('/api/activity').text
+    assert token not in dashboard and stored_hash not in dashboard
+    assert token not in activity and stored_hash not in activity
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert not source['device_id'] and not source['selected'] and not source['account']
+    if engine.url.get_backend_name() == 'sqlite':
+        assert token.encode() not in Path(engine.url.database).read_bytes()
+
+
+def test_reset_guards_do_not_rotate_credential(client):
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': 1}).status_code == 409
+    post(client).raise_for_status()
+    choose(client)
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': source['version']},
+                       headers={'Authorization': 'Bearer test-operator'}).status_code == 403
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': source['version'] - 1}).status_code == 409
+    with Session() as s:
+        assert s.get(DeviceCredential, 1) is None
+        assert not s.scalar(select(Event).filter_by(kind='group_device_credential_rotated'))
+    assert post(client).status_code == 200
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert source['device_id'] == DEVICE and source['account'] == 'me' and source['selected'] == ['g']
+
+
+def test_reset_and_inflight_ingest_serialize_on_credential_lock(client, monkeypatch):
+    post(client).raise_for_status()
+    choose(client)
+    version = client.get('/api/groups').json()['sources']['qq']['version']
+    rotated, proceed, in_persist = ThreadEvent(), ThreadEvent(), ThreadEvent()
+    original_rotate = inbox_module.rotate_credential
+
+    def slow_rotate(*args, **kwargs):
+        credential = original_rotate(*args, **kwargs)
+        rotated.set()
+        assert proceed.wait(10)
+        return credential
+
+    monkeypatch.setattr(inbox_module, 'rotate_credential', slow_rotate)
+    original_persist = ingest_module.persist
+
+    def observed_persist(*args, **kwargs):
+        in_persist.set()
+        return original_persist(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_module, 'persist', observed_persist)
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        reset_future = pool.submit(
+            lambda: client.post('/api/groups/device/reset',
+                                json={'platform': 'qq', 'version': version}))
+        assert rotated.wait(10)
+        ingest_future = pool.submit(lambda: post(client))
+        assert in_persist.wait(10)
+        proceed.set()
+        reset_response = reset_future.result(timeout=10)
+        ingest_response = ingest_future.result(timeout=10)
+    finally:
+        proceed.set()
+        pool.shutdown(wait=True)
+    assert reset_response.status_code == 200
+    assert ingest_response.status_code == 401
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert not source['device_id'] and not source['account'] and not source['selected']
+
+
+def test_rotation_and_inflight_ingest_serialize_on_credential_lock(client, monkeypatch):
+    post(client).raise_for_status()
+    rotated, proceed, in_persist = ThreadEvent(), ThreadEvent(), ThreadEvent()
+    original_rotate = credentials_module.rotate_credential
+
+    def slow_rotate(*args, **kwargs):
+        credential = original_rotate(*args, **kwargs)
+        rotated.set()
+        assert proceed.wait(10)
+        return credential
+
+    monkeypatch.setattr(credentials_module, 'rotate_credential', slow_rotate)
+    original_persist = ingest_module.persist
+
+    def observed_persist(*args, **kwargs):
+        in_persist.set()
+        return original_persist(*args, **kwargs)
+
+    monkeypatch.setattr(ingest_module, 'persist', observed_persist)
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        rotate_future = pool.submit(
+            lambda: client.post('/api/groups/device/rotate', json={'version': 0}))
+        assert rotated.wait(10)
+        ingest_future = pool.submit(lambda: post(client, platform='wechat'))
+        assert in_persist.wait(10)
+        proceed.set()
+        rotate_response = rotate_future.result(timeout=10)
+        ingest_response = ingest_future.result(timeout=10)
+    finally:
+        proceed.set()
+        pool.shutdown(wait=True)
+    assert rotate_response.status_code == 200
+    assert ingest_response.status_code == 401
+    with Session() as s:
+        assert s.scalar(select(Bridge).filter_by(name='wechat')) is None
 
 
 def test_rotation_credential_is_not_stored_logged_or_redisplayed(client, caplog):

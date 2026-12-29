@@ -6,13 +6,14 @@ import time
 from typing import Annotated, Literal, get_args
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Response
 from pydantic import Field, StrictBool, model_validator
 from sqlalchemy import JSON, Float, String, func, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, Session, event, now
-from .group_credentials import credential_status
+from .group_credentials import (RESET_NOTICE, credential_status, lock_credentials,
+                                rotate_credential)
 from .schemas import Strict
 
 
@@ -331,21 +332,25 @@ def register_groups(app, reviewer):
                         collector=credential_status(s))
 
     @app.post('/api/groups/device/reset')
-    def reset_device(data: DeviceReset, actor=Depends(reviewer)):
+    def reset_device(data: DeviceReset, response: Response, actor=Depends(reviewer)):
         with Session.begin() as s:
-            if s.get_bind().dialect.name == 'sqlite':
-                s.execute(text('BEGIN IMMEDIATE'))
+            lock_credentials(s)
             b = bridge(s, data.platform)
             if not b.cursors.get('_device'):
                 raise HTTPException(409, '当前没有已绑定设备')
             if b.version != data.version:
                 raise HTTPException(409, '群列表已更新，请刷新后再解除设备绑定')
             old_device, old_account = b.cursors.get('_device'), b.account
+            credential = rotate_credential(s, actor, reason='device_reset', notice=RESET_NOTICE)
             b.cursors, b.account, b.groups, b.selected = {}, '', {}, []
             b.version += 1
             b.status = '等待本机采集器重新绑定'
-            event(s, 'group_device_reset', b.name, device=old_device, account=old_account)
-            return {'version': b.version}
+            event(s, 'group_device_reset', b.name, device=old_device, account=old_account,
+                  credential_version=credential['version'])
+            result = {'version': b.version, 'credential': credential}
+        # The one-time token must never be retained by a browser or proxy cache.
+        response.headers['Cache-Control'] = 'no-store'
+        return result
 
     @app.post('/api/groups')
     def choose(data: Selection, actor=Depends(reviewer)):

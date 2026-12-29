@@ -69,7 +69,7 @@ export function GroupInbox({api, openLead, configure}: {
   const [chatId,setChatId] = useState("");
   const [code,setCode] = useState("");
   const [pairLink, setPairLink] = useState("");
-  const [issued, setIssued] = useState<{token: string; device_id: string}>();
+  const [issued, setIssued] = useState<{token: string; device_id: string; notice?: string}>();
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     // Do not let a page snapshot or back/forward cache re-show a one-time token.
@@ -116,10 +116,15 @@ export function GroupInbox({api, openLead, configure}: {
     finally { setBusy(false); }
   }
   async function resetDevice(key: string, version: number) {
-    if (!window.confirm("解除该来源的设备/账号绑定后，会清空当前选群、群目录和健康状态。请先轮换采集设备令牌，再解除绑定，然后把新令牌配置到新设备；否则旧令牌仍可能被旧设备使用。是否继续？")) return;
+    if (!window.confirm("解除该来源的设备/账号绑定会清空当前选群、群目录和健康状态，并同时轮换全局采集设备令牌：旧令牌立即对所有来源失效，新令牌只显示一次。即使其他来源仍在采集，也必须更新采集器配置后才能继续上报。是否继续？")) return;
     setBusy(true);
     try {
-      await api("/groups/device/reset", {platform: key, version});
+      const result = await api("/groups/device/reset", {platform: key, version});
+      setIssued(undefined);
+      if (result.credential?.token) {
+        setIssued({token: result.credential.token, device_id: result.credential.device_id || "",
+                   notice: result.credential.notice || ""});
+      }
       setEditing(undefined);
       setData(await api(listPath));
       setError("");
@@ -127,11 +132,12 @@ export function GroupInbox({api, openLead, configure}: {
     finally { setBusy(false); }
   }
   async function rotateCredential() {
-    if (!window.confirm("轮换后旧采集令牌立即失效，新令牌只显示一次，关闭或刷新后无法再次查看。轮换不会解除现有设备绑定或清空已选群；如更换设备，请在轮换后再解除绑定。是否继续？")) return;
+    if (!window.confirm("轮换会立即令当前全局采集设备令牌在所有来源失效，新令牌只显示一次，关闭或刷新后无法再次查看。轮换不会解除现有设备绑定或清空已选群；解除任一来源绑定也会自动轮换该全局令牌。是否继续？")) return;
     setBusy(true);
     try {
       const result = await api("/groups/device/rotate", {version: data?.collector?.version ?? 0});
-      setIssued({token: result.token, device_id: result.device_id || ""});
+      setIssued({token: result.token, device_id: result.device_id || "",
+                 notice: result.notice || ""});
       setData(await api(listPath));
       setError("");
     } catch (e) { setError((e as Error).message); }
@@ -157,19 +163,20 @@ export function GroupInbox({api, openLead, configure}: {
         <button className={data.switches?.notify ? "" : "secondary"} disabled={busy}
           onClick={() => setSwitch("notify", !data.switches?.notify)}>自动通知：{data.switches?.notify ? "已启用" : "已暂停"}</button>
       </div>
-      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。暂停不是撤销：已选群和本地待传保留，恢复后仍可能上传有效批次；真正撤权需轮换采集设备令牌（旧令牌立即失效），并按需取消选群或重置设备。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
+      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。暂停不是撤销：已选群和本地待传保留，恢复后仍可能上传有效批次；真正撤权需轮换采集设备令牌（旧令牌立即失效）或解除设备绑定（会自动轮换全局令牌），并按需取消选群。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
     </section>
     <section className="panel">
       <h3>采集设备凭据</h3>
       <p>{data.collector?.rotated
         ? `已轮换 · 第 ${data.collector.version} 版 · ${when(data.collector.rotated_at)}`
         : "当前使用环境变量中的初始采集令牌（尚未轮换）"}</p>
-      <small>轮换会立即令旧采集令牌失效，心跳、消息、缺口和重新绑定都必须使用新令牌；工作台不会再次显示新令牌。轮换不会解除当前设备绑定或清空已选群。如更换设备，请先轮换令牌，再在对应来源解除设备/账号绑定，然后把新令牌配置到新设备。设备标识仍由服务端 COLLECTOR_DEVICE_ID 与采集器配置保持一致：{data.collector?.device_id || "未配置"}；任一来源对设备标识或账号的排他校验不变。</small>
+      <small>采集设备令牌是全局凭据：轮换会立即令旧令牌对所有来源失效，心跳、消息、缺口和重新绑定都必须使用新令牌；工作台不会再次显示新令牌。轮换不会解除当前设备绑定或清空已选群；解除任一来源绑定也会自动轮换该全局令牌，其他仍在采集的来源必须更新采集器配置后才能继续上报。如更换设备，请直接解除对应来源的设备/账号绑定：解除会自动轮换全局令牌并只显示一次新令牌，再用新令牌配置新设备；仅需轮换而不更换绑定时，再使用上方按钮，先轮换后解除会让前一个新令牌再次失效。设备标识仍由服务端 COLLECTOR_DEVICE_ID 与采集器配置保持一致：{data.collector?.device_id || "未配置"}；任一来源对设备标识或账号的排他校验不变。</small>
       <div className="actions">
         <button className="secondary" disabled={busy} onClick={rotateCredential}>轮换采集设备令牌</button>
       </div>
       {issued && <div className="credential-once" role="alert">
-        <p><strong>新采集令牌仅显示这一次。</strong>请立即配置到新设备并妥善保存；关闭本提示或刷新页面后将无法再次查看，只能重新轮换（旧令牌随之失效）。不要粘贴到聊天、工单、日志或浏览器存储。</p>
+        <p><strong>新采集令牌仅显示这一次。</strong>请立即更新采集器配置并妥善保存；关闭本提示或刷新页面后将无法再次查看，只能重新轮换。不要粘贴到聊天、工单、日志或浏览器存储。</p>
+        <p>{issued.notice || "采集设备令牌为全局凭据：旧令牌立即对所有来源失效，新令牌仅本次返回；请立即更新采集器配置。"}</p>
         {issued.device_id && <label>设备标识（服务端 COLLECTOR_DEVICE_ID）<input readOnly autoComplete="off" spellCheck={false} value={issued.device_id} onFocus={e => e.currentTarget.select()} /></label>}
         <label>新采集令牌（仅显示一次）<input readOnly autoComplete="off" spellCheck={false} value={issued.token} onFocus={e => e.currentTarget.select()} /></label>
         <div className="actions"><button disabled={busy} onClick={() => setIssued(undefined)}>我已保存，关闭</button></div>

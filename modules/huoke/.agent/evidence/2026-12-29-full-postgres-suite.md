@@ -27,3 +27,16 @@
 - 本次快照是 `aab6685`，不包含并行工作树中后来由 agent 修改的未提交代码；最终集成后仍需再跑后端全套（并视需要重复 PG 验证）。
 - `test_group_schema_migration.py` 中的迁移脚本断言按测试设计使用 SQLite；此运行不等同于生产迁移、生产备份或还原演练。
 - 仍无生产发布、真实 SSO、真实账号/群或 24 小时观察证据。
+
+## 提交 b66c283 的复跑与六表迁移验证（2026-12-29）
+
+- 在隔离 PostgreSQL 17.12 上对提交 `b66c283` 运行完整后端 pytest：**261 passed, 5 skipped, 0 failed, 0 errors**（266 collected；81.67s；JUnit 与结果一致）。5 个跳过全部是 `test_group_e2e.py` 的 Windows-DPAPI-only 五项；这 5 项随后在 Windows 对同一临时 PG 通过（5 passed，1061s，慢仅因 SSH 隧道），因此该提交的 266 项均有 PG 环境通过证据，但不是单次运行。
+- 提交 `b66c283` 的凭证 advisory-lock 路径在 PG 上实际执行：旋转/环境 token/在途复核等 committed tests 全部通过；临时 PG 开启语句日志后观察到 `SELECT pg_advisory_xact_lock(2026122901)`；`test_concurrent_retries_commit_once` 和 `test_concurrent_dispatch_claims_only_once` 也在全量中通过。
+- 在当前工作树另外出现了未包含于 `b66c283` 的原子重置轮换新测试（`test_reset_and_inflight_ingest_serialize_on_credential_lock`、`test_rotation_and_inflight_ingest_serialize_on_credential_lock`）；这些将在最终提交后重新验证，不能算入本段 b66c283 结果。
+- 同一范围内重建三个新鲜 PG 数据库并验证更新后的迁移：
+  - `huoke-group-schema-v1.sql` up 第一次/第二次均成功，六张表存在，第二次 12 个 already-exists 提示、不改数据；
+  - 空库 down 成功，剩余 0 张 public 表；
+  - 向每张新表分别放非空哨兵行后执行 down 均返回 3 并报 `refusing to drop non-empty table ...`，六表与哨兵保留；
+  - 新 `group_device_credentials` 列/主键与 ORM 完全一致（id INTEGER PK、token_hash VARCHAR(64)、version INTEGER、rotated_at VARCHAR）；六表整体 ORM 结构对比全部 equal。
+- 临时 PG/Python 容器、网络、镜像、目录和 SSH 隧道均已清理；没有访问或修改生产数据/容器/日志/环境变量，未在生产应用迁移。
+- 当前原子重置轮换后的工作树尚未再跑 PG；需要在最终提交后重跑（至少全量 PG 与新增并发测试）。
