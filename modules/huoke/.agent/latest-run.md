@@ -349,3 +349,10 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 只读核对生产 Nginx：`location ^~ /huoke/` 与精确 `/huoke/embed` 均指向 `127.0.0.1:18091/` 并剥离前缀；公开 `/huoke/`、`/huoke/embed` 返回 200；没有修改生产。候选镜像挂载 `/` 与 `/huoke/assets` 构建契约兼容。
 - 新增 [验收状态与发布清单](../../../docs/huoke-acceptance-status.md)、[候选镜像证据](evidence/2026-12-30-huoke-image-build.md) 和 [发布摘要](../../../deploy/huoke-release-manifest.json)。当前验收仍受阻于真机账号/群、生产发布与 SSO、真实 Telegram、AI 费用/生产 prompt、Java 基线等外部条件。
 - 此阶段没有新增子 agent；本机测试与构建验证由 root 直接完成。
+
+## 2026-12-30 采集器坏批次隔离
+
+- `Ingest.post` 将 HTTP 400/413/422 分类为 `BadBatch`；消息/缺口批次失败时在本地 SQLite 将本批标记为隔离（保留 DPAPI 行、不删除、不重试），当前周期停止继续上传以免游标错位，后续周期排除隔离行并继续。行仍计入本机积压。
+- 下一次心跳对相应房间上报 `status=error` / `fault=upload_rejected`；读取故障与隔离并存时读取故障优先。旧 spool 打开时自动补 `quarantined`/`quarantine_reason` 列。
+- 新增采集器测试覆盖坏消息批、坏缺口批、旧 schema 迁移、重启后隔离保留和 HTTP 400 映射。采集器全量 **93 passed**；后端/PG 未改动，沿用 270/1 与 266/5 的证据。
+- 仍需：5xx 指数退避、隔离行工作台一键重排、`upload_rejected` 本地化 UI 标签和真实网关联调；本机积压包含隔离行，需人工清标记恢复。

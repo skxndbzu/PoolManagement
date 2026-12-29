@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from collector import (Conflict, Ingest, LocalError, RateLimited, Spool, cycle, demo_reader, digest,
-                       now, retry_after_seconds, validate)
+from collector import (BadBatch, Conflict, Ingest, LocalError, RateLimited, Spool, cycle, demo_reader,
+                       digest, now, retry_after_seconds, validate)
 from readers import desktop_delta, qq_rows, wechat_name
 import local_protection
 
@@ -42,6 +42,8 @@ class Endpoint:
         self.lease_seconds = 3600
         self.bad_message_receipt = False
         self.bad_gap_receipt = False
+        self.bad_message_batches = 0
+        self.bad_gap_batches = 0
 
     def sync_epochs(self):
         current = set(self.selected)
@@ -66,6 +68,12 @@ class Endpoint:
             raise ConnectionError()
         if payload.get("messages") and self.rate_messages:
             raise RateLimited(30)
+        if payload.get("messages") and self.bad_message_batches:
+            self.bad_message_batches -= 1
+            raise BadBatch(400)
+        if payload.get("gaps") and self.bad_gap_batches:
+            self.bad_gap_batches -= 1
+            raise BadBatch(400)
         if not payload.get("messages") and not payload.get("gaps") and self.rate_heartbeat:
             raise RateLimited(30)
         if not payload.get("messages") and not self.paused:
@@ -417,6 +425,34 @@ class CollectorTests(unittest.TestCase):
                 Ingest(True).post({"messages": [], "cursor": 0})
         self.assertEqual(raised.exception.retry_after, 17)
 
+    def test_ingest_maps_http_400_to_bad_batch(self):
+        class Response:
+            status = 400
+
+            def read(self, _size):
+                return b""
+
+        class Connection:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                pass
+
+        environment = dict(ENV, COLLECTOR_ENDPOINT="http://127.0.0.1/api/groups/ingest",
+                           COLLECTOR_DEVICE_ID="windows-preview")
+        with patch.dict(os.environ, environment, clear=True), \
+                patch("collector.http.client.HTTPConnection", Connection):
+            with self.assertRaises(BadBatch) as raised:
+                Ingest(True).post({"messages": [], "cursor": 0})
+        self.assertEqual(str(raised.exception), "ingest 400")
+
     def test_rate_limit_keeps_selection_and_local_sampling(self):
         async def waiting(*_args):
             return "waiting"
@@ -467,6 +503,70 @@ class CollectorTests(unittest.TestCase):
         with patch("collector.time.time", return_value=2031.0):
             self.assertTrue(self.poll(waiting))
         self.assertEqual(self.db.pending(), 0)
+
+    def test_bad_message_batch_is_quarantined_and_later_batch_uploads(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        events = [dict(id=f"bad-{i}", room="r", sender="s", label="n",
+                       body=f"body-{i}", published=now()) for i in range(1, 52)]
+        self.db.append("r", events, True)
+        self.api.bad_message_batches = 1
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.poll(waiting)
+        self.assertEqual(self.api.items, {})
+        self.assertEqual(self.db.pending(), 51)
+        self.assertEqual(self.db.quarantined_rooms(), {"r"})
+        self.assertEqual(self.db.db.execute(
+            "SELECT count(*) FROM queue WHERE quarantined=1").fetchone()[0], 50)
+        remaining, rows = self.db.batch({"r"})
+        self.assertEqual([row["id"] for row in rows], ["bad-51"])
+        self.assertIn("quarantine messages 50 http_400", output.getvalue())
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(self.poll(waiting))
+        self.assertEqual([item["id"] for item in self.api.items.values()], ["bad-51"])
+        self.assertEqual(self.db.pending(), 50)
+        room = {item["room"]: item for item in self.api.healths[-1]["rooms"]}["r"]
+        self.assertEqual(room["status"], "error")
+        self.assertEqual(room["fault"], "upload_rejected")
+
+    def test_quarantine_survives_restart_and_keeps_rows_hidden_from_batches(self):
+        event = dict(id="persist-q", room="r", sender="s", label="n",
+                     body="kept locally", published=now())
+        self.db.append("r", [event], True)
+        ids, _ = self.db.batch({"r"})
+        self.db.quarantine("messages", ids, "http_400")
+        self.db.db.close()
+        self.db = Spool(self.path)
+        self.addCleanup(self.db.db.close)
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(self.db.quarantined_rooms(), {"r"})
+        self.assertEqual(self.db.batch({"r"}), ([], []))
+        self.assertEqual(self.db.db.execute(
+            "SELECT quarantine_reason FROM queue WHERE mid='persist-q'").fetchone()[0], "http_400")
+
+    def test_bad_gap_batch_is_quarantined_and_keeps_gap_rows(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "甲")]))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "乙")]))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "丙")]))
+        self.assertEqual(len(self.db.gaps("r")), 2)
+        self.api.bad_gap_batches = 1
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.poll(waiting)
+        self.assertEqual(self.api.gaps, {})
+        self.assertEqual(self.db.batch_gaps({"r"}), ([], []))
+        self.assertEqual(len(self.db.gaps("r")), 2)
+        self.assertEqual(self.db.quarantined_rooms(), {"r"})
+        self.assertEqual(self.db.db.execute(
+            "SELECT count(*) FROM gaps WHERE quarantined=1").fetchone()[0], 2)
+        self.assertIn("quarantine gaps 2 http_400", output.getvalue())
 
     def test_heartbeat_conflict_stops_without_reads_or_ack(self):
         async def waiting(*_args):
@@ -798,6 +898,11 @@ class CollectorTests(unittest.TestCase):
         self.addCleanup(reopened.db.close)
         columns = {row[1] for row in reopened.db.execute("PRAGMA table_info(gaps)")}
         self.assertIn("epoch", columns)
+        self.assertIn("quarantined", columns)
+        self.assertIn("quarantine_reason", columns)
+        queue_columns = {row[1] for row in reopened.db.execute("PRAGMA table_info(queue)")}
+        self.assertIn("quarantined", queue_columns)
+        self.assertIn("quarantine_reason", queue_columns)
         self.assertEqual(reopened.gaps("r")[0]["epoch"], None)
         self.assertEqual(reopened.gaps("r")[0]["detail"]["secret"], "old-gap")
 

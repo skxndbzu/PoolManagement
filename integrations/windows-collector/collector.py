@@ -24,6 +24,7 @@ MAX_LEASE_SECONDS = 7 * 24 * 3600
 CONFLICT_CODE = "source_binding_conflict"
 CONFLICT_OPERATIONS = ("heartbeat", "messages", "gaps")
 CONFLICT_BACKOFF_SECONDS = 30
+BAD_BATCH_STATUSES = (400, 413, 422)
 
 
 class LocalError(RuntimeError):
@@ -41,6 +42,14 @@ class Conflict(RuntimeError):
 
     def __init__(self):
         super().__init__("ingest 409")
+
+
+class BadBatch(RuntimeError):
+    """HTTP 400/413/422: this request payload was rejected as a whole."""
+
+    def __init__(self, status):
+        self.status = int(status)
+        super().__init__(f"ingest {self.status}")
 
 
 def retry_after_seconds(value, default=30):
@@ -130,6 +139,8 @@ class Ingest:
                 raise RateLimited(retry_after_seconds(result.getheader("Retry-After")))
             if result.status >= 500:
                 raise ConnectionError(f"ingest {result.status}")
+            if result.status in BAD_BATCH_STATUSES:
+                raise BadBatch(result.status)
             if result.status != 200:
                 raise PermissionError(f"ingest {result.status}")
             reply = json.loads(result.read(256 * 1024))
@@ -160,6 +171,8 @@ class Spool:
             CREATE TABLE IF NOT EXISTS queue (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 room TEXT NOT NULL, mid TEXT NOT NULL, payload TEXT NOT NULL,
+                quarantined INTEGER NOT NULL DEFAULT 0,
+                quarantine_reason TEXT NOT NULL DEFAULT '',
                 UNIQUE(room, mid)
             );
             CREATE TABLE IF NOT EXISTS gaps (
@@ -169,13 +182,22 @@ class Spool:
                 previous_observed TEXT,
                 reason TEXT NOT NULL,
                 detail TEXT NOT NULL,
-                epoch TEXT NOT NULL DEFAULT ''
+                epoch TEXT NOT NULL DEFAULT '',
+                quarantined INTEGER NOT NULL DEFAULT 0,
+                quarantine_reason TEXT NOT NULL DEFAULT ''
             );
         """)
-        columns = {row[1] for row in self.db.execute("PRAGMA table_info(gaps)")}
-        if "epoch" not in columns:
+        for table, columns in (
+                ("queue", {"quarantined": "INTEGER NOT NULL DEFAULT 0",
+                           "quarantine_reason": "TEXT NOT NULL DEFAULT ''"}),
+                ("gaps", {"epoch": "TEXT NOT NULL DEFAULT ''",
+                          "quarantined": "INTEGER NOT NULL DEFAULT 0",
+                          "quarantine_reason": "TEXT NOT NULL DEFAULT ''"})):
+            present = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
             with self.db:
-                self.db.execute("ALTER TABLE gaps ADD COLUMN epoch TEXT NOT NULL DEFAULT ''")
+                for name, declaration in columns.items():
+                    if name not in present:
+                        self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
         self._migrate_legacy()
 
     def _seal(self, value):
@@ -250,13 +272,32 @@ class Spool:
         if not selected:
             return [], []
         slots = ",".join("?" for _ in selected)
-        rows = self.db.execute(f"SELECT seq,payload FROM queue WHERE room IN ({slots}) ORDER BY seq LIMIT 50",
-                               sorted(selected)).fetchall()
+        rows = self.db.execute(
+            f"SELECT seq,payload FROM queue WHERE room IN ({slots}) AND quarantined=0"
+            " ORDER BY seq LIMIT 50", sorted(selected)).fetchall()
         return [r[0] for r in rows], [json.loads(self._unseal(r[1])) for r in rows]
 
     def ack(self, ids):
         with self.db:
             self.db.executemany("DELETE FROM queue WHERE seq=?", [(i,) for i in ids])
+
+    def quarantine(self, kind, ids, reason):
+        if kind not in ("messages", "gaps"):
+            raise ValueError("invalid quarantine kind")
+        table, column = ("queue", "seq") if kind == "messages" else ("gaps", "gid")
+        reason = str(reason)[:64]
+        with self.db:
+            self.db.executemany(
+                f"UPDATE {table} SET quarantined=1, quarantine_reason=?"
+                f" WHERE {column}=? AND quarantined=0",
+                [(reason, identifier) for identifier in ids])
+
+    def quarantined_rooms(self):
+        rooms = set()
+        for table in ("queue", "gaps"):
+            rooms.update(row[0] for row in self.db.execute(
+                f"SELECT DISTINCT room FROM {table} WHERE quarantined=1"))
+        return rooms
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
@@ -285,7 +326,7 @@ class Spool:
         slots = ",".join("?" for _ in selected)
         rows = self.db.execute(
             "SELECT gid,room,observed,previous_observed,reason,detail,epoch FROM gaps"
-            f" WHERE room IN ({slots}) ORDER BY rowid LIMIT ?",
+            f" WHERE room IN ({slots}) AND quarantined=0 ORDER BY rowid LIMIT ?",
             (*sorted(selected), limit)).fetchall()
         return [row[0] for row in rows], [
             dict(id=gid, room=room, observed=observed, previous_observed=previous,
@@ -311,6 +352,7 @@ def health_payload(spool, source):
     bound_rooms = [room for room in binding.get("rooms", [])
                    if isinstance(room, str) and room in allowed]
     rooms = []
+    quarantined_rooms = spool.quarantined_rooms()
     for row in groups:
         room = row["id"]
         room_health = spool.get("room_health:" + room, {}) or {}
@@ -322,6 +364,10 @@ def health_payload(spool, source):
         fault = room_health.get("fault")
         if not isinstance(fault, str):
             fault = ""
+        if room in quarantined_rooms:
+            if read_status != "error":
+                read_status = "error"
+                fault = fault or "upload_rejected"
         rooms.append(dict(
             room=room,
             last_read=spool.get("last_read:" + room),
@@ -418,7 +464,13 @@ def push(api, spool, base, selected, cursor):
         # After a lost receipt the next heartbeat gives the committed cursor.
         # Re-submission with the same message IDs is safe across process restarts.
         cursor += 1
-        reply = api.post(dict(base, messages=messages, cursor=cursor))
+        try:
+            reply = api.post(dict(base, messages=messages, cursor=cursor))
+        except BadBatch as exc:
+            spool.quarantine("messages", ids, f"http_{exc.status}")
+            print("quarantine messages", len(ids), f"http_{exc.status}",
+                  "pending", spool.pending(), flush=True)
+            return uploaded
         rejected = reply.get("rejected", [])
         message_ids = {message.get("id") for message in messages}
         if (not isinstance(rejected, list)
@@ -452,8 +504,14 @@ def push_gaps(api, spool, base, selected, status):
         if not gaps:
             break
         payload = [_gap_payload(gap) for gap in gaps]
-        reply = api.post(dict(base, messages=[], gaps=payload, cursor=0,
-                              reader_status=status, health=health_payload(spool, base)))
+        try:
+            reply = api.post(dict(base, messages=[], gaps=payload, cursor=0,
+                                  reader_status=status, health=health_payload(spool, base)))
+        except BadBatch as exc:
+            spool.quarantine("gaps", ids, f"http_{exc.status}")
+            print("quarantine gaps", len(ids), f"http_{exc.status}",
+                  "pending", spool.pending(), flush=True)
+            return uploaded, selected
         rejected = reply.get("gaps_rejected", [])
         if (not isinstance(rejected, list)
                 or any(not isinstance(item, str) for item in rejected)
