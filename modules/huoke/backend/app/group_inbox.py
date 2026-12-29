@@ -12,6 +12,7 @@ from sqlalchemy import JSON, Float, String, func, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, Session, event, now
+from .group_credentials import credential_status
 from .schemas import Strict
 
 
@@ -326,7 +327,8 @@ def register_groups(app, reviewer):
             switches = {name: switch_enabled(s, name) for name in SWITCHES}
             return dict(sources=sources, counts=counts, leads=leads, page=page, total=total,
                         customers=customers, unverified_leads=unverified_leads,
-                        notifications=notifications, switches=switches)
+                        notifications=notifications, switches=switches,
+                        collector=credential_status(s))
 
     @app.post('/api/groups/device/reset')
     def reset_device(data: DeviceReset, actor=Depends(reviewer)):

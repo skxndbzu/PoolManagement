@@ -36,8 +36,20 @@ $Startup = Join-Path $Root 'startup'
 $Token = 'dummy-token-for-ops-test-0123456789abcdef'
 $StartedPid = $null
 
+function Assert-CollectorAcl([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    if (-not $acl.AreAccessRulesProtected) { throw "ACL inheritance remains enabled: $Path" }
+    $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if (@($acl.Access | Where-Object {
+            -not $_.IsInherited -and $_.IdentityReference.Value -eq $current
+        }).Count -eq 0) {
+        throw "Current-user ACL entry missing: $Path"
+    }
+}
+
 try {
-    New-Item -ItemType Directory -Force -Path $Source, $Base, $Startup | Out-Null
+    New-Item -ItemType Directory -Force -Path $Source, $Base, $Startup, (Join-Path $Base 'spool') | Out-Null
+    Set-Content -LiteralPath (Join-Path $Base 'spool\sentinel.json') -Value '{"fixture":true}' -Encoding ASCII
     $dummy = @'
 import argparse, json, os, time
 parser = argparse.ArgumentParser()
@@ -69,6 +81,9 @@ while True:
     if (Test-Path -LiteralPath (Join-Path $Base 'collector\proxy_reader.py')) { throw 'retired proxy_reader copied' }
     if (-not (Test-Path -LiteralPath (Join-Path $Base 'collector.json'))) { throw 'config template missing' }
     if (-not (Test-Path -LiteralPath (Join-Path $Base 'collector.install.json'))) { throw 'manifest missing' }
+    Assert-CollectorAcl (Join-Path $Base 'collector.json')
+    Assert-CollectorAcl (Join-Path $Base 'collector.install.json')
+    Assert-CollectorAcl (Join-Path $Base 'spool\sentinel.json')
 
     function global:Read-Host {
         param([Parameter(Position=0)][string]$Prompt, [switch]$AsSecureString)
@@ -83,6 +98,8 @@ while True:
     if ((Get-Content -Raw -LiteralPath (Join-Path $Base 'collector-token.dpapi')).Contains($Token)) {
         throw 'test token was stored in plaintext'
     }
+    Assert-CollectorAcl (Join-Path $Base 'collector-token.dpapi')
+    Assert-CollectorAcl (Join-Path $Base 'collector-settings.json')
     $settings = Get-Content -Raw -LiteralPath (Join-Path $Base 'collector-settings.json') | ConvertFrom-Json
     if ($settings.device_id -ne 'ops-test-device' -or
         $settings.endpoint -ne 'https://example.invalid/huoke/api/groups/ingest') {

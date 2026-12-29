@@ -311,3 +311,24 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 文档、采集器 README 和工作台明确“暂停不是撤销”；主文档明确 Telegram/Telethon 尚未接入逐群健康/单机容错。生产未做变更。
 - 验证：采集器 **76 passed**；后端 **253 passed, 1 skipped**；prompt 迁移 4 passed；前端 build 通过；Chromium fixture 1440/390 通过。Nginx 烟测见上节。
 - 尚未解决：Telegram 逐群健康/隔离、409 在途清理、凭据轮换自动化、完整 PostgreSQL 套件、生产发布与观察。
+
+## 2026-12-29 采集器敏感文件与 spool/bindings ACL 加固
+
+- `collector.ps1` 新增显式 ACL 加固：install/start/configure 对 token、settings、config、manifest、相关日志和默认 BaseDir 下 spool/bindings 目录设置当前用户、SYSTEM、Administrators 的受保护 ACE（禁用继承、目录递归）；自定义路径/自定义绑定目录不自动覆盖并在 README 中标注。
+- `test_ops.ps1` 增加 ACL 断言：在临时 BaseDir 创建 spool sentinel，install 后检查 config/manifest/spool 文件 ACL，configure 后检查 token/settings。测试输出 **COLLECTOR_OPS_TEST_OK**。
+- 仍使用当前用户 DPAPI 封装；未改真实 spool/config，生产未变更；无多用户登录实测。证据：`evidence/2026-12-29-collector-acl-hardening.md`。
+
+## 2026-12-29 隔离 PostgreSQL 17 全量后端套件
+
+- 使用提交 `aab6685` 的干净快照（`git archive HEAD modules/huoke/backend deploy`），在生产主机临时 `postgres:17`（17.12）和 Python 3.12 容器内运行完整后端 pytest；PG 与测试容器只在 `--internal` 网络、无宿主 PG 端口、专用 `huoke_test` 数据库/trust auth，未触碰生产数据或容器。
+- 结果：**254 passed, 0 failed, 0 skipped, 0 errors**；pytest 73.62s，JUnit `tests=254 failures=0 errors=0 skipped=0`。两个 PostgreSQL 锁并发测试均通过（0.268s/0.260s），此前因 SSH 隧道很慢的并发用例已解决。
+- 临时容器、网络、数据目录和临时构建/拉取镜像已清理；无 `huoke-qa-*` 残留。快照不含并行 agent 的未提交改动，最终集成后需重跑。证据：`evidence/2026-12-29-full-postgres-suite.md`。
+- 仍无生产迁移、生产备份/还原、真实 SSO、真实账号/群或 24 小时观察。
+
+## 2026-12-29 六个并行子 agent 的交付与集成结果
+
+- 六个并行只读/开发 agent 分别完成：Telegram 逐群健康与隔离、单设备凭据轮换、409 冲突处理、合成端到端测试、真实 Chrome `/huoke/embed` iframe 测试、隔离 PostgreSQL 全量基线；另保留前一轮三 agent 的预览基线调查和安全审计结果。
+- 集成验证（当前树）：后端 **265 passed, 1 skipped**；采集器 **89 passed**；前端构建通过；Chromium fixture 1440/390 通过；真实 Chrome iframe 测试 **56 checks passed**；`test_ops.ps1` 含 ACL 断言通过；提交 `aab6685` 快照的全量 PG 套件 **254 passed**（当前集成树待重跑）。无真实 provider/Telegram/账号调用。
+- 新增证据：`2026-12-29-telegram-health.md`、`2026-12-29-credential-rotation.md`、`2026-12-29-conflict-409.md`、`2026-12-29-synthetic-e2e.md`、`2026-12-29-iframe-browser.md`；全部见 `.agent/evidence/`。
+- 仍需：当前树 PostgreSQL 全量重跑（含新 group_device_credentials 迁移及 advisory lock）、真实 QQ/微信 60 分钟、生产 SSO/发布/备份、真实 Telegram、prompt v6 生产迁移与费用确认、Java 工作区基线。
+- 用户随后要求将后续工作逐渐收敛到最多 3 个子 agent；本轮六个 agent 已全部结束，后续不再并行超过 3 个。

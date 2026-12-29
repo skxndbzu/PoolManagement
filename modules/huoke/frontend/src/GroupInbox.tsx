@@ -37,6 +37,7 @@ type Dashboard = {
   leads: Lead[]; page:number; total:number; customers:number; unverified_leads?: number;
   notifications?: Record<string, number>;
   switches?: {ai: boolean; notify: boolean; read?: boolean};
+  collector?: {mode:string; rotated:boolean; version:number; rotated_at:string; device_id:string; configured:boolean};
 };
 const readers = ["qq","wechat","telegram_reader"];
 const titles: Record<string, string> = { qq: "QQ", wechat: "微信", telegram_reader: "Telegram 群聊", ai: "AI 分析", telegram: "Telegram Bot 通知" };
@@ -47,6 +48,8 @@ const roomFaultLabel: Record<string, string> = {
   binding_missing:"窗口未绑定", window_unavailable:"窗口不可用或被遮挡", reader_exception:"读取程序异常",
   reader_error:"窗口结构异常", not_ready:"窗口未就绪", not_foreground:"非前台窗口",
   no_visible_rows:"未见消息行", invalid_reader_status:"读取状态异常",
+  malformed_room:"房间 ID 格式错误", group_inaccessible:"群不可访问或会话无效",
+  wrong_group_type:"不是群聊", wrong_peer:"群 ID 不匹配",
 };
 const delivery: Record<string, string> = { ready: "待推送", sending: "推送中", sent: "已推送", unknown: "结果未知", rejected: "推送被拒" };
 const noticeStatus: Record<string, string> = { blocked: "未入待发", pending: "待发送", sending: "发送中", sent: "平台已接受", unknown: "结果未知", rejected: "平台拒绝" };
@@ -66,7 +69,14 @@ export function GroupInbox({api, openLead, configure}: {
   const [chatId,setChatId] = useState("");
   const [code,setCode] = useState("");
   const [pairLink, setPairLink] = useState("");
+  const [issued, setIssued] = useState<{token: string; device_id: string}>();
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    // Do not let a page snapshot or back/forward cache re-show a one-time token.
+    const clear = () => setIssued(undefined);
+    window.addEventListener("pagehide", clear);
+    return () => window.removeEventListener("pagehide", clear);
+  }, []);
   useEffect(() => {
     let active = true;
     let timer: number;
@@ -106,11 +116,22 @@ export function GroupInbox({api, openLead, configure}: {
     finally { setBusy(false); }
   }
   async function resetDevice(key: string, version: number) {
-    if (!window.confirm("解除该来源的设备/账号绑定后，会清空当前选群、群目录和健康状态；请先或同时轮换采集设备令牌，避免旧设备再次接入。是否继续？")) return;
+    if (!window.confirm("解除该来源的设备/账号绑定后，会清空当前选群、群目录和健康状态。请先轮换采集设备令牌，再解除绑定，然后把新令牌配置到新设备；否则旧令牌仍可能被旧设备使用。是否继续？")) return;
     setBusy(true);
     try {
       await api("/groups/device/reset", {platform: key, version});
       setEditing(undefined);
+      setData(await api(listPath));
+      setError("");
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function rotateCredential() {
+    if (!window.confirm("轮换后旧采集令牌立即失效，新令牌只显示一次，关闭或刷新后无法再次查看。轮换不会解除现有设备绑定或清空已选群；如更换设备，请在轮换后再解除绑定。是否继续？")) return;
+    setBusy(true);
+    try {
+      const result = await api("/groups/device/rotate", {version: data?.collector?.version ?? 0});
+      setIssued({token: result.token, device_id: result.device_id || ""});
       setData(await api(listPath));
       setError("");
     } catch (e) { setError((e as Error).message); }
@@ -136,7 +157,23 @@ export function GroupInbox({api, openLead, configure}: {
         <button className={data.switches?.notify ? "" : "secondary"} disabled={busy}
           onClick={() => setSwitch("notify", !data.switches?.notify)}>自动通知：{data.switches?.notify ? "已启用" : "已暂停"}</button>
       </div>
-      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。暂停不是撤销：已选群和本地待传保留，恢复后仍可能上传有效批次；真正撤权需取消选群、重置设备或轮换凭据。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
+      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。暂停不是撤销：已选群和本地待传保留，恢复后仍可能上传有效批次；真正撤权需轮换采集设备令牌（旧令牌立即失效），并按需取消选群或重置设备。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
+    </section>
+    <section className="panel">
+      <h3>采集设备凭据</h3>
+      <p>{data.collector?.rotated
+        ? `已轮换 · 第 ${data.collector.version} 版 · ${when(data.collector.rotated_at)}`
+        : "当前使用环境变量中的初始采集令牌（尚未轮换）"}</p>
+      <small>轮换会立即令旧采集令牌失效，心跳、消息、缺口和重新绑定都必须使用新令牌；工作台不会再次显示新令牌。轮换不会解除当前设备绑定或清空已选群。如更换设备，请先轮换令牌，再在对应来源解除设备/账号绑定，然后把新令牌配置到新设备。设备标识仍由服务端 COLLECTOR_DEVICE_ID 与采集器配置保持一致：{data.collector?.device_id || "未配置"}；任一来源对设备标识或账号的排他校验不变。</small>
+      <div className="actions">
+        <button className="secondary" disabled={busy} onClick={rotateCredential}>轮换采集设备令牌</button>
+      </div>
+      {issued && <div className="credential-once" role="alert">
+        <p><strong>新采集令牌仅显示这一次。</strong>请立即配置到新设备并妥善保存；关闭本提示或刷新页面后将无法再次查看，只能重新轮换（旧令牌随之失效）。不要粘贴到聊天、工单、日志或浏览器存储。</p>
+        {issued.device_id && <label>设备标识（服务端 COLLECTOR_DEVICE_ID）<input readOnly autoComplete="off" spellCheck={false} value={issued.device_id} onFocus={e => e.currentTarget.select()} /></label>}
+        <label>新采集令牌（仅显示一次）<input readOnly autoComplete="off" spellCheck={false} value={issued.token} onFocus={e => e.currentTarget.select()} /></label>
+        <div className="actions"><button disabled={busy} onClick={() => setIssued(undefined)}>我已保存，关闭</button></div>
+      </div>}
     </section>
     <p className="muted">通知队列：待发 {data.notifications?.pending || 0} · 平台接受 {data.notifications?.sent || 0} · 待本人确认 {data.notifications?.unconfirmed || 0} · 结果未知 {data.notifications?.unknown || 0} · 未入待发 {data.notifications?.blocked || 0}</p>
     <div className="group-sources">

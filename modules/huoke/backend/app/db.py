@@ -281,7 +281,7 @@ Session = sessionmaker(engine, expire_on_commit=False)
 
 
 def init_db():
-    from . import group_inbox, group_ingest  # Register the group tables before create_all.
+    from . import group_credentials, group_inbox, group_ingest  # Register the group tables before create_all.
     Base.metadata.create_all(engine)
     with Session.begin() as s:
         if not s.get(Control, 1):

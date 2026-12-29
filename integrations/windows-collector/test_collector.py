@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -8,8 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from collector import (Ingest, LocalError, RateLimited, Spool, cycle, demo_reader, digest, now,
-                       retry_after_seconds, validate)
+from collector import (Conflict, Ingest, LocalError, RateLimited, Spool, cycle, demo_reader, digest,
+                       now, retry_after_seconds, validate)
 from readers import desktop_delta, qq_rows, wechat_name
 import local_protection
 
@@ -28,6 +30,11 @@ class Endpoint:
         self.lose_gap_ack = False
         self.rate_heartbeat = False
         self.rate_messages = False
+        self.conflict_heartbeat = False
+        self.conflict_messages = False
+        self.conflict_gaps = False
+        self.paused = False
+        self.credential = "unit-credential"
         self.post_count = 0
         self.healths = []
         self.epochs = {}
@@ -49,13 +56,19 @@ class Endpoint:
         self.post_count += 1
         if "health" in payload:
             self.healths.append(payload["health"])
+        if self.conflict_heartbeat and not payload.get("messages") and not payload.get("gaps"):
+            raise Conflict()
+        if self.conflict_messages and payload.get("messages"):
+            raise Conflict()
+        if self.conflict_gaps and payload.get("gaps"):
+            raise Conflict()
         if self.fail:
             raise ConnectionError()
         if payload.get("messages") and self.rate_messages:
             raise RateLimited(30)
         if not payload.get("messages") and not payload.get("gaps") and self.rate_heartbeat:
             raise RateLimited(30)
-        if not payload.get("messages"):
+        if not payload.get("messages") and not self.paused:
             self.sync_epochs()
         accepted = 0
         rejected = []
@@ -95,7 +108,7 @@ class Endpoint:
         if self.bad_gap_receipt and len(gaps) >= 2:
             gaps_rejected = [gaps[0]["id"]] * 2
             gap_accepted = 0
-        return dict(cursor=self.cursor, selected=self.selected, accepted=accepted,
+        return dict(cursor=self.cursor, selected=[] if self.paused else self.selected, accepted=accepted,
                     duplicates=len(payload["messages"]) - accepted - len(rejected),
                     rejected=rejected,
                     epochs=dict(self.epochs),
@@ -454,6 +467,267 @@ class CollectorTests(unittest.TestCase):
         with patch("collector.time.time", return_value=2031.0):
             self.assertTrue(self.poll(waiting))
         self.assertEqual(self.db.pending(), 0)
+
+    def test_heartbeat_conflict_stops_without_reads_or_ack(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="conflict-1", room="r", sender="u", label="n",
+                                  body="secret-body", published=now())], True)
+        self.db.append("r", [], True, observed=now(),
+                       gap=dict(id="conflict-gap", room="r", observed=now(),
+                                previous_observed=None, reason="no_overlap", detail={}))
+        selected = self.db.get("selected")
+        epochs = self.db.get("epochs")
+        self.api.conflict_heartbeat = True
+        calls = []
+
+        async def reader(*_args):
+            calls.append(1)
+            return "waiting"
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(self.poll(reader))
+        self.assertEqual(calls, [])
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(len(self.db.gaps("r")), 1)
+        self.assertEqual(self.db.get("selected"), selected)
+        self.assertEqual(self.db.get("epochs"), epochs)
+        self.assertEqual(self.db.get("lease_until"), 0)
+        self.assertEqual(self.db.get("status"), "error")
+        conflict = self.db.get("conflict")
+        self.assertEqual(conflict["code"], "source_binding_conflict")
+        self.assertEqual(conflict["operation"], "heartbeat")
+        self.assertEqual(conflict["action"], "rotate_credential")
+        self.assertEqual(conflict["credential"], self.api.credential)
+        self.assertEqual(self.api.items, {})
+        self.assertNotIn("secret-body", output.getvalue())
+        self.assertNotIn(self.api.credential, output.getvalue())
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=10**12):
+            for _ in range(3):
+                self.assertFalse(self.poll(reader))
+        self.assertEqual(self.api.post_count, before)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(len(self.db.gaps("r")), 1)
+
+    def test_message_conflict_backs_off_without_latch_and_keeps_queue(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="conflict-2", room="r", sender="u", label="n",
+                                  body="secret-body", published=now())], True)
+        self.db.append("r", [], True, observed=now(),
+                       gap=dict(id="conflict-gap-2", room="r", observed=now(),
+                                previous_observed=None, reason="no_overlap", detail={}))
+        selected = self.db.get("selected")
+        epochs = self.db.get("epochs")
+        self.api.conflict_messages = True
+        calls = []
+
+        async def reader(*_args):
+            calls.append(1)
+            return "waiting"
+
+        output = io.StringIO()
+        with patch("collector.time.time", return_value=1000.0), redirect_stdout(output):
+            self.assertFalse(self.poll(reader))
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(len(self.db.gaps("r")), 1)
+        self.assertEqual(self.api.items, {})
+        self.assertEqual(self.api.gaps, {})
+        self.assertEqual(self.api.cursor, 0)
+        self.assertEqual(self.db.get("selected"), selected)
+        self.assertEqual(self.db.get("epochs"), epochs)
+        self.assertEqual(self.db.get("lease_until"), 0)
+        self.assertEqual(self.db.get("retry_until"), 1030.0)
+        self.assertIsNone(self.db.get("conflict"))
+        self.assertNotIn("secret-body", output.getvalue())
+        self.assertNotIn(self.api.credential, output.getvalue())
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=1010.0):
+            self.assertFalse(self.poll(reader))
+        self.assertEqual(self.api.post_count, before)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(len(self.db.gaps("r")), 1)
+
+    def test_message_conflict_then_paused_heartbeat_stops_upload_until_resume(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="conflict-pause", room="r", sender="u", label="n",
+                                  body="secret-body", published=now())], True)
+        self.api.conflict_messages = True
+        calls = []
+
+        async def reader(*_args):
+            calls.append(1)
+            return "waiting"
+
+        with patch("collector.time.time", return_value=1000.0), redirect_stdout(io.StringIO()):
+            self.assertFalse(self.poll(reader))
+        self.assertIsNone(self.db.get("conflict"))
+        self.assertEqual(self.db.get("retry_until"), 1030.0)
+        self.assertEqual(calls, [1])
+
+        self.api.conflict_messages = False
+        self.api.paused = True
+        with patch("collector.time.time", return_value=1010.0):
+            self.assertFalse(self.poll(reader))
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.pending(), 1)
+
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=1031.0):
+            self.assertTrue(self.poll(reader))
+        self.assertEqual(self.api.post_count, before + 1)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.get("selected"), [])
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(self.api.items, {})
+        self.assertEqual(self.db.get("retry_until"), 0)
+        self.assertIsNone(self.db.get("conflict"))
+
+        # A paused read keeps returning 200/empty selected: no upload/read loop.
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=1046.0):
+            self.assertTrue(self.poll(reader))
+        self.assertEqual(self.api.post_count, before + 1)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.pending(), 1)
+
+        self.api.paused = False
+        with patch("collector.time.time", return_value=1061.0):
+            self.assertTrue(self.poll(reader))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.db.pending(), 0)
+        self.assertEqual(self.api.items["conflict-pause"]["body"], "secret-body")
+
+    def test_message_conflict_then_heartbeat_conflict_latches_binding(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="conflict-binding", room="r", sender="u", label="n",
+                                  body="secret-body", published=now())], True)
+        selected = self.db.get("selected")
+        epochs = self.db.get("epochs")
+        self.api.conflict_messages = True
+        calls = []
+
+        async def reader(*_args):
+            calls.append(1)
+            return "waiting"
+
+        with patch("collector.time.time", return_value=3000.0), redirect_stdout(io.StringIO()):
+            self.assertFalse(self.poll(reader))
+        self.assertIsNone(self.db.get("conflict"))
+        self.assertEqual(self.db.get("retry_until"), 3030.0)
+
+        self.api.conflict_messages = False
+        self.api.conflict_heartbeat = True
+        with patch("collector.time.time", return_value=3031.0), redirect_stdout(io.StringIO()):
+            self.assertFalse(self.poll(reader))
+        conflict = self.db.get("conflict")
+        self.assertEqual(conflict["code"], "source_binding_conflict")
+        self.assertEqual(conflict["operation"], "heartbeat")
+        self.assertEqual(self.db.pending(), 1)
+        self.assertEqual(self.api.items, {})
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.get("selected"), selected)
+        self.assertEqual(self.db.get("epochs"), epochs)
+        self.assertEqual(self.db.get("lease_until"), 0)
+
+    def test_gap_conflict_backs_off_without_latch_and_keeps_gap(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "甲")]))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "乙")]))
+        self.assertEqual(len(self.db.gaps("r")), 1)
+        selected = self.db.get("selected")
+        epochs = self.db.get("epochs")
+        self.api.conflict_gaps = True
+        calls = []
+
+        async def reader(*_args):
+            calls.append(1)
+            return "waiting"
+
+        with patch("collector.time.time", return_value=2000.0), redirect_stdout(io.StringIO()):
+            self.assertFalse(self.poll(reader))
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.db.pending(), 0)
+        self.assertEqual(len(self.db.gaps("r")), 1)
+        self.assertEqual(self.api.gaps, {})
+        self.assertEqual(self.db.get("selected"), selected)
+        self.assertEqual(self.db.get("epochs"), epochs)
+        self.assertEqual(self.db.get("lease_until"), 0)
+        self.assertEqual(self.db.get("retry_until"), 2030.0)
+        self.assertIsNone(self.db.get("conflict"))
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=2010.0):
+            self.assertFalse(self.poll(reader))
+        self.assertEqual(self.api.post_count, before)
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(self.db.gaps("r")), 1)
+
+    def test_ingest_maps_http_409_to_conflict_and_403_fail_closed(self):
+        class Response:
+            def getheader(self, _name):
+                return None
+
+            def read(self, _size):
+                return b""
+
+        class Connection:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                pass
+
+            def getresponse(self):
+                return Response()
+
+            def close(self):
+                pass
+
+        environment = dict(ENV, COLLECTOR_ENDPOINT="http://127.0.0.1/api/groups/ingest",
+                           COLLECTOR_DEVICE_ID="windows-preview")
+        for status, expected in ((409, Conflict), (403, PermissionError), (401, PermissionError)):
+            Response.status = status
+            with self.subTest(status=status), patch.dict(os.environ, environment, clear=True), \
+                    patch("collector.http.client.HTTPConnection", Connection):
+                with self.assertRaises(expected):
+                    Ingest(True).post({"messages": [], "cursor": 0})
+
+    def test_rotated_credential_clears_conflict_but_keeps_queue(self):
+        async def waiting(*_args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.db.append("r", [dict(id="conflict-3", room="r", sender="u", label="n",
+                                  body="secret-body", published=now())], True)
+        self.api.conflict_heartbeat = True
+        with redirect_stdout(io.StringIO()):
+            self.assertFalse(self.poll(waiting))
+        self.assertIsNotNone(self.db.get("conflict"))
+        self.api.conflict_heartbeat = False
+        self.api.credential = "rotated-credential"
+        self.assertTrue(self.poll(waiting))
+        self.assertIsNone(self.db.get("conflict"))
+        self.assertEqual(self.db.pending(), 0)
+        self.assertEqual(self.db.get("selected"), ["r"])
+        self.assertEqual(self.api.items["conflict-3"]["body"], "secret-body")
 
     def test_spool_payloads_and_checkpoints_are_sealed(self):
         self.db.append(

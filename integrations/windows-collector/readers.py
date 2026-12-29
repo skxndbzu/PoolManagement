@@ -693,41 +693,76 @@ async def read_telegram(source, spool, selected):
         me = await client.get_me()
         if not me or me.bot or str(me.id) != source["account"]:
             raise PermissionError("unexpected Telegram account")
+        failed = False
         expired = False
-        for room in sorted(selected):
+        for room in sorted(str(room) for room in selected):
             if _lease_expired(spool):
                 expired = True
                 break
-            entity = await client.get_entity(int(room))
-            if not (isinstance(entity, types.Chat) or getattr(entity, "megagroup", False)):
-                raise ValueError("not a group")
-            if str(utils.get_peer_id(entity)) != room:
-                raise ValueError("wrong room")
-            last = spool.get("last:" + room)
-            if last is None:
-                newest = await client.get_messages(entity, limit=1)
+            fault = ""
+            try:
+                try:
+                    room_id = int(room)
+                except (TypeError, ValueError):
+                    fault = "malformed_room"
+                    raise ValueError("invalid room id") from None
+                try:
+                    entity = await client.get_entity(room_id)
+                except Exception:
+                    fault = "group_inaccessible"
+                    raise
                 if _lease_expired(spool):
-                    return "waiting"
-                spool.append(room, [], newest[0].id if newest else 0)
-                _mark_read(spool, room)
+                    expired = True
+                    break
+                if not (isinstance(entity, types.Chat) or getattr(entity, "megagroup", False)):
+                    fault = "wrong_group_type"
+                    raise ValueError("not a group")
+                if str(utils.get_peer_id(entity)) != room:
+                    fault = "wrong_peer"
+                    raise ValueError("wrong room")
+                last = spool.get("last:" + room)
+                if last is None:
+                    newest = await client.get_messages(entity, limit=1)
+                    if _lease_expired(spool):
+                        expired = True
+                        break
+                    spool.append(room, [], newest[0].id if newest else 0)
+                    _mark_read(spool, room)
+                else:
+                    events = []
+                    async for message in client.iter_messages(entity, min_id=last, reverse=True, limit=100):
+                        last = max(last, message.id)
+                        text = (message.raw_text or "").replace("\0", "").strip()
+                        if not text or message.out or not message.sender_id or message.sender_id == me.id:
+                            continue
+                        label = utils.get_display_name(message.sender) if message.sender else ""
+                        event = dict(id=str(message.id), room=room, sender=str(message.sender_id),
+                                     label=label.strip()[:256] or str(message.sender_id),
+                                     body=text[:4000], published=message.date.isoformat())
+                        if message.reply_to_msg_id:
+                            event["reply_to"] = str(message.reply_to_msg_id)
+                        events.append(event)
+                    if _lease_expired(spool):
+                        expired = True
+                        break
+                    spool.append(room, events, last)
+                    _mark_read(spool, room)
+            except Exception as exc:
+                # Native exceptions can include message bodies; log only the type.
+                if _lease_expired(spool):
+                    expired = True
+                    break
+                print(source["platform"], room, "reader error", type(exc).__name__,
+                      file=sys.stderr)
+                _record_room_health(spool, room, "error", fault or "reader_exception")
+                failed = True
                 continue
-            events = []
-            async for message in client.iter_messages(entity, min_id=last, reverse=True, limit=100):
-                last = max(last, message.id)
-                text = (message.raw_text or "").replace("\0", "").strip()
-                if not text or message.out or not message.sender_id or message.sender_id == me.id:
-                    continue
-                label = utils.get_display_name(message.sender) if message.sender else ""
-                event = dict(id=str(message.id), room=room, sender=str(message.sender_id),
-                             label=label.strip()[:256] or str(message.sender_id),
-                             body=text[:4000], published=message.date.isoformat())
-                if message.reply_to_msg_id:
-                    event["reply_to"] = str(message.reply_to_msg_id)
-                events.append(event)
             if _lease_expired(spool):
-                return "waiting"
-            spool.append(room, events, last)
-            _mark_read(spool, room)
+                expired = True
+                break
+            _record_room_health(spool, room, "ready", "")
+        if failed:
+            return "error"
         return "waiting" if expired else "ready"
     finally:
         await client.disconnect()

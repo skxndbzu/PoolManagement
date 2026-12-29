@@ -8,6 +8,11 @@
 --   columns; group_collector_checkpoints/group_gaps/group_notifications/
 --   group_switches/prompt_revisions were absent.
 --
+-- group_device_credentials is an additional optional singleton table for
+-- collector credential rotation. A 2026-12-29 read-only production check
+-- showed 25 public tables and no group_device_credentials; CREATE TABLE IF NOT
+-- EXISTS remains safe whether or not it exists.
+--
 -- Run with psql -v ON_ERROR_STOP=1 in a transaction (the file has its own
 -- BEGIN/COMMIT). It is safe to run repeatedly; never use it as a substitute
 -- for a backup. Do not run against a database whose existing group tables
@@ -84,5 +89,15 @@ CREATE TABLE IF NOT EXISTS prompt_revisions (
 );
 
 CREATE INDEX IF NOT EXISTS ix_prompt_revisions_scope ON prompt_revisions (scope);
+
+-- Singleton row (id = 1) holding only the SHA-256 digest of the rotated
+-- single-device collector token. No plaintext token is ever stored here.
+CREATE TABLE IF NOT EXISTS group_device_credentials (
+    id INTEGER NOT NULL,
+    token_hash VARCHAR(64) NOT NULL,
+    version INTEGER NOT NULL,
+    rotated_at VARCHAR NOT NULL,
+    PRIMARY KEY (id)
+);
 
 COMMIT;

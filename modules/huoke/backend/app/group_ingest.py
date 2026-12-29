@@ -9,13 +9,14 @@ from typing import Annotated, Literal
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, Field, StrictBool, StringConstraints, ValidationError
-from sqlalchemy import BigInteger, select, text
+from sqlalchemy import BigInteger, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Mapped, mapped_column
 from starlette.concurrency import run_in_threadpool
 
 from .config import settings
 from .db import Base, Session, event, now
+from .group_credentials import active_credential, credential_allows, lock_credentials, token_hash
 from .group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge, ensure_selection_epochs, switch_enabled
 from .schemas import Strict
 
@@ -162,14 +163,18 @@ def append_gaps(s, source, data, gaps=None):
     return len(unique) - len(existing)
 
 
-def persist(data):
+def persist(data, presented_hash=None):
     # The existing 'telegram' row belongs exclusively to Bot pairing and reports.
     platform = 'telegram_reader' if data.platform == 'telegram' else data.platform
     with Session.begin() as s:
-        # Serialize initial discovery as well as updates and owner selection.
-        if s.get_bind().dialect.name == 'sqlite':
-            s.execute(text('BEGIN IMMEDIATE'))
-        else:
+        # Serialize credential rotation as well as initial discovery, updates
+        # and owner selection. A token accepted before a rotation must not be
+        # able to commit after it: re-check under the shared lock below.
+        lock_credentials(s)
+        if presented_hash is not None and not credential_allows(
+                s, presented_hash, data.device_id):
+            raise HTTPException(401, '设备令牌无效')
+        if s.get_bind().dialect.name != 'sqlite':
             s.execute(insert(Bridge).values(name=platform).on_conflict_do_nothing())
         source = bridge(s, platform)
         same_source = source.cursors.get('_device') == data.device_id and source.account == data.account
@@ -293,11 +298,11 @@ def persist(data):
 def register_ingest(app):
     @app.post('/api/groups/ingest')
     async def ingest(request: Request, auth: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False))):
-        cfg = settings()
-        token = cfg.collector_token.get_secret_value()
-        if not cfg.collector_device_id or len(token) < 32 or token in (cfg.operator_token, cfg.reviewer_token):
+        credential = await run_in_threadpool(active_credential)
+        if credential is None:
             raise HTTPException(503, '尚未配置独立采集设备')
-        if not auth or not secrets.compare_digest(auth.credentials.encode(), token.encode()):
+        presented = token_hash(auth.credentials) if auth else ''
+        if not auth or not secrets.compare_digest(presented, credential['token_hash']):
             raise HTTPException(401, '设备令牌无效')
         # Authenticate and bound bytes before parsing. Never echo submitted messages.
         body = bytearray()
@@ -309,6 +314,6 @@ def register_ingest(app):
             data = Batch.model_validate_json(body)
         except ValidationError:
             raise HTTPException(422, '群列表、游标或消息格式有误') from None
-        if data.device_id != cfg.collector_device_id:
+        if data.device_id != credential['device_id']:
             raise HTTPException(403, '设备标识不符')
-        return await run_in_threadpool(persist, data)
+        return await run_in_threadpool(persist, data, presented)

@@ -21,6 +21,9 @@ SPOOL_ENTROPY = b"PoolGuardCollector/spool/v1"
 DEFAULT_MAX_PENDING = 5000
 MIN_LEASE_SECONDS = 60
 MAX_LEASE_SECONDS = 7 * 24 * 3600
+CONFLICT_CODE = "source_binding_conflict"
+CONFLICT_OPERATIONS = ("heartbeat", "messages", "gaps")
+CONFLICT_BACKOFF_SECONDS = 30
 
 
 class LocalError(RuntimeError):
@@ -31,6 +34,13 @@ class RateLimited(Exception):
     def __init__(self, retry_after):
         self.retry_after = retry_after
         super().__init__("rate limited")
+
+
+class Conflict(RuntimeError):
+    """HTTP 409: binding conflict, stale batch, unselected room, or read pause."""
+
+    def __init__(self):
+        super().__init__("ingest 409")
 
 
 def retry_after_seconds(value, default=30):
@@ -82,6 +92,9 @@ class Ingest:
         self.token = os.environ["COLLECTOR_TOKEN"]
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.device) or len(self.token) < 32:
             raise ValueError("device credentials")
+        # Only a digest is persisted. A rotated token is an explicit operator action
+        # that may clear a latched conflict; an old process keeps its old digest.
+        self.credential = digest(["collector-credential-v1", self.token])
         self.endpoint = os.environ["COLLECTOR_ENDPOINT"]
         url = urlsplit(self.endpoint)
         if (not url.hostname or url.username is not None or url.query or url.fragment or
@@ -111,6 +124,8 @@ class Ingest:
             conn.request("POST", u.path, body, {
                 "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
             result = conn.getresponse()
+            if result.status == 409:
+                raise Conflict()
             if result.status == 429:
                 raise RateLimited(retry_after_seconds(result.getheader("Retry-After")))
             if result.status >= 500:
@@ -320,6 +335,79 @@ def health_payload(spool, source):
     return dict(binding_mode=binding_mode, bound_rooms=bound_rooms, rooms=rooms)
 
 
+def credential_id(api):
+    value = getattr(api, "credential", None)
+    return value if isinstance(value, str) and value else None
+
+
+def record_conflict(api, spool, operation):
+    """Latch an authoritative initial-heartbeat 409 as a binding conflict.
+
+    Queue/gap evidence and selection tokens are retained. The current server
+    also returns 409 for batch/cursor conflicts and read pauses, so callers must
+    never use this for a message/gap upload 409.
+    """
+    if operation not in CONFLICT_OPERATIONS:
+        raise ValueError("invalid conflict operation")
+    state = dict(code=CONFLICT_CODE, operation=operation, at=now(),
+                 action="rotate_credential")
+    credential = credential_id(api)
+    if credential is not None:
+        state["credential"] = credential
+    with spool.db:
+        spool.set("conflict", state)
+        # Keep the protocol-valid reader status fail-closed; the dedicated
+        # "conflict" state carries the reason and requires operator action.
+        spool.set("status", "error")
+        # Revoke local capture immediately even if another path misses the gate.
+        spool.set("lease_until", 0)
+    spool.lease_until = 0
+    spool.conflict_reported = False
+    return state
+
+
+def defer_conflict(spool, operation):
+    """Back off a non-initial/heartbeat-or-upload 409 without latching.
+
+    The next initial heartbeat decides whether this is a binding conflict. A
+    structured server error code would avoid that extra heartbeat and make the
+    cursor/batch, read-pause and binding cases distinguishable immediately.
+    """
+    if operation not in CONFLICT_OPERATIONS:
+        raise ValueError("invalid conflict operation")
+    retry_until = time.time() + CONFLICT_BACKOFF_SECONDS
+    with spool.db:
+        spool.set("retry_until", retry_until)
+        # Do not keep reading under stale authorization while the heartbeat
+        # result is unknown; a successful heartbeat renews the lease.
+        spool.set("lease_until", 0)
+    spool.lease_until = 0
+    return retry_until
+
+
+def clear_conflict(spool):
+    """Operator-confirmed recovery: drop stale authorization, keep queued evidence."""
+    with spool.db:
+        spool.set("conflict", None)
+        spool.set("selected", [])
+        spool.set("epochs", {})
+        spool.set("lease_until", 0)
+        spool.set("retry_until", 0)
+    spool.lease_until = 0
+    spool.conflict_reported = False
+
+
+def report_conflict(source, spool, state):
+    if getattr(spool, "conflict_reported", False):
+        return
+    operation = state.get("operation") if isinstance(state, dict) else None
+    if operation not in CONFLICT_OPERATIONS:
+        operation = "unknown"
+    print(source["platform"], "conflict", operation, "operator_action_required",
+          "pending", spool.pending(), flush=True)
+    spool.conflict_reported = True
+
+
 def push(api, spool, base, selected, cursor):
     uploaded = 0
     # Bound each burst so one busy feed cannot starve the other platforms.
@@ -383,6 +471,22 @@ def push_gaps(api, spool, base, selected, status):
 async def cycle(api, source, spool, reader):
     allowed = validate(source)
     base = {k: source[k] for k in ("platform", "groups", "account")}
+    conflict = spool.get("conflict")
+    if conflict:
+        recorded = conflict.get("credential") if isinstance(conflict, dict) else None
+        recorded = recorded if isinstance(recorded, str) and recorded else None
+        current = credential_id(api)
+        # Only an explicit credential rotation acknowledges a latched conflict.
+        # An old process keeps blocking instead of reclaiming the source after its
+        # owner unbinds it. Queue, gaps and selection tokens stay intact regardless.
+        if recorded and current and recorded != current:
+            clear_conflict(spool)
+            print(source["platform"], "conflict cleared", "credential rotated", flush=True)
+        else:
+            # No heartbeats and no reader while the conflict is unresolved.
+            spool.lease_until = 0
+            report_conflict(source, spool, conflict)
+            return False
     catalog = {r["id"]: r["name"] for r in source["groups"]}
     if spool.get("catalog") != catalog:
         # A different title under a reused ID must not inherit offline permission.
@@ -406,6 +510,11 @@ async def cycle(api, source, spool, reader):
             with spool.db:
                 spool.set("selected", [])
             raise
+        except Conflict:
+            # Only this initial no-message/no-gap heartbeat is an authoritative
+            # binding mismatch under the current server contract.
+            report_conflict(source, spool, record_conflict(api, spool, "heartbeat"))
+            return False
         except RateLimited as exc:
             with spool.db:
                 spool.set("retry_until", time.time() + exc.retry_after)
@@ -447,6 +556,7 @@ async def cycle(api, source, spool, reader):
     accepted = 0
     gap_accepted = 0
     if pong is not None:
+        operation = "heartbeat"
         try:
             if status != previous:
                 pong = api.post(dict(base, messages=[], cursor=0, reader_status=status,
@@ -464,13 +574,23 @@ async def cycle(api, source, spool, reader):
                     spool.set("epochs", {room: token for room, token in epochs.items()
                                          if room in selected and isinstance(token, str) and token})
                     spool.set("lease_until", lease_until)
+            operation = "messages"
             accepted = push(api, spool, base, selected, pong["cursor"])
+            operation = "gaps"
             gap_accepted, selected = push_gaps(api, spool, base, selected, status)
         except RateLimited as exc:
             with spool.db:
                 spool.set("retry_until", time.time() + exc.retry_after)
             print(source["platform"], status, "rate limited", "selected", len(selected),
                   "accepted", accepted, "gaps", gap_accepted, "pending", spool.pending(), flush=True)
+            return False
+        except Conflict:
+            # 409 from a quick status heartbeat or a message/gap upload is not an
+            # authoritative binding signal. Preserve all unacknowledged evidence,
+            # stop this cycle, and let the next initial heartbeat reclassify it.
+            retry_until = defer_conflict(spool, operation)
+            print(source["platform"], "conflict", operation, "backoff",
+                  max(1, int(retry_until - time.time())), "pending", spool.pending(), flush=True)
             return False
     print(source["platform"], status, "online" if pong else "offline", "selected", len(selected),
           "accepted", accepted, "gaps", gap_accepted, "pending", spool.pending(), flush=True)

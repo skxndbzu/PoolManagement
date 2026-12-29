@@ -384,6 +384,8 @@ register_providers(app, role, reviewer)
 register_social(app, role, reviewer)
 from .group_inbox import register_groups
 register_groups(app, reviewer)
+from .group_credentials import register_credentials
+register_credentials(app, reviewer)
 from .group_ingest import register_ingest
 register_ingest(app)
 

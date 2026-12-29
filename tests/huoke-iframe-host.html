@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>获客工作台 iframe 测试宿主</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #fff; }
+    #host { width: 100%; height: 100%; }
+    iframe { display: block; width: 100%; height: 100vh; border: 0; background: #f4f6fa; }
+  </style>
+</head>
+<body>
+  <div id="host"></div>
+  <script>
+    (() => {
+      const token = new URLSearchParams(location.search).get('token') || '';
+      if (!/^synthetic-[a-f0-9]+$/.test(token)) {
+        throw new Error('This test host requires a synthetic test token, not a real credential.');
+      }
+      // The host is the only writer. The iframe must read this value itself.
+      sessionStorage.setItem('poolguard-token', token);
+      const frame = document.createElement('iframe');
+      frame.id = 'huoke-workbench';
+      frame.title = '获客工作台';
+      frame.src = '/huoke/embed'; // Deliberately not /huoke/embed?auth=local.
+      frame.addEventListener('load', () => {
+        document.documentElement.dataset.huokeFrameLoaded = 'true';
+      });
+      document.getElementById('host').appendChild(frame);
+    })();
+  </script>
+</body>
+</html>

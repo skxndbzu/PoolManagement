@@ -1,13 +1,18 @@
+import hashlib
+import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.config import settings
-from app.db import Event, Session
+from app.db import Event, Session, engine
+from app.group_credentials import DeviceCredential
 from app.group_inbox import Bridge, GroupGap, Inbox, ReplyLink, bridge
 from app.group_ingest import Batch, Checkpoint, MAX_BYTES, gap_key, message_key, persist
 from app.main import app
@@ -35,7 +40,7 @@ def device(monkeypatch):
     monkeypatch.setattr(settings(), 'collector_device_id', DEVICE)
 
 
-def post(client, **changes):
+def post(client, token=TOKEN, **changes):
     data = dict(device_id=DEVICE, platform='qq', account='me', groups=GROUPS, cursor=0, messages=[])
     if changes.get("messages"):
         platform = "telegram_reader" if changes.get("platform", "qq") == "telegram" else changes.get("platform", "qq")
@@ -46,9 +51,9 @@ def post(client, **changes):
         filled = []
         for message in changes["messages"]:
             if "epoch" not in message:
-                token = epochs.get(message.get("room"))
-                if token:
-                    message = dict(message, epoch=token)
+                token_epoch = epochs.get(message.get("room"))
+                if token_epoch:
+                    message = dict(message, epoch=token_epoch)
             filled.append(message)
         changes = dict(changes, messages=filled)
     if changes.get("gaps"):
@@ -60,12 +65,30 @@ def post(client, **changes):
         filled = []
         for gap in changes["gaps"]:
             if "epoch" not in gap:
-                token = epochs.get(gap.get("room"))
-                if token:
-                    gap = dict(gap, epoch=token)
+                token_epoch = epochs.get(gap.get("room"))
+                if token_epoch:
+                    gap = dict(gap, epoch=token_epoch)
             filled.append(gap)
         changes = dict(changes, gaps=filled)
-    return client.post(PATH, json=data | changes, headers=AUTH)
+    return client.post(PATH, json=data | changes, headers={'Authorization': 'Bearer ' + token})
+
+
+def snapshot():
+    with Session() as s:
+        source = s.scalar(select(Bridge).filter_by(name='qq'))
+        return {
+            'version': source.version if source else None,
+            'account': source.account if source else None,
+            'selected': list(source.selected) if source else None,
+            'groups': json.dumps(source.groups, sort_keys=True, ensure_ascii=False) if source else None,
+            'cursors': json.dumps(source.cursors, sort_keys=True, ensure_ascii=False) if source else None,
+            'status': source.status if source else None,
+            'checked': source.checked if source else None,
+            'inbox': s.scalar(select(func.count()).select_from(Inbox)),
+            'checkpoints': s.scalar(select(func.count()).select_from(Checkpoint)),
+            'gaps': s.scalar(select(func.count()).select_from(GroupGap)),
+            'events': s.scalar(select(func.count()).select_from(Event)),
+        }
 
 
 def choose(client, platform='qq', rooms=('g',)):
@@ -89,6 +112,116 @@ def test_auth_scopes_and_disabled_device(client, monkeypatch):
 def test_heartbeat_reports_finite_authorization_lease(client, monkeypatch):
     monkeypatch.setattr(settings(), 'collector_auth_lease_seconds', 600)
     assert post(client).json()['lease_seconds'] == 600
+
+
+def test_environment_token_is_used_until_owner_rotates(client):
+    assert post(client).status_code == 200
+    with Session() as s:
+        assert s.get(DeviceCredential, 1) is None
+    collector = client.get('/api/groups').json()['collector']
+    assert collector == {'mode': 'environment', 'rotated': False, 'version': 0,
+                         'rotated_at': '', 'device_id': DEVICE, 'configured': True}
+    assert post(client, device_id='unknown').status_code == 403
+
+
+def test_rotation_is_owner_only_version_guarded_and_returns_token_once(client):
+    assert client.post('/api/groups/device/rotate', json={'version': 0},
+                       headers={'Authorization': 'Bearer test-operator'}).status_code == 403
+    assert client.post('/api/groups/device/rotate', json={'version': 0},
+                       headers=AUTH).status_code == 401
+    with TestClient(app) as anonymous:
+        assert anonymous.post('/api/groups/device/rotate', json={'version': 0}).status_code == 401
+    rotated = client.post('/api/groups/device/rotate', json={'version': 0})
+    assert rotated.status_code == 200
+    assert rotated.headers.get('cache-control') == 'no-store'
+    issued = rotated.json()
+    assert len(issued['token']) >= 43 and issued['device_id'] == DEVICE
+    assert issued['version'] == 1 and issued['rotated_at']
+    with Session() as s:
+        row = s.get(DeviceCredential, 1)
+        assert row.version == 1
+        assert row.token_hash == hashlib.sha256(issued['token'].encode()).hexdigest()
+    assert client.post('/api/groups/device/rotate', json={'version': 0}).status_code == 409
+    with Session() as s:
+        assert s.get(DeviceCredential, 1).version == 1
+    collector = client.get('/api/groups').json()['collector']
+    assert collector == {'mode': 'rotated', 'rotated': True, 'version': 1,
+                         'rotated_at': issued['rotated_at'], 'device_id': DEVICE,
+                         'configured': True}
+    assert post(client, token=issued['token']).status_code == 200
+    assert post(client).status_code == 401
+
+
+def test_rotation_rejects_old_token_without_mutation(client):
+    post(client).raise_for_status()
+    choose(client)
+    epoch = post(client).json()['epochs']['g']
+    assert post(client, cursor=1, messages=[MSG]).json()['accepted'] == 1
+    assert client.post('/api/groups/device/rotate', json={'version': 0}).status_code == 200
+    before = snapshot()
+    assert post(client).status_code == 401
+    assert post(client, cursor=2, messages=[dict(MSG, id='old-message')]).status_code == 401
+    assert post(client, gaps=[dict(GAP, epoch=epoch)]).status_code == 401
+    assert snapshot() == before
+
+
+def test_persist_rechecks_rotated_credential_before_any_mutation(client):
+    old_hash = hashlib.sha256(TOKEN.encode()).hexdigest()
+    assert client.post('/api/groups/device/rotate', json={'version': 0}).status_code == 200
+    before = snapshot()
+    with pytest.raises(HTTPException) as exc:
+        persist(Batch(device_id=DEVICE, platform='wechat', account='me',
+                      groups=GROUPS, cursor=0, messages=[]), old_hash)
+    assert exc.value.status_code == 401
+    assert snapshot() == before
+    with Session() as s:
+        assert s.scalar(select(Bridge).filter_by(name='wechat')) is None
+
+
+def test_new_token_binds_after_reset_and_wrong_device_or_account_is_rejected(client):
+    post(client).raise_for_status()
+    choose(client)
+    version = client.get('/api/groups').json()['sources']['qq']['version']
+    new_token = client.post('/api/groups/device/rotate', json={'version': 0}).json()['token']
+    # Rotation preserves the exclusive binding; the new token holder keeps it.
+    assert post(client, token=new_token).status_code == 200
+    # The owner reset clears the old device; the old token cannot reclaim.
+    assert client.post('/api/groups/device/reset',
+                       json={'platform': 'qq', 'version': version}).status_code == 200
+    assert post(client).status_code == 401
+    # The new token with the configured device and account can bind.
+    assert post(client, token=new_token).status_code == 200
+    source = client.get('/api/groups').json()['sources']['qq']
+    assert source['device_id'] == DEVICE and source['account'] == 'me'
+    before = snapshot()
+    assert post(client, token=new_token, device_id='other-device').status_code == 403
+    assert snapshot() == before
+    assert post(client, token=new_token, account='other').status_code == 409
+    assert snapshot() == before
+    assert post(client).status_code == 401
+    assert snapshot() == before
+
+
+def test_rotation_credential_is_not_stored_logged_or_redisplayed(client, caplog):
+    with caplog.at_level(logging.DEBUG):
+        rotated = client.post('/api/groups/device/rotate', json={'version': 0})
+    assert rotated.status_code == 200
+    token = rotated.json()['token']
+    assert token not in caplog.text
+    dashboard = client.get('/api/groups').text
+    with Session() as s:
+        events = list(s.scalars(select(Event).where(Event.kind == 'group_device_credential_rotated')))
+        assert len(events) == 1
+        assert token not in str(events[0].detail)
+        row = s.get(DeviceCredential, 1)
+        assert row.token_hash == hashlib.sha256(token.encode()).hexdigest()
+        assert token not in row.token_hash
+        stored_hash = row.token_hash
+    assert token not in dashboard and stored_hash not in dashboard
+    activity = client.get('/api/activity').text
+    assert token not in activity and stored_hash not in activity
+    if engine.url.get_backend_name() == 'sqlite':
+        assert token.encode() not in Path(engine.url.database).read_bytes()
 
 
 def test_read_switch_pauses_selection_and_rejects_batches(client):

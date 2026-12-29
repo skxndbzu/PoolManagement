@@ -86,6 +86,71 @@ function Assert-Python312([string]$Exe) {
     }
 }
 
+function Set-CollectorAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$Recurse
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if (-not $item.PSIsContainer) {
+        & icacls.exe $item.FullName /inheritance:r /grant:r "${user}:F" `
+            '*S-1-5-18:F' '*S-1-5-32-544:F' /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not restrict collector file ACL: $($item.FullName)"
+        }
+        return
+    }
+    $dirs = @($item.FullName)
+    $files = @()
+    if ($Recurse) {
+        $dirs += @(Get-ChildItem -LiteralPath $item.FullName -Directory -Recurse -Force |
+            Select-Object -ExpandProperty FullName)
+        $files = @(Get-ChildItem -LiteralPath $item.FullName -File -Recurse -Force |
+            Select-Object -ExpandProperty FullName)
+    }
+    foreach ($dir in $dirs) {
+        & icacls.exe $dir /inheritance:r /grant:r "${user}:(OI)(CI)F" `
+            '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not restrict collector directory ACL: $dir"
+        }
+    }
+    foreach ($file in $files) {
+        & icacls.exe $file /inheritance:r /grant:r "${user}:F" `
+            '*S-1-5-18:F' '*S-1-5-32-544:F' /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not restrict collector file ACL: $file"
+        }
+    }
+}
+
+function Protect-CollectorAcl {
+    param([switch]$FilesOnly)
+    if (-not (Test-Path -LiteralPath $BaseDir -PathType Container)) { return }
+    if (-not $FilesOnly) {
+        $defaultBase = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'PoolGuardCollector'))
+        $isDefault = $BaseDir.TrimEnd([char]'\') -ieq $defaultBase.TrimEnd([char]'\')
+        foreach ($name in @('spool', 'bindings')) {
+            $dataDir = Join-Path $BaseDir $name
+            if ($isDefault) {
+                New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+            }
+            if (Test-Path -LiteralPath $dataDir -PathType Container) {
+                Set-CollectorAcl -Path $dataDir -Recurse
+            }
+        }
+    }
+    foreach ($file in @($ConfigFile, $SettingsFile, $TokenFile, $PidFile,
+                            $LogOut, $LogErr, $ManifestFile,
+                            ($LogOut + '.prev'), ($LogErr + '.prev'))) {
+        if ($file -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+            Set-CollectorAcl -Path $file
+        }
+    }
+}
+
 function Get-ChildScopeProcesses([string]$ScriptPath) {
     $rows = @()
     try {
@@ -262,6 +327,7 @@ function Install-Code {
     }
     $pythonExe = Resolve-InstallPython
     Write-Manifest $pythonExe
+    Protect-CollectorAcl
     Write-Host "Installed collector at $AppDir"
     Write-Host "Python: $pythonExe"
     Write-Host "Config: $ConfigFile"
@@ -311,6 +377,7 @@ function Start-Collector {
         Write-Host 'Collector is already running; not starting a duplicate.'
         return
     }
+    Protect-CollectorAcl
     if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
         throw "Collector config not found: $ConfigFile"
     }
@@ -419,6 +486,7 @@ function Configure-Credentials {
     $json = $settings | ConvertTo-Json -Depth 4
     [System.IO.File]::WriteAllText($SettingsFile, $json, (New-Object System.Text.UTF8Encoding($false)))
     [System.IO.File]::WriteAllText($TokenFile, $protected, [System.Text.Encoding]::ASCII)
+    Protect-CollectorAcl -FilesOnly
     Write-Host "Credentials stored. Settings: $SettingsFile"
     Write-Host 'The token is encrypted with current-user DPAPI; neither file belongs in the repository.'
     Write-Host "Edit $ConfigFile for the allowlist, bind authorized windows, then run start."

@@ -8,7 +8,7 @@
 
 - 运行容器：`tower-huoke-web-1`（`bluebird-huoke:retired-gateways`，healthy）、`tower-huoke-db-1`（PostgreSQL 17）、`nginx`、`cpr-redis`、`cpr-postgres`。没有群分析 worker 容器，也没有旧协议网关容器。
 - 生产数据库 public schema 共 25 张表。与当前分支 SQLAlchemy metadata 相比：
-  - 当前分支有、生产没有的 5 张表：`group_collector_checkpoints`、`group_gaps`、`group_notifications`、`group_switches`、`prompt_revisions`。
+  - 当前分支有、生产没有的 6 张表：`group_collector_checkpoints`、`group_gaps`、`group_notifications`、`group_switches`、`prompt_revisions`、`group_device_credentials`。
   - 生产有其他表均存在；逐列集合比较未发现缺列或多列。
 - `group_bridges`：
   - `ai`、`qq`、`telegram`、`wechat` 四行存在。
@@ -24,13 +24,13 @@
 ## 迁移脚本
 
 - 增量：`deploy/huoke-group-schema-v1.sql`
-  - 只创建上述 5 张新表及其索引，不修改 `group_bridges`、`group_inbox`、`group_reply_links` 或其他表。
+  - 只创建上述 6 张新表及其索引，不修改 `group_bridges`、`group_inbox`、`group_reply_links` 或其他表。
   - 使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`，带事务块，可重复执行。
   - 列定义由当前分支 SQLAlchemy metadata 的 PostgreSQL DDL 生成并逐项校对。
   - SQLite 事务级 smoke test 验证脚本可连续执行两次、表与 ORM 列/索引一致（`backend/tests/test_group_schema_migration.py`）。
   - 另在临时隔离 PostgreSQL 17 上验证了迁移连续执行两次、空库 down、非空 guard 拒删；两个 PostgreSQL 行锁/并发测试通过（`test_group_ingest.py::test_concurrent_retries_commit_once`、`test_safety.py::test_concurrent_dispatch_claims_only_once`）。另用合成 schema/数据验证了 custom-format `pg_dump` 和 `pg_restore`：30 张表、225 列、51 索引、15 序列与逐表行哈希均一致（dump SHA-256 `3df34db1…`）。这些运行使用临时容器/测试库，已销毁，未触碰生产库；完整 PostgreSQL 套件和生产备份/还原仍未执行。
 - 回滚：`deploy/huoke-group-schema-v1-down.sql`
-  - 仅供隔离/测试空数据库清理：除非 5 张新表全部为空，否则以异常拒绝删除。
+  - 仅供隔离/测试空数据库清理：除非 6 张新表全部为空，否则以异常拒绝删除。
   - 正常生产回滚不应运行它；旧 `retired-gateways` 镜像会忽略新增表，保留新数据，不得用数据库还原覆盖新写入。
 
 ## 受控发布顺序（待授权后执行）
@@ -47,7 +47,7 @@
      记录 SHA-256，复制到获批的受保护位置，并验证能在**隔离 PostgreSQL**（不是生产库）还原；不得把生产 dump 放入仓库或报告。
    - 保存现有 nginx/compose 与环境配置的安全副本；只记录版本摘要，不记录密钥。
 3. **预检**
-   - 用只读 SQL 确认 `group_bridges`/`group_inbox`/`group_reply_links` 存在、五张新表不存在、当前行数与本文件一致。
+   - 用只读 SQL 确认 `group_bridges`/`group_inbox`/`group_reply_links` 存在、六张新表（含 `group_device_credentials`）不存在、当前行数与本文件一致。
    - 确认设备令牌、`COLLECTOR_DEVICE_ID`、`TOWER_GATEWAY_SECRET`、Nginx 设备精确路由和 `/huoke/api` SSO 配置仍在受保护配置中；未确认前不配置真实设备。确认 `COLLECTOR_AUTH_LEASE_SECONDS`（缺省 3600，允许 60–604800）符合授权期；新采集器依赖该心跳字段，升级时不能让旧采集器在新服务端上线后的长时间离线下继续读取。
 4. **迁移**
    - 将 SQL 放进数据库容器临时目录（或通过标准输入），用 `psql -v ON_ERROR_STOP=1` 执行。执行前后核对旧表行数不变：
@@ -56,20 +56,20 @@
      docker exec tower-huoke-db-1 psql -U huoke -d huoke -v ON_ERROR_STOP=1 \
        -f /tmp/huoke-group-schema-v1.sql
      ```
-   - 复查五张表、索引、`group_inbox` 总数/状态分布未变；重跑迁移只应产生已存在提示。
+   - 复查六张表、索引、`group_inbox` 总数/状态分布未变；重跑迁移只应产生已存在提示。
 5. **暗部署新 Web**
    - 使用经审阅的新 Web 镜像，保留现有 Java SSO、数据库/Redis、Nginx 配置；新功能默认关闭，不配置设备令牌，worker 不启动。
-   - 核验：`GET /huoke/api/auth/mode` 返回 `{"tower":true}`；匿名/伪造身份被拒；已有 Java 工作台和既有 huoke 页面可用；`POST /huoke/api/groups/ingest` 仅作为精确设备入口并拒绝人用令牌；`group_ingest` 可从容器导入。
+   - 核验：`GET /huoke/api/auth/mode` 返回 `{"tower":true}`；匿名/伪造身份被拒；已有 Java 工作台和既有 huoke 页面可用；`POST /huoke/api/groups/ingest` 仅作为精确设备入口并拒绝人用令牌；`group_ingest` 可从容器导入。新 ingress 认证会读取 `group_device_credentials`；必须先完成第 4 步迁移再切镜像。
    - 核验工作台显示旧 `group_inbox` 历史行不变，`group_notifications` 初始为空，AI/通知开关默认关闭，worker 未启动。
 6. **受控开流（后续独立授权）**
    - 开启 AI 前先处理 group prompt：确认 `prompt_revisions` 表迁移已完成。可在应用容器内运行 `python -m app.prompt_migration` 只读检查，备份后用 `python -m app.prompt_migration --apply`；它只在当前内容精确匹配 v6/MD5 `33ba3de1…` 时生效，先保存 v6 历史快照，再写入窄口径新版本（v7，MD5 `9b4f4f90…`），拒绝覆盖未知自定义提示词。也可以在工作台查看/保存历史后载入默认提示词。核对新版本与哈希后才能打开 AI；禁止在旧 v6 宽口径下启用群分析。
-   - 先只配置设备凭据/采集器心跳，不接群；确认无目录误识别、无旧 qq selection 被复用、无历史重扫。
+   - 先只配置设备凭据/采集器心跳，不接群；确认无目录误识别、无旧 qq selection 被复用、无历史重扫。在首次显式轮换前，现有环境变量采集令牌继续作为引导凭据；需要轮换时由所有者通过工作台“轮换采集设备令牌”取得只显示一次的新令牌，更新新设备配置并重启。轮换后旧令牌立即 401/失效；更换设备应先轮换、再解除旧绑定，不能只解除不轮换。
    - 每平台只开一个测试群，确认新收消息入库/缺口/健康；AI 只记录判断并核对原文证据；最后由所有者逐项开启通知和灰度。
    - 任何账号告警、SSO 异常、越权、重复通知、错群或旧网关活跃时立即停止受影响能力并保留新数据。
 
 ## 回滚原则
 
-- **代码回滚**：切回已验证的 `retired-gateways`（或当时记录的前一镜像/digest），保持新五张表存在，不回滚数据库。新表与旧表互不依赖，旧镜像不会使用新表。旧协议网关保持退役，不因回滚恢复。
+- **代码回滚**：切回已验证的 `retired-gateways`（或当时记录的前一镜像/digest），保持新六张表存在，不回滚数据库。新表与旧表互不依赖，旧镜像不会使用新表。旧协议网关保持退役，不因回滚恢复。
 - **数据库还原**：仅在隔离环境演练或所有者明确批准且已隔离/导出新数据后执行；禁止直接用备份覆盖新写入。先停止所有 worker，保留当前 dump 和新表数据证据。
 - **通知故障**：可单独关闭通知开关/worker，不应影响已允许的入库。
 - **迁移 down**：只有隔离空库才可执行 guarded down；生产正常回滚不执行 down。
