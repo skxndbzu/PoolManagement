@@ -334,6 +334,14 @@ class Spool:
                 f"SELECT DISTINCT room FROM {table} WHERE quarantined=1"))
         return rooms
 
+    def requeue_quarantine(self):
+        with self.db:
+            messages = self.db.execute(
+                "UPDATE queue SET quarantined=0, quarantine_reason='' WHERE quarantined=1").rowcount
+            gaps = self.db.execute(
+                "UPDATE gaps SET quarantined=0, quarantine_reason='' WHERE quarantined=1").rowcount
+        return messages + gaps
+
     def pending(self):
         return self.db.execute("SELECT count(*) FROM queue").fetchone()[0]
 
@@ -761,6 +769,14 @@ async def run(args):
         identity = digest([api.endpoint, api.device, platform, source["account"]])
         spools[platform] = Spool(folder / f"{identity}.sqlite")
     try:
+        if args.requeue_quarantine:
+            total = 0
+            for platform, spool in spools.items():
+                count = spool.requeue_quarantine()
+                total += count
+                print(platform, "requeued quarantine rows", count, flush=True)
+            print("Requeued quarantine rows", total, flush=True)
+            return 0
         while True:
             ok = True
             for source in sources:
@@ -785,6 +801,8 @@ if __name__ == "__main__":
     mode.add_argument("--demo", action="store_true", help="synthetic fixtures only, single cycle")
     mode.add_argument("--config", type=Path, help="local JSON allowlist")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--requeue-quarantine", action="store_true",
+                        help="clear local quarantine markers for configured sources, then exit")
     try:
         sys.exit(asyncio.run(run(parser.parse_args())))
     except KeyboardInterrupt:

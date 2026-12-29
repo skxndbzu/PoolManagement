@@ -600,6 +600,22 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.db.db.execute(
             "SELECT quarantine_reason FROM queue WHERE mid='persist-q'").fetchone()[0], "http_400")
 
+    def test_requeue_quarantine_restores_message_and_gap_rows(self):
+        event = dict(id="requeue-msg", room="r", sender="s", label="n",
+                     body="retry after operator fix", published=now())
+        gap = dict(id="requeue-gap", room="r", observed=now(), previous_observed=None,
+                   reason="no_overlap", detail={"source": "test"})
+        self.db.append("r", [event], True, gap=gap)
+        ids, _ = self.db.batch({"r"})
+        gids, _ = self.db.batch_gaps({"r"})
+        self.db.quarantine("messages", ids, "http_400")
+        self.db.quarantine("gaps", gids, "http_413")
+        self.assertEqual(self.db.quarantined_rooms(), {"r"})
+        self.assertEqual(self.db.requeue_quarantine(), 2)
+        self.assertEqual(self.db.quarantined_rooms(), set())
+        self.assertEqual([row["id"] for row in self.db.batch({"r"})[1]], ["requeue-msg"])
+        self.assertEqual([row["id"] for row in self.db.batch_gaps({"r"})[1]], ["requeue-gap"])
+
     def test_bad_gap_batch_is_quarantined_and_keeps_gap_rows(self):
         async def waiting(*_args):
             return "waiting"

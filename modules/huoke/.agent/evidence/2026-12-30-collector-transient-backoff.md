@@ -14,7 +14,7 @@
 
 ## 验证
 
-- 采集器全量：**94 passed**（`python -B -m unittest discover -s integrations\windows-collector -p "test_*.py"`）。
+- 采集器全量：**96 passed**（`python -B -m unittest discover -s integrations\windows-collector -p "test_*.py"`）。
 - 测试覆盖：
   - 提交后丢回执：本地 pending 保留、`transient_failures=1`、`retry_until=+30`；重启 spool 后在退避窗口外成功补发且计数清零；
   - 同一失败继续发生时计数增长到 2、退避 60 秒（`retry_until` 精确）；

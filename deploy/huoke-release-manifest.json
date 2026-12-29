@@ -45,7 +45,7 @@
       "skip_reason": "Windows-DPAPI-only test_group_e2e.py tests; they pass in the Windows SQLite full run and passed in a b66c283 Windows+PG run"
     },
     "collector": {
-      "passed": 95,
+      "passed": 96,
       "failed": 0
     },
     "frontend": {
