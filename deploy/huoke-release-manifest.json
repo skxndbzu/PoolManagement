@@ -5,7 +5,8 @@
   "source": {
     "branch": "feature/huoke-multiwindow-collector",
     "base_commit": "af467b5",
-    "code_commit": "152897c",
+    "code_commit": "2e9decc",
+    "web_image_source_commit": "152897c",
     "evidence_head": "fd8e134",
     "worktree": "D:/Project/poolManagement-multiwindow"
   },
