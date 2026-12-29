@@ -6,7 +6,7 @@
 - 本轮独立工作树：`D:/Project/poolManagement-multiwindow`
 - 本轮工作分支：`feature/huoke-multiwindow-collector`
 - 本轮基线证据：[2026-12-28-baseline.md](evidence/2026-12-28-baseline.md)
-- 当前测试基线（2026-12-30 当前代码 `b290ff3`，Web/后端 `152897c`）：采集器 **96 passed**；后端 **270 passed/1 skipped**（SQLite）；隔离 PostgreSQL 17 上 `152897c` 收集 271 项：266 passed、5 个 Windows-DPAPI e2e 平台跳过、0 failed；这 5 项已在当前 Windows SQLite 全量与 b66c283 的 Windows+PG 补验中通过；六表迁移 up-twice/down/非空 guard/ORM 对比通过；前端构建、Chromium fixture 1440/390、真实 Chrome iframe 56 checks、`test_ops.ps1` ACL 断言和候选 Web 镜像构建/容器烟测通过。历史行中的较小计数仅代表当时轮次。
+- 当前测试基线（2026-12-30 当前代码 `bd43f78`，Web/后端 `152897c`）：采集器 **96 passed**；后端 **270 passed/1 skipped**（SQLite）；隔离 PostgreSQL 17 上 `152897c` 收集 271 项：266 passed、5 个 Windows-DPAPI e2e 平台跳过、0 failed；这 5 项已在当前 Windows SQLite 全量与 b66c283 的 Windows+PG 补验中通过；六表迁移 up-twice/down/非空 guard/ORM 对比通过；前端构建、Chromium fixture 1440/390、真实 Chrome iframe 56 checks、`test_ops.ps1` ACL 断言和候选 Web 镜像构建/容器烟测通过。历史行中的较小计数仅代表当时轮次。
 - 本轮持锁：`modules/huoke/scripts/iteration_lock.py`（退出时释放）
 
 > 本文件是持续更新的验收台账，不是完成声明。旧日期的单群测试（QQ 9 条、微信 3 行）不自动计入当前验收；状态必须与最新证据一致。
@@ -117,7 +117,7 @@
 
 ## 当前下一步
 
-1. 当前代码 `b290ff3`（Web/后端 `152897c`）的采集器、后端/PG、前端/UI/iframe 回归均已通过；下一步按下面真机与发布条件推进，并继续处理隔离恢复/告警与真实网关联调等残余项。
+1. 当前代码 `bd43f78`（Web/后端 `152897c`）的采集器、后端/PG、前端/UI/iframe 回归均已通过；下一步按下面真机与发布条件推进，并继续处理告警 UI 与真实网关联调等残余项。
 2. 历史轮次摘要（截至 aab6685；其中旧“下一步”已过时，以本文件表格、latest-run 和证据索引为准）：已完成只读窗口元数据、本地 `desktop_delta` gap/重复回归、按窗口读取组件、gap 心跳上传/服务端存储/工作台缺口计数、缺口生成时选择代次绑定与服务端/客户端拒绝清理、群分析三态严格判定、生产塔台 SSO 兼容代码与独立设备入口 Nginx 模板、采集器 429 退避、人工确认窗口绑定与逐群绑定读取编排、群线索通知 outbox 和 15 秒等待/短间隔扫描、AI/通知独立开关、通知确认接口与工作台开关/回执显示、采集读取独立暂停/恢复开关与空选群/409 行为、未核实昵称/OCR 发言者与客户统计纠正、提示词历史/回滚与工作台历史列表、Windows 安装/配置/启停/升级/登录启动项/卸载运维脚本、本地 spool/绑定 DPAPI 与待传配额、微信气泡分组/多行合并/OCR 昵称提取、每群最近尝试/读取状态/故障/最近读屏/最近新消息/基线/本机待传/绑定模式心跳和工作台进度显示、绑定多窗口逐房间故障隔离、有限离线授权租约与到期停读、房间级选择代次与旧批次拒绝清理、单设备排他绑定与所有者解除接口/工作台按钮、Telegram 5xx 进入 unknown 不重发、Chromium fixture（含群聊获客 1440/390）检查、P1 自聊通知官方能力评估与工作台待本人确认计数、生产只读 schema 核对和五张新表的增量迁移/回滚 SQL 与发布清单、临时隔离 PostgreSQL 17 的迁移 twice/down/guard、两个并发测试和合成库备份/还原，以及 100 条冻结合成评估集/复用 worker prompt 与 schema 的默认无网络评估器，并用现有 active provider 完成 100 条实际评估（hit 精确率/召回率 100%、伪造引文 0、准确率 99%，1 条 review→exclude；美元费用未知），以及受保护的 v6 group prompt 迁移工具（dry-run、精确版本/哈希校验、历史快照）和采集器敏感文件/默认 spool/bindings 目录的显式 ACL 加固（test_ops 通过）；采集器 96 项、SQLite 全量 270 passed/1 skipped、提交 aab6685 快照在隔离 PostgreSQL 17 完整后端 254 passed/0 skipped；三个只读 agent 审查后修复了租约跨房间/写点、回执重复拒绝与 prompt 迁移缺表错误路径；隔离 `nginx:1.22.1` 路由/头部/4MiB 烟测通过；Java 预览仍待基线资源（`workspace.js`/`workspace.css` 与 DEMO guard/`?auth=local`）、PostgreSQL 目标并发测试通过、前端生产构建及 1440/390 浏览器 fixture 通过。下一步解决干净工作树缺失 workspace.js/workspace.css 导致的本地预览阻塞和 demo iframe 最小嵌入差异，补完整 PostgreSQL 套件，用受保护的 prompt 迁移工具处理生产 v6→新窄口径并重跑评估/核对费用预算，再做凭据轮换/409 在途清理、读取耗时、真实 Telegram 隔离投递和真实双窗口验证准备；生产入口仍需备份/隔离验证/真实 SSO 后受控发布。真机 60 分钟测试仍等待授权测试账号、测试群和窗口环境。
 3. 测试条件到位后，按 QQ、微信各 2 群执行 60 分钟真机 PoC，分别报告覆盖、误报、重复、串群和最长中断。
 4. 真实多窗口失败时按任务书降级并给出准确容量，不得宣称全自动多群完成。
