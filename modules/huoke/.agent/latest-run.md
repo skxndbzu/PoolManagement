@@ -333,11 +333,12 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 仍需：当前树 PostgreSQL 全量重跑（含新 group_device_credentials 迁移及 advisory lock）、真实 QQ/微信 60 分钟、生产 SSO/发布/备份、真实 Telegram、prompt v6 生产迁移与费用确认、Java 工作区基线。
 - 用户随后要求将后续工作逐渐收敛到最多 3 个子 agent；本轮六个 agent 已全部结束，后续不再并行超过 3 个。
 
-## 提交 b66c283 后的 PG 复跑与原子重置轮换
+## 提交 b66c283 后的 PG 复跑与原子重置轮换（已提交 152897c）
 
 - pg-suite 在隔离 PostgreSQL 17.12 上对 `b66c283` 运行完整后端套件：**261 passed, 5 skipped, 0 failed**；5 个跳过均为 Windows-DPAPI-only 的 `test_group_e2e.py` 五项，它们随后在 Windows 对同一临时 PG 通过（5 passed，慢仅因 SSH 隧道），合计 266/266。未在单次运行中跑完这 5 项。
 - PG 上凭证 advisory lock 路径实际执行（日志见 `SELECT pg_advisory_xact_lock(2026122901)`）；六表迁移已验证：up twice 幂等、空库 down、六张表逐个非空 guard、最新 `group_device_credentials` 与 ORM 结构一致；临时 PG/Python 容器、镜像、网络、目录和隧道均清理，未触碰生产。
 - device-credentials 补齐了“只解除不轮换”的缺口：`POST /api/groups/device/reset` 在同一事务自动轮换全局令牌、清空该来源绑定并一次性返回新令牌；旧令牌立即 401，其他来源也必须更新采集器配置；工作台确认/一次性提示同步更新。旧令牌在途 ingest 在锁内复核后不能提交。
-- 当前原子重置轮换后的本地回归：后端 **270 passed, 1 skipped**；采集器 **89 passed**；focused group/ingest/schema 29 passed；重置/轮换并发测试重复 3 次通过；前端构建、Chromium fixture 1440/390 和真实 Chrome iframe 56 checks 通过。当前树 PostgreSQL 重跑待完成。
-- 收尾期间并发子 agent 最多 2 个，现已全部结束；后续按用户要求不超过 3 个。
-- 仍需：当前树 PG 重跑、真实 QQ/微信 60 分钟、生产 SSO/发布/备份、真实 Telegram、prompt v6 生产迁移与费用确认、Java 工作区基线。
+- 最终提交 `152897c` 的 PostgreSQL 全量验证已完成：271 collected、266 passed、5 个 Windows-DPAPI e2e 平台跳过、0 failed（JUnit 一致）；新增的 reset/rotation vs in-flight ingest 凭据锁并发测试在 PG 上通过并观察到 advisory-lock SQL；六表迁移 SQL 与 b66c283 字节一致，已有迁移 up-twice/down/逐表非空 guard/ORM 对比证据继续适用；临时 PG/Python、网络、镜像、目录和隧道已清理。未触碰生产。
+- 当前 152897c 本地回归：后端 **270 passed, 1 skipped**；采集器 **89 passed**；focused group/ingest/schema 29 passed；重置/轮换并发测试重复 3 次通过；前端构建、Chromium fixture 1440/390 和真实 Chrome iframe 56 checks 通过。
+- 收尾期间并发子 agent 最多 2 个，现已全部结束；后续按最新目标最多 2 个，不再使用六个/九个并行。
+- 仍需：真实 QQ/微信 60 分钟、生产 SSO/发布/备份、真实 Telegram、prompt v6 生产迁移与费用确认、Java 工作区基线。

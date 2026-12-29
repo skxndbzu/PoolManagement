@@ -40,3 +40,10 @@
   - 新 `group_device_credentials` 列/主键与 ORM 完全一致（id INTEGER PK、token_hash VARCHAR(64)、version INTEGER、rotated_at VARCHAR）；六表整体 ORM 结构对比全部 equal。
 - 临时 PG/Python 容器、网络、镜像、目录和 SSH 隧道均已清理；没有访问或修改生产数据/容器/日志/环境变量，未在生产应用迁移。
 - 当前原子重置轮换后的工作树尚未再跑 PG；需要在最终提交后重跑（至少全量 PG 与新增并发测试）。
+
+## 最终提交 152897c 的 PostgreSQL 验证（2026-12-30 +08）
+
+- 隔离 PG 17.12 上对 `152897c` 运行完整后端：**271 collected / 266 passed / 5 skipped / 0 failed / 0 errors**，JUnit 一致，pytest 78.98s。5 个跳过仍全部是 `test_group_e2e.py` 的 Windows-DPAPI-only 五项；本轮按指示未再走 Windows+PG 的 17 分钟补跑（它们在当前 Windows SQLite 全量中通过，且同一五项在 b66c283 的 Windows+PG 补跑中通过）。
+- `test_reset_and_inflight_ingest_serialize_on_credential_lock` 和 `test_rotation_and_inflight_ingest_serialize_on_credential_lock` 在 PG 上实际运行并通过；开启临时 PG 语句日志后观察到 `SELECT pg_advisory_xact_lock(2026122901)`。
+- migration SQL 在 `152897c` 与 `b66c283` 字节一致（up/down blob hash 一致），故此前六表 up-twice/down/逐表非空 guard/ORM 对比结果仍适用；未对生产应用迁移。
+- 临时 PG/Python 容器、网络、镜像、目录和本地快照均已清理；未触碰生产数据库/容器/日志/环境变量。该提交就是本轮最终代码版本 HEAD。

@@ -21,7 +21,7 @@
 - 当前本地全量 SQLite：**270 passed, 1 skipped**；核心组/社会测试 targeted：**91 passed**。
 - 重置/轮换与在途 ingest 并发用例各重复 3 次通过；覆盖原子重置轮换、旧令牌在心跳/消息/缺口/重绑全部 401、新令牌可绑定、错误设备 403/错误账号 409 不改状态、guard 失败不轮换、重置一个来源后其他来源旧令牌失效而新令牌继续、token 不进入审计/`/api/groups`/`/api/activity`/日志/SQLite 文件。
 - 前端 `tsc --noEmit`、生产构建、Chromium UI fixture 和真实 Chrome iframe 测试通过；UI fixture 断言凭据面板和重置会轮换全局令牌的警告可见。
-- 提交 `b66c283` 的隔离 PostgreSQL 17 全量已通过（261 passed + 5 Windows-DPAPI e2e 平台跳过；5 项另在 Windows 对同一 PG 通过，合计 266/266），并验证 PG 上六表迁移/ORM；当前原子重置轮换树的 PG 重跑仍待执行。
+- 最终提交 `152897c` 的隔离 PostgreSQL 17 全量：271 collected / 266 passed / 5 Windows-DPAPI e2e 平台跳过、0 failed；新增 reset/rotation 与在途 ingest 的凭据锁并发用例在 PG 上通过，并观察到 advisory-lock SQL；六表迁移 SQL 与 b66c283 字节一致且已验证。
 
 ## 剩余限制
 
