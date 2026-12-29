@@ -10,7 +10,7 @@
 | 后端隔离 PostgreSQL 17 | **271 collected；266 passed；5 skipped；0 failed**，退出码 0 | 同上；5 个跳过均为仅 Windows DPAPI 的 `test_group_e2e.py` 五项，已在 Windows SQLite 全量通过，并在 b66c283 的 Windows+PG 补跑中通过 |
 | 新增凭据锁并发测试 | reset/rotation 与在途 ingest 在 PG 上均通过，日志实际出现 `pg_advisory_xact_lock` | `2026-12-29-credential-rotation.md` |
 | 六表迁移 | PG17 up 两次幂等、空库 down、六表逐一非空 guard、ORM 结构对比全部通过；SQL 自 b66c283 未变 | `2026-12-29-full-postgres-suite.md` |
-| 采集器 | **94 passed**（含坏批次隔离与上传瞬时退避）；Windows 安装/配置/启停/ACL `test_ops.ps1` 通过 | `2026-12-29-collector-acl-hardening.md`、`2026-12-30-collector-bad-batch.md`、`2026-12-30-collector-transient-backoff.md` |
+| 采集器 | **95 passed**（含坏批次隔离与上传瞬时退避）；Windows 安装/配置/启停/ACL `test_ops.ps1` 通过 | `2026-12-29-collector-acl-hardening.md`、`2026-12-30-collector-bad-batch.md`、`2026-12-30-collector-transient-backoff.md` |
 | 前端 | `HUOKE_UI_BASE=/huoke/` 构建通过；Chromium fixture 1440/390 通过；真实 Chrome iframe **56 checks** 通过 | `2026-12-29-notification-ui-check.md`、`2026-12-29-iframe-browser.md` |
 | 独立 Web 镜像 | 从 `fd8e134`/`152897c` 成功构建，`HUOKE_UI_BASE=/huoke/`；临时镜像 `sha256:32104ac2…`，容器烟测通过，未推送/未部署、已删除 | `2026-12-30-huoke-image-build.md` |
 | AI（合成集，真实 provider） | 100/100 有效；hit 精确率/召回率 100%；伪造引文 0；准确率 99%；1 条 review→exclude；成本 `null`，标签自编 | `2026-12-29-group-eval-real.md` |
@@ -76,7 +76,7 @@
 
 以下问题不依赖新的账号或生产授权，但截至本记录仍未被真机试点检验，必须作为 P0 后续加固或明确接受的风险：
 
-- **5xx 退避与隔离恢复**：批量消息/缺口的 400/413/422 会在本地 spool 中标记隔离（保留 DPAPI 行、排除后续批次），下一心跳上报 `upload_rejected`；但隔离行没有工作台一键恢复，需手工清标记，413 不自动拆批。消息/缺口上传的 5xx、超时、连接错误和丢回执已按 30→60→120→240→300 秒持久化退避并成功清零；初始心跳的 5xx 仍仅按 15 秒主循环重试。
+- **5xx 退避与隔离恢复**：批量消息/缺口的 400/413/422 会在本地 spool 中标记隔离（保留 DPAPI 行、排除后续批次），下一心跳上报 `upload_rejected`；但隔离行没有工作台一键恢复，需手工清标记，413 不自动拆批。消息/缺口上传以及初始/快状态心跳的 5xx、超时、连接错误和丢回执均已按 30→60→120→240→300 秒持久化退避并成功清零；429 仍优先按 Retry-After。
 - **紧急停采最坏时延**：本机 `collector.ps1 stop` 可立即停止；集中读取开关在下一个心跳生效，但在途 OCR/UIA 读取没有硬超时，尚未实测最坏生效延迟。任务书要求的最坏时延还没有可验收的量化证据。
 - **凭据模型**：当前是单设备全局令牌；没有多设备/分来源独立凭据、过期、限速或失败尝试审计。重置任意来源会令所有采集器的旧令牌失效，需要统一更新。
 - **409 分类**：服务端没有结构化 reason code；采集器靠下一次初始心跳区分绑定冲突/读取暂停/批次冲突，工作台只能看到设备离线，缺少持久的冲突原因告警。

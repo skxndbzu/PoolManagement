@@ -631,6 +631,9 @@ async def cycle(api, source, spool, reader):
                 spool.set("retry_until", time.time() + exc.retry_after)
             pong = None
         except (ConnectionError, TimeoutError, http.client.HTTPException, OSError):
+            retry_until, attempts, delay = transient_backoff(spool)
+            print(source["platform"], "transient", "heartbeat", "attempt", attempts,
+                  "backoff", delay, "pending", spool.pending(), flush=True)
             pong = None
     if pong is not None:
         selected = allowed.intersection(pong["selected"])

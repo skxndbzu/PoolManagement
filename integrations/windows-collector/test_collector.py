@@ -263,20 +263,25 @@ class CollectorTests(unittest.TestCase):
             return "waiting"
 
         self.api.fail = True
-        self.assertFalse(self.poll())
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertFalse(self.poll())
         self.assertEqual(self.db.pending(), 0)
         self.api.fail = False
-        self.poll(waiting)
+        with patch("collector.time.time", return_value=1031.0):
+            self.poll(waiting)
         old_token = self.db.get("epochs")["r"]
         self.api.fail = True
-        self.assertFalse(self.poll())
+        with patch("collector.time.time", return_value=2000.0):
+            self.assertFalse(self.poll())
         self.assertEqual(self.db.pending(), 1)
         self.api.fail = False
         self.api.selected = []
-        self.poll()
+        with patch("collector.time.time", return_value=2031.0):
+            self.poll()
         self.assertEqual(self.db.pending(), 1)
         self.api.selected = ["r"]
-        self.poll()
+        with patch("collector.time.time", return_value=2062.0):
+            self.poll()
         self.assertEqual(self.db.pending(), 0)
         self.assertEqual(self.api.items, {})
         new_token = self.db.get("epochs")["r"]
@@ -301,6 +306,22 @@ class CollectorTests(unittest.TestCase):
         with patch("collector.time.time", return_value=4600.0):
             self.assertFalse(asyncio.run(cycle(self.api, SOURCE, self.db, reader)))
         self.assertEqual(len(calls), 2)
+
+    def test_heartbeat_transient_backoff_grows_and_resets(self):
+        self.api.fail = True
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertFalse(self.poll())
+        self.assertEqual(self.db.get("transient_failures"), 1)
+        self.assertEqual(self.db.get("retry_until"), 1030.0)
+        self.api.fail = False
+        before = self.api.post_count
+        with patch("collector.time.time", return_value=1020.0):
+            self.assertFalse(self.poll())
+        self.assertEqual(self.api.post_count, before)
+        with patch("collector.time.time", return_value=1031.0):
+            self.assertTrue(self.poll())
+        self.assertEqual(self.db.get("transient_failures"), 0)
+        self.assertEqual(self.db.get("retry_until"), 0)
 
     def test_cycle_exposes_the_lease_deadline_to_the_reader(self):
         seen = []
