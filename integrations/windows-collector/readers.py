@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import unicodedata
 from uuid import uuid4
 
@@ -139,6 +140,17 @@ def _mark_foreground_waiting(spool, rooms):
         _record_room_health(spool, room, "waiting", "not_foreground")
 
 
+def _lease_expired(spool):
+    """False when a caller has no lease deadline attached (legacy/custom use)."""
+    if not hasattr(spool, "lease_until"):
+        return False
+    try:
+        deadline = float(spool.lease_until)
+    except (TypeError, ValueError):
+        return True
+    return deadline <= 0 or time.time() >= deadline
+
+
 def desktop_delta(spool, room, rows):
     """Extract new text after a stable anchor, never an arbitrary transcript.
 
@@ -148,9 +160,12 @@ def desktop_delta(spool, room, rows):
     bodies remain distinct utterances. OCR whitespace/width/case noise is
     normalized for alignment; sufficiently long near-identical bodies may form
     an anchor. IDs are persisted atomically with the checkpoint by the spool.
+    Returns False without writing when the finite authorization lease expired.
     """
+    if _lease_expired(spool):
+        return False
     if not rows:
-        return
+        return True
     observed = now()
     previous_observed = spool.get("last_at:" + room, None)
     old = spool.get("last:" + room, [])
@@ -158,8 +173,10 @@ def desktop_delta(spool, room, rows):
     store_rows = getattr(spool, "store_checkpoint_rows", True)
     checkpoint = normalized if store_rows else [digest(pair) for pair in normalized]
     if not old:
+        if _lease_expired(spool):
+            return False
         spool.append(room, [], checkpoint, observed=observed)
-        return
+        return True
 
     kind, baseline = _baseline_old(old)
     if kind == "legacy":
@@ -176,8 +193,10 @@ def desktop_delta(spool, room, rows):
             detail={"previous_rows": len(baseline), "current_rows": len(rows),
                     "legacy_baseline": kind == "legacy"},
         )
+        if _lease_expired(spool):
+            return False
         spool.append(room, [], checkpoint, observed=observed, gap=gap)
-        return
+        return True
 
     events = []
     for label, text in rows[overlap:]:
@@ -186,7 +205,10 @@ def desktop_delta(spool, room, rows):
         if body and label:
             events.append(dict(id=uuid4().hex, room=room, sender=digest([room, label]),
                                label=label, body=body, published=now()))
+    if _lease_expired(spool):
+        return False
     spool.append(room, events, checkpoint, observed=observed)
+    return True
 
 
 def use_control_view():
@@ -232,6 +254,8 @@ def qq_rows(pane):
 
 def read_qq(source, spool, rooms):
     import uiautomation as auto
+    if _lease_expired(spool):
+        return "waiting"
     _mark_foreground_waiting(spool, rooms)
     use_dpi_awareness()
     use_control_view()
@@ -255,7 +279,8 @@ def read_qq(source, spool, rooms):
     if foreground(source["executable"]) != target or not header.Exists(0, 0) or header.Name.strip() != name:
         _record_room_health(spool, room, "waiting", "not_ready")
         return "waiting"
-    desktop_delta(spool, room, rows)
+    if not desktop_delta(spool, room, rows):
+        return "waiting"
     _mark_read(spool, room)
     health = "ready" if rows else "waiting"
     _record_room_health(spool, room, health, "" if rows else "no_visible_rows")
@@ -299,6 +324,8 @@ def read_qq_target(target, source, spool, rooms):
     """
     use_dpi_awareness()
     use_control_view()
+    if _lease_expired(spool):
+        return "waiting"
     if not _target_current(source, target):
         return "waiting"
     root = _qq_window_root(target.hwnd)
@@ -315,7 +342,8 @@ def read_qq_target(target, source, spool, rooms):
     rows = list(qq_rows(pane))
     if not _target_current(source, target) or not header.Exists(0, 0) or header.Name.strip() != name:
         return "waiting"
-    desktop_delta(spool, rooms[name], rows)
+    if not desktop_delta(spool, rooms[name], rows):
+        return "waiting"
     _mark_read(spool, rooms[name])
     return "ready" if rows else "waiting"
 
@@ -588,6 +616,8 @@ async def _wechat_frame_parse(frame, source, rooms):
 
 async def read_wechat(source, spool, rooms):
     from PIL import ImageGrab
+    if _lease_expired(spool):
+        return "waiting"
     _mark_foreground_waiting(spool, rooms)
     use_dpi_awareness()
     target = foreground(source["executable"])
@@ -610,7 +640,8 @@ async def read_wechat(source, spool, rooms):
     room, rows = await _wechat_frame_parse(frame, source, rooms)
     if not room:
         return "waiting"
-    desktop_delta(spool, room, rows)
+    if not desktop_delta(spool, room, rows):
+        return "waiting"
     _mark_read(spool, room)
     health = "ready" if rows else "waiting"
     _record_room_health(spool, room, health, "" if rows else "no_visible_rows")
@@ -621,6 +652,8 @@ async def read_wechat_target(target, source, spool, rooms):
     """Read one caller-authorized WeChat window using only visible screen pixels."""
     from PIL import ImageGrab
     use_dpi_awareness()
+    if _lease_expired(spool):
+        return "waiting"
     if not _target_current(source, target):
         return "waiting"
     if [target.width, target.height] != source["window_size"]:
@@ -639,13 +672,16 @@ async def read_wechat_target(target, source, spool, rooms):
     room, rows = await _wechat_frame_parse(frame, source, rooms)
     if not room or not _target_current(source, target) or not visible_area(target.hwnd, box):
         return "waiting"
-    desktop_delta(spool, room, rows)
+    if not desktop_delta(spool, room, rows):
+        return "waiting"
     _mark_read(spool, room)
     return "ready" if rows else "waiting"
 
 
 async def read_telegram(source, spool, selected):
     from telethon import TelegramClient, types, utils
+    if _lease_expired(spool):
+        return "waiting"
     session = Path(os.environ["TELEGRAM_SESSION_FILE"])
     if not session.is_absolute() or session.suffix != ".session" or not session.is_file():
         raise ValueError("pre-authorized local session required")
@@ -657,7 +693,11 @@ async def read_telegram(source, spool, selected):
         me = await client.get_me()
         if not me or me.bot or str(me.id) != source["account"]:
             raise PermissionError("unexpected Telegram account")
+        expired = False
         for room in sorted(selected):
+            if _lease_expired(spool):
+                expired = True
+                break
             entity = await client.get_entity(int(room))
             if not (isinstance(entity, types.Chat) or getattr(entity, "megagroup", False)):
                 raise ValueError("not a group")
@@ -666,6 +706,8 @@ async def read_telegram(source, spool, selected):
             last = spool.get("last:" + room)
             if last is None:
                 newest = await client.get_messages(entity, limit=1)
+                if _lease_expired(spool):
+                    return "waiting"
                 spool.append(room, [], newest[0].id if newest else 0)
                 _mark_read(spool, room)
                 continue
@@ -682,9 +724,11 @@ async def read_telegram(source, spool, selected):
                 if message.reply_to_msg_id:
                     event["reply_to"] = str(message.reply_to_msg_id)
                 events.append(event)
+            if _lease_expired(spool):
+                return "waiting"
             spool.append(room, events, last)
             _mark_read(spool, room)
-        return "ready"
+        return "waiting" if expired else "ready"
     finally:
         await client.disconnect()
 
@@ -707,7 +751,11 @@ async def read_bound_windows(source, spool, selected):
     if not selected:
         return "waiting"
     statuses = []
+    expired = False
     for room_id in sorted(selected):
+        if _lease_expired(spool):
+            expired = True
+            break
         binding = bindings.get(room_id)
         if binding is None:
             _record_room_health(spool, room_id, "error", "binding_missing")
@@ -735,15 +783,21 @@ async def read_bound_windows(source, spool, selected):
         statuses.append(status)
     if "error" in statuses:
         return "error"
+    if expired:
+        return "waiting"
     return "ready" if "ready" in statuses else "waiting"
 
 
 async def read(source, spool, selected):
+    if _lease_expired(spool):
+        return "waiting"
     rooms = {r["name"]: r["id"] for r in source["groups"] if r["id"] in selected}
     if source["platform"] in ("qq", "wechat"):
         bound = await read_bound_windows(source, spool, selected)
         if bound is not None:
             return bound
+    if _lease_expired(spool):
+        return "waiting"
     if source["platform"] == "qq":
         return read_qq(source, spool, rooms)
     if source["platform"] == "wechat":
@@ -753,6 +807,8 @@ async def read(source, spool, selected):
 
 async def read_window_target(source, spool, selected, target):
     """Read a caller-confirmed window target; no window discovery or activation."""
+    if _lease_expired(spool):
+        return "waiting"
     rooms = {r["name"]: r["id"] for r in source["groups"] if r["id"] in selected}
     if source["platform"] == "qq":
         return read_qq_target(target, source, spool, rooms)

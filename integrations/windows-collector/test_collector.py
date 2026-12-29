@@ -33,6 +33,8 @@ class Endpoint:
         self.epochs = {}
         self.selection_version = 0
         self.lease_seconds = 3600
+        self.bad_message_receipt = False
+        self.bad_gap_receipt = False
 
     def sync_epochs(self):
         current = set(self.selected)
@@ -87,6 +89,12 @@ class Endpoint:
                     gap_accepted += 1
             if self.lose_gap_ack:
                 raise ConnectionError()
+        if self.bad_message_receipt and len(payload.get("messages", [])) >= 2:
+            rejected = [payload["messages"][0]["id"]] * 2
+            accepted = 0
+        if self.bad_gap_receipt and len(gaps) >= 2:
+            gaps_rejected = [gaps[0]["id"]] * 2
+            gap_accepted = 0
         return dict(cursor=self.cursor, selected=self.selected, accepted=accepted,
                     duplicates=len(payload["messages"]) - accepted - len(rejected),
                     rejected=rejected,
@@ -168,6 +176,35 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.db.pending(), 0)
         self.assertEqual(len(self.api.items), 1)
 
+    def test_duplicate_rejected_message_ids_do_not_ack_batch(self):
+        async def waiting(*args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        events = [
+            dict(id="a", room="r", sender="s", label="张", body="甲", published=now()),
+            dict(id="b", room="r", sender="s", label="张", body="乙", published=now()),
+        ]
+        self.db.append("r", events, [])
+        self.api.bad_message_receipt = True
+        with self.assertRaises(ValueError):
+            self.poll(waiting)
+        self.assertEqual(self.db.pending(), 2)
+
+    def test_duplicate_rejected_gap_ids_do_not_ack_batch(self):
+        async def waiting(*args):
+            return "waiting"
+
+        self.assertTrue(self.poll(waiting))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "甲")]))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "乙")]))
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "丙")]))
+        self.assertEqual(len(self.db.gaps()), 2)
+        self.api.bad_gap_receipt = True
+        with self.assertRaises(ValueError):
+            self.poll(waiting)
+        self.assertEqual(len(self.db.gaps()), 2)
+
     def test_reselect_rejects_stale_batch_and_clears_queue(self):
         async def waiting(*args):
             return "waiting"
@@ -211,6 +248,27 @@ class CollectorTests(unittest.TestCase):
         with patch("collector.time.time", return_value=4600.0):
             self.assertFalse(asyncio.run(cycle(self.api, SOURCE, self.db, reader)))
         self.assertEqual(len(calls), 2)
+
+    def test_cycle_exposes_the_lease_deadline_to_the_reader(self):
+        seen = []
+
+        async def reader(source, spool, selected):
+            seen.append(spool.lease_until)
+            return "waiting"
+
+        with patch("collector.time.time", return_value=1000.0):
+            self.assertTrue(self.poll(reader))
+        self.assertEqual(seen, [4600.0])
+
+    def test_desktop_delta_refuses_writes_after_lease_expiry(self):
+        self.assertTrue(desktop_delta(self.db, "r", [("张", "甲")]))
+        before = self.db.get("last:r")
+        self.db.lease_until = 100.0
+        with patch("collector.time.time", return_value=101.0):
+            self.assertFalse(desktop_delta(self.db, "r", [("张", "乙")]))
+        self.assertEqual(self.db.get("last:r"), before)
+        self.assertEqual(self.db.pending(), 0)
+        self.assertEqual(self.db.gaps(), [])
 
     def test_missing_authorization_lease_fails_closed(self):
         self.api.lease_seconds = None

@@ -293,3 +293,21 @@ Windows 本地部署 Java demo 与隔离 huoke，HTTPS 设备接收端仅监听�
 - 运行方式写入生产发布清单：完成 `prompt_revisions` 表迁移和备份后，先检查，再 apply，核对 v7/哈希后才可开启生产 AI。未对生产执行 apply；本轮仅隔离 SQLite 测试。
 - 验证：`pytest tests/test_prompt_migration.py -q` 3 passed；全量后端 **252 passed, 1 skipped**；采集器 71 项未改；前端本轮未改。
 - 生产旧 v6 prompt 仍生效，生产 prompt 迁移/发布授权、真实 Telegram 和真实账号/群测试仍未完成。
+
+## 2026-12-29 三 agent 审查、Nginx 隔离烟测与验收台账清理
+
+- 按目标并行运行三个只读 agent：Java 本地预览阻塞调查、安全/正确性审查、P0/证据验收审计。三者均未修改文件、访问生产或调用模型。
+- 安全审查未发现高危鉴权绕过，发现中等/低等问题：采集器授权租约只在周期入口检查、可能越过租约继续长读取；Telegram 缺少逐群健康/隔离；prompt 迁移缺 PostgreSQL 缺表路径；回执拒绝 ID 未校验唯一性。已在本轮修复前三项中的采集器租约、回执和迁移错误路径，Telegram 能力缺口在文档中明确标为未实现。
+- 新证据：`evidence/2026-12-29-security-hardening.md`、`evidence/2026-12-29-java-preview-baseline.md`、`evidence/2026-12-29-nginx-route-smoke.md`。
+- Java 预览：干净分支引用 workspace.js/css，但资源从未进入可达 git 历史；`D:/Project/poolManagement` 实际位于 feature/huoke-readonly-ingest 且带未跟踪前端重构。预览还需要 DEMO 下 huoke iframe 移除占位并加 `?auth=local`；本分支不能安全补齐，需基线负责人提交。
+- Nginx：用与生产相同版本的 `nginx:1.22.1` + mock upstream 做隔离烟测，语法、匿名 401、身份注入、Cookie/伪造头清理、设备只接受 POST、4 MiB 接受/超出 413、内部 auth 路径 404 均通过；真实 Tower SSO 和生产 Nginx 未验证。
+- 验收审计：当前没有 P0 达到真机通过/灰度中/生产已验收；任务清单和 state 中若干测试计数与状态互相矛盾，已清理本轮涉及的条目。
+
+## 2026-12-29 租约、回执与迁移错误路径加固
+
+- `cycle` 将本轮不可变租约截止点附着到 spool；`readers` 在读入口、每房间开始、每次检查点/队列写入前检查，`desktop_delta` 到期后不写基线/缺口/消息；绑定窗口循环在到期时停止。新增跨房间/跨租约测试。
+- 消息和缺口回执要求 `rejected`/`gaps_rejected` ID 属于本批且唯一；重复 ID 不再确认、不再删除本地待传。新增两类重复拒绝测试。
+- prompt 迁移 CLI 在任何模式检查 `prompt_revisions` 表，捕获 `OperationalError`/`ProgrammingError`；缺表返回 2。新增缺表测试。
+- 文档、采集器 README 和工作台明确“暂停不是撤销”；主文档明确 Telegram/Telethon 尚未接入逐群健康/单机容错。生产未做变更。
+- 验证：采集器 **76 passed**；后端 **253 passed, 1 skipped**；prompt 迁移 4 passed；前端 build 通过；Chromium fixture 1440/390 通过。Nginx 烟测见上节。
+- 尚未解决：Telegram 逐群健康/隔离、409 在途清理、凭据轮换自动化、完整 PostgreSQL 套件、生产发布与观察。

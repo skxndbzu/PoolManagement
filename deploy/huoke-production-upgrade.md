@@ -78,4 +78,4 @@
 
 - 尚未在隔离 PostgreSQL 17 上执行**完整的**测试套件；生产库的真实备份、离线保护和还原演练也未执行。已完成的隔离验证包括两次新增表迁移、空库/非空 guard down、两个并发测试、合成库 `pg_dump`/`pg_restore` 一致性和 SQLite 全量回归。
 - 生产发布授权、真实 SSO/匿名拒绝验证、真实设备心跳、AI 生产启用、真实 Telegram 私聊投递、真实 QQ/微信双群 60 分钟、24 小时观察与最终灰度放量均未完成。AI 已做合成 100 条 provider 受控评估，但使用的是新默认 prompt；生产旧 v6 prompt 仍待备份迁移，实际美元费用/预算未确认。
-- 当前部署配置/nginx 模板仍需在获得授权后渲染真实网关 secret；本文件不包含 secret。
+- 当前部署配置/nginx 模板仍需在获得授权后渲染真实网关 secret；本文件不包含 secret。模板已在隔离 `nginx:1.22.1` + mock 上游通过语法、匿名 401、身份注入、Cookie/伪造头清理、设备仅 POST、4MiB/413 与内部 auth 隐藏烟测；真实生产 SSO 登录/退出/角色及生产路由仍未验证；烟测细节见 `modules/huoke/.agent/evidence/2026-12-29-nginx-route-smoke.md`。

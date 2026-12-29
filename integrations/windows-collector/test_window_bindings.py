@@ -204,6 +204,29 @@ class BoundReaderTests(unittest.TestCase):
         self.assertEqual(spool.get("room_health:s")["status"], "error")
         self.assertEqual(spool.get("room_health:s")["fault"], "window_unavailable")
 
+    def test_lease_expiry_stops_between_bound_windows(self):
+        window_bindings.save_bindings(SOURCE, [
+            binding("r", "测试一群", make_target(101, pid=201)),
+            binding("s", "测试二群", make_target(202, pid=202)),
+        ], account_confirmed=True)
+        spool = Spool(str(Path(self.directory) / "spool.sqlite"))
+        self.addCleanup(spool.db.close)
+        spool.lease_until = 100.0
+        calls, clock = [], [99.0]
+
+        async def fake(source, spool, selected, target):
+            calls.append(target.hwnd)
+            clock[0] = 101.0
+            return "ready"
+
+        with patch.object(readers.window_bindings, "target_is_current", return_value=True), \
+                patch.object(readers, "read_window_target", side_effect=fake), \
+                patch.object(readers.time, "time", side_effect=lambda: clock[0]):
+            self.assertEqual(asyncio.run(readers.read(SOURCE, spool, {"r", "s"})), "waiting")
+        self.assertEqual(calls, [101])
+        self.assertEqual(spool.get("room_health:r")["status"], "ready")
+        self.assertIsNone(spool.get("room_health:s"))
+
     def test_reader_exception_is_isolated_and_does_not_log_message(self):
         window_bindings.save_bindings(SOURCE, [
             binding("r", "测试一群", make_target(101, pid=201)),

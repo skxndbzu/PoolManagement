@@ -11,8 +11,9 @@ import hashlib
 import json
 import sys
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from .db import PromptRevision, Session, SourcePolicy, event, locked_control
 from .lead_prompts import DEFAULTS, current_prompt, keep_revision
@@ -74,6 +75,15 @@ def apply_group_prompt(s, *, legacy_version=LEGACY_VERSION, legacy_md5=LEGACY_MD
     return {**state, 'status': 'migrated', 'version': new_version, 'applied': True}
 
 
+class _SchemaMissing(RuntimeError):
+    pass
+
+
+def _require_schema(s):
+    if not sa_inspect(s.get_bind()).has_table(PromptRevision.__tablename__):
+        raise _SchemaMissing()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true',
@@ -82,11 +92,13 @@ def main(argv=None):
     try:
         if args.apply:
             with Session.begin() as s:
+                _require_schema(s)
                 result = apply_group_prompt(s)
         else:
             with Session() as s:
+                _require_schema(s)
                 result = inspect_group_prompt(s)
-    except OperationalError:
+    except (_SchemaMissing, OperationalError, ProgrammingError):
         print('database/schema error: apply prompt_revisions schema migration first', file=sys.stderr)
         return 2
     except ValueError as exc:

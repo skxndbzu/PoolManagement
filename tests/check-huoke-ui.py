@@ -148,6 +148,7 @@ with sync_playwright() as p:
         expect(page.get_by_text('读取状态 可读', exact=False).first).to_be_visible()
         expect(page.get_by_text('读取状态 读取异常（窗口未绑定）', exact=False).first).to_be_visible()
         expect(page.get_by_role('button', name='采集读取：已启用')).to_be_visible()
+        expect(page.get_by_text('暂停不是撤销', exact=False).first).to_be_visible()
         expect(page.get_by_text('待本人确认 1', exact=False).first).to_be_visible()
         expect(page.get_by_text('我的电脑', exact=False).first).to_be_visible()
         page.get_by_role('button', name=re.compile(r'^选择群聊')).first.click()

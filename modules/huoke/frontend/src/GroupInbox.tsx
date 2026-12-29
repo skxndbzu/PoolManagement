@@ -136,7 +136,7 @@ export function GroupInbox({api, openLead, configure}: {
         <button className={data.switches?.notify ? "" : "secondary"} disabled={busy}
           onClick={() => setSwitch("notify", !data.switches?.notify)}>自动通知：{data.switches?.notify ? "已启用" : "已暂停"}</button>
       </div>
-      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
+      <small>关闭采集读取后，在线采集器在下一个心跳停止读取；离线或网络中断时最多读到本地授权租约到期。本机可运行 collector.ps1 stop 立即停止；恢复读取后保留原选群。暂停不是撤销：已选群和本地待传保留，恢复后仍可能上传有效批次；真正撤权需取消选群、重置设备或轮换凭据。关闭 AI 后新消息保留待分析；关闭通知后新线索不再进入待发，已入队列的提醒保留，重新开启后继续。通知只发给服务端验证过的本人 Telegram 私聊。</small>
     </section>
     <p className="muted">通知队列：待发 {data.notifications?.pending || 0} · 平台接受 {data.notifications?.sent || 0} · 待本人确认 {data.notifications?.unconfirmed || 0} · 结果未知 {data.notifications?.unknown || 0} · 未入待发 {data.notifications?.blocked || 0}</p>
     <div className="group-sources">

@@ -332,7 +332,10 @@ def push(api, spool, base, selected, cursor):
         cursor += 1
         reply = api.post(dict(base, messages=messages, cursor=cursor))
         rejected = reply.get("rejected", [])
+        message_ids = {message.get("id") for message in messages}
         if (not isinstance(rejected, list)
+                or any(not isinstance(item, str) or item not in message_ids for item in rejected)
+                or len(rejected) != len(set(rejected))
                 or reply["cursor"] != cursor
                 or reply["accepted"] + reply["duplicates"] + len(rejected) != len(messages)):
             raise ValueError("unconfirmed receipt")
@@ -366,6 +369,7 @@ def push_gaps(api, spool, base, selected, status):
         rejected = reply.get("gaps_rejected", [])
         if (not isinstance(rejected, list)
                 or any(not isinstance(item, str) for item in rejected)
+                or len(rejected) != len(set(rejected))
                 or not set(rejected).issubset({gap["id"] for gap in payload})
                 or (reply.get("gaps_accepted", 0) + reply.get("gaps_duplicates", 0)
                     + len(rejected) != len(payload))):
@@ -426,7 +430,8 @@ async def cycle(api, source, spool, reader):
         selected = allowed.intersection(spool.get("selected", []))
     if lease_until <= time.time():
         selected = set()
-    previous = status
+    # Reader loops/checkpoint writes consult this immutable per-cycle deadline.
+    spool.lease_until = lease_until
     previous = status
     status = "waiting"
     if selected:

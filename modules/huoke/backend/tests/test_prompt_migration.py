@@ -1,9 +1,11 @@
 """Tests for the guarded production group-prompt migration."""
 import hashlib
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
-from app.db import PromptRevision, Session, SourcePolicy
+from app import prompt_migration
+from app.db import Base, PromptRevision, Session, SourcePolicy
 from app.lead_prompts import current_prompt
 from app.prompt_migration import apply_group_prompt, inspect_group_prompt
 
@@ -54,6 +56,15 @@ def test_prompt_migration_refuses_conflicting_history_snapshot():
     with Session() as s:
         row = s.get(SourcePolicy, 'prompt:groups')
         assert row.version == 6 and row.options['text'] == LEGACY
+
+
+def test_prompt_migration_cli_requires_prompt_revisions_schema(tmp_path, monkeypatch, capsys):
+    engine = create_engine('sqlite:///' + str(tmp_path / 'missing-schema.sqlite'))
+    Base.metadata.create_all(engine, tables=[SourcePolicy.__table__])
+    monkeypatch.setattr(prompt_migration, 'Session', sessionmaker(engine))
+    assert prompt_migration.main([]) == 2
+    assert 'prompt_revisions' in capsys.readouterr().err
+    assert prompt_migration.main(['--apply']) == 2
 
 
 def test_prompt_migration_refuses_unexpected_prompt_without_changing_it():
